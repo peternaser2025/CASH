@@ -14,8 +14,9 @@ import {
   FileDown,
   Info
 } from 'lucide-react';
-import { NormalizedReportRow, formatKWD, matchBranch, isTransferType, isAccrualType, normalizeExcelDate } from '../../utils/format';
+import { NormalizedReportRow, formatKWD, matchBranch, isTransferType, isAccrualType, isSettlementTransactionType, isExcludedFromOperatingExpense, normalizeExcelDate, isArabicSearchMatch } from '../../utils/format';
 import { toFils, toKWD } from '../../utils/money';
+import { dedupeStringList, formatSafePercentage } from '../../utils/kuwaitTime';
 import { CompanyPrintProfile, PrintDisplayOptions } from '../../utils/printConfig';
 import PrintHeader from '../print/PrintHeader';
 import PrintSignatures from '../print/PrintSignatures';
@@ -36,6 +37,7 @@ interface BranchMultiColumnJournalProps {
   searchQuery?: string;
   selectedBranchFilter?: string;
   selectedEmployeeFilter?: string;
+  loading?: boolean;
 }
 
 export interface MultiColumnRow {
@@ -67,52 +69,44 @@ export default function BranchMultiColumnJournal({
   onOpenSettings,
   searchQuery = '',
   selectedBranchFilter = 'all',
-  selectedEmployeeFilter = 'all'
+  selectedEmployeeFilter = 'all',
+  loading = false
 }: BranchMultiColumnJournalProps) {
   const [pdfLoading, setPdfLoading] = useState(false);
+  const [pdfError, setPdfError] = useState<string | null>(null);
   const [activeVoucher, setActiveVoucher] = useState<VoucherData | null>(null);
   const [isVoucherModalOpen, setIsVoucherModalOpen] = useState(false);
   const [showBranchSummary, setShowBranchSummary] = useState(true);
 
-  // 1. Determine active branch list for columns
+  // 1. Determine active branch list for columns using UI-only Arabic deduplication
   const displayBranches = useMemo(() => {
-    const list: string[] = [];
-    const seen = new Set<string>();
-
-    // Add branches that have transactions or from configured branches
+    const rawCandidates: string[] = [];
     if (branches && branches.length > 0) {
       branches.forEach(b => {
-        const clean = b.trim();
-        if (clean && clean !== 'all' && clean !== 'عام' && !seen.has(clean)) {
-          seen.add(clean);
-          list.push(clean);
+        const clean = (b || '').trim();
+        if (clean && clean !== 'all' && clean !== 'عام') {
+          rawCandidates.push(clean);
         }
       });
     }
-
-    // Also check current day transactions
     transactions.forEach(t => {
-      if (t.branch && t.branch.trim() && t.branch.trim() !== 'عام' && !seen.has(t.branch.trim())) {
-        seen.add(t.branch.trim());
-        list.push(t.branch.trim());
+      const clean = (t.branch || '').trim();
+      if (clean && clean !== 'عام') {
+        rawCandidates.push(clean);
       }
     });
 
-    if (list.length === 0) {
-      return ['سيتي', 'رونزا', 'دار السلام', 'الورده الانيقة', 'تعبئة وتغليف'];
-    }
-
-    return list;
+    return dedupeStringList(rawCandidates);
   }, [branches, transactions]);
 
-  // 2. Filter transactions for the selected day and criteria
+  // 2. Filter transactions strictly by selected day and criteria
   const dayTransactions = useMemo(() => {
     const normSelectedDate = normalizeExcelDate(selectedDate);
 
     return transactions.filter(row => {
-      // Date match
+      // Strict Date match (never leak invalid or missing date rows into a day view)
       const normRowDate = normalizeExcelDate(row.date);
-      if (normRowDate && normSelectedDate && normRowDate !== normSelectedDate) {
+      if (!normRowDate || !normSelectedDate || normRowDate !== normSelectedDate) {
         return false;
       }
 
@@ -126,22 +120,24 @@ export default function BranchMultiColumnJournal({
         return false;
       }
 
-      // Search query
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase();
-        const combined = `${row.employee} ${row.category} ${row.description} ${row.branch}`.toLowerCase();
-        if (!combined.includes(q)) return false;
+      // Search query (Arabic normalized)
+      if (searchQuery.trim() && !isArabicSearchMatch(searchQuery, row.employee, row.category, row.description, row.branch)) {
+        return false;
       }
 
       return true;
     });
   }, [transactions, selectedDate, selectedBranchFilter, selectedEmployeeFilter, searchQuery]);
 
-  // 3. Map transactions into Multi-Column Journal structure
+  // 3. Map operating transactions into Multi-Column Journal structure (excluding custody transfers & payable settlements)
   const { multiColumnRows, totals, branchBreakdown } = useMemo(() => {
     let runningBalanceFils = 0;
     let totalReceiptsFils = 0;
     let totalExpensesFils = 0;
+    let totalTransfersInFils = 0;
+    let totalTransfersOutFils = 0;
+    let totalSettlementsFils = 0;
+    let totalUnpaidAccrualsFils = 0;
     const branchExpenseTotalsFils: Record<string, number> = {};
     let totalOtherExpenseFils = 0;
 
@@ -163,16 +159,44 @@ export default function BranchMultiColumnJournal({
     });
     breakdownMap['أخرى'] = { name: 'فروع أخرى / عام', receiptsFils: 0, expensesFils: 0, count: 0 };
 
-    const rows: MultiColumnRow[] = dayTransactions.map((row, idx) => {
+    const operatingRows: NormalizedReportRow[] = [];
+    dayTransactions.forEach(row => {
       const isTransfer = isTransferType(row.type, row.category, row.description);
+      const isSettlement = isSettlementTransactionType(row.type, row.category, row.description);
+      const isAccrual = isSettlement ? false : isAccrualType(row.type, row.category, row.description);
+      const isExcluded = isExcludedFromOperatingExpense(row.type, row.category, row.description);
+
+      if (isTransfer) {
+        if (row.income > 0) totalTransfersInFils += toFils(row.income);
+        if (row.expense > 0) totalTransfersOutFils += toFils(row.expense);
+        return;
+      }
+      if (isSettlement) {
+        if (row.expense > 0) totalSettlementsFils += toFils(row.expense);
+        return;
+      }
+      if (isAccrual) {
+        if (row.expense > 0) totalUnpaidAccrualsFils += toFils(row.expense);
+        if (row.income <= 0) return;
+      }
+      if (isExcluded && row.income <= 0) {
+        return;
+      }
+      operatingRows.push(row);
+    });
+
+    const rows: MultiColumnRow[] = operatingRows.map((row, idx) => {
+      const isTransfer = false;
       const isAccrual = isAccrualType(row.type, row.category, row.description);
 
-      // Receipts (مقبوضات / وارد)
+      // Operating Receipts only (مقبوضات تشغيلية / مبيعات وتحصيلات)
       const receiptFils = row.income > 0 ? toFils(row.income) : 0;
       const receiptAmount = toKWD(receiptFils);
 
-      // Expenses (مصروفات / من صرف)
-      const expenseFils = (row.expense > 0 && !isAccrual) ? toFils(row.expense) : 0;
+      // Operating Branch Expenses only (مصروفات أفرع فعلية - بدون تحويلات عهد أو سداد مستحقات أو آجل غير مدفوع)
+      const expenseFils = (row.expense > 0 && !isAccrual && !isExcludedFromOperatingExpense(row.type, row.category, row.description))
+        ? toFils(row.expense)
+        : 0;
       const expenseAmount = toKWD(expenseFils);
 
       // Distribute expense across branch columns
@@ -250,6 +274,10 @@ export default function BranchMultiColumnJournal({
       totals: {
         totalReceipts: toKWD(totalReceiptsFils),
         totalExpenses: toKWD(totalExpensesFils),
+        totalTransfersIn: toKWD(totalTransfersInFils),
+        totalTransfersOut: toKWD(totalTransfersOutFils),
+        totalSettlements: toKWD(totalSettlementsFils),
+        totalUnpaidAccruals: toKWD(totalUnpaidAccrualsFils),
         branchExpenseTotals,
         totalOtherExpense: toKWD(totalOtherExpenseFils),
         netBalance: toKWD(totalReceiptsFils - totalExpensesFils),
@@ -299,6 +327,7 @@ export default function BranchMultiColumnJournal({
     if (!el) return;
 
     setPdfLoading(true);
+    setPdfError(null);
     try {
       await exportElementToPDF(el, {
         filename: `يومية_المقبوضات_ومصروفات_الأفرع_${selectedDate}.pdf`,
@@ -308,7 +337,7 @@ export default function BranchMultiColumnJournal({
       });
     } catch (err) {
       console.error('Error exporting PDF:', err);
-      alert('حدث خطأ أثناء تصدير PDF. يرجى المحاولة مرة أخرى.');
+      setPdfError('حدث خطأ أثناء تصدير ملف PDF. يرجى المحاولة مرة أخرى.');
     } finally {
       setPdfLoading(false);
     }
@@ -373,12 +402,12 @@ export default function BranchMultiColumnJournal({
     ];
 
     const branchSummaryRows = branchBreakdown.map(b => {
-      const pct = totals.totalExpenses > 0 ? ((b.expenses / totals.totalExpenses) * 100).toFixed(1) + '%' : '0.0%';
+      const pct = formatSafePercentage(b.expenses, totals.totalExpenses);
       return [
         b.name,
         b.receipts,
         b.expenses,
-        b.receipts - b.expenses,
+        toKWD(toFils(b.receipts) - toFils(b.expenses)),
         pct,
         b.count
       ];
@@ -408,7 +437,7 @@ export default function BranchMultiColumnJournal({
             totals.totalReceipts,
             totals.totalExpenses,
             totals.netBalance,
-            '100%',
+            totals.totalExpenses > 0 ? '100%' : '—',
             multiColumnRows.length
           ]
         }
@@ -417,20 +446,20 @@ export default function BranchMultiColumnJournal({
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6 min-w-0">
       {/* Top Action Toolbar (No Print) */}
       <div className="no-print flex flex-wrap items-center justify-between gap-4 bg-slate-50/80 p-4 rounded-2xl border border-slate-200">
-        <div className="flex items-center gap-3">
-          <div className="p-2.5 bg-emerald-600 text-white rounded-xl shadow-xs">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="p-2.5 bg-emerald-600 text-white rounded-xl shadow-xs shrink-0">
             <Layers size={20} />
           </div>
-          <div>
-            <div className="flex items-center gap-2">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-sm sm:text-base font-black text-slate-900">
                 اليومية التحليلية متعددة الأعمدة (مقبوضات ومصروفات الأفرع)
               </h2>
-              <span className="text-[11px] font-bold text-slate-500">
-                ({multiColumnRows.length} حركة بتاريخ {selectedDate})
+              <span className="text-[11px] font-bold text-slate-500 whitespace-nowrap">
+                (<span className="bidi-ltr">{multiColumnRows.length}</span> حركة بتاريخ <span className="bidi-ltr">{selectedDate}</span>)
               </span>
             </div>
             <p className="text-xs text-slate-500 font-medium">
@@ -441,8 +470,10 @@ export default function BranchMultiColumnJournal({
 
         <div className="flex flex-wrap items-center gap-2">
           <button
+            type="button"
             onClick={() => setShowBranchSummary(!showBranchSummary)}
-            className={`px-3 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer border ${
+            aria-label={showBranchSummary ? 'إخفاء ملخص الأفرع' : 'عرض ملخص الأفرع'}
+            className={`min-h-[40px] px-3 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer border whitespace-nowrap ${
               showBranchSummary 
                 ? 'bg-slate-900 text-white border-slate-900' 
                 : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
@@ -453,33 +484,52 @@ export default function BranchMultiColumnJournal({
           </button>
 
           <button
+            type="button"
             onClick={handleExportPDF}
-            disabled={pdfLoading || multiColumnRows.length === 0}
-            className="px-3.5 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-black flex items-center gap-1.5 shadow-xs transition-all cursor-pointer disabled:opacity-40"
+            disabled={loading || pdfLoading || multiColumnRows.length === 0}
+            aria-label="تصدير اليومية التحليلية إلى PDF"
+            className="min-h-[40px] px-3.5 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-black flex items-center gap-1.5 shadow-xs transition-all cursor-pointer disabled:opacity-40 whitespace-nowrap"
           >
             <FileDown size={14} />
             <span>{pdfLoading ? 'جاري الإنشاء...' : 'تصدير PDF'}</span>
           </button>
 
           <button
+            type="button"
             onClick={handleExportExcel}
-            disabled={multiColumnRows.length === 0}
-            className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black flex items-center gap-1.5 shadow-xs transition-all cursor-pointer disabled:opacity-40"
+            disabled={loading || multiColumnRows.length === 0}
+            aria-label="تصدير اليومية التحليلية إلى إكسيل"
+            className="min-h-[40px] px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black flex items-center gap-1.5 shadow-xs transition-all cursor-pointer disabled:opacity-40 whitespace-nowrap"
           >
             <FileSpreadsheet size={14} />
             <span>تصدير إكسيل</span>
           </button>
 
           <button
+            type="button"
             onClick={handlePrint}
-            disabled={multiColumnRows.length === 0}
-            className="px-4 py-2 bg-slate-950 hover:bg-black text-white rounded-xl text-xs font-black flex items-center gap-1.5 shadow-xs transition-all cursor-pointer disabled:opacity-40"
+            disabled={loading || multiColumnRows.length === 0}
+            aria-label="طباعة اليومية التحليلية الرسمية"
+            className="min-h-[40px] px-4 py-2 bg-slate-950 hover:bg-black text-white rounded-xl text-xs font-black flex items-center gap-1.5 shadow-xs transition-all cursor-pointer disabled:opacity-40 whitespace-nowrap"
           >
             <Printer size={14} />
             <span>طباعة اليومية الرسمية</span>
           </button>
         </div>
       </div>
+
+      {pdfError && (
+        <div className="no-print p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs font-bold text-rose-800 flex items-center justify-between gap-2">
+          <span>{pdfError}</span>
+          <button
+            type="button"
+            onClick={() => setPdfError(null)}
+            className="px-2.5 py-1 bg-white border border-rose-200 rounded-lg text-rose-700 cursor-pointer"
+          >
+            إغلاق
+          </button>
+        </div>
+      )}
 
       {/* Print Options Toolbar (Screen Only) */}
       <div className="no-print">
@@ -615,16 +665,16 @@ export default function BranchMultiColumnJournal({
         </div>
 
         {/* 4 KPI Summary Cards */}
-        <div className="p-6 bg-slate-50/70 border-b border-slate-200">
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="p-4 sm:p-6 bg-slate-50/70 border-b border-slate-200">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             {/* Card 1: Receipts (المقبوضات) */}
-            <div className="bg-white p-4 rounded-2xl border-2 border-emerald-300 shadow-xs">
+            <div className="bg-white p-4 rounded-2xl border-2 border-emerald-300 shadow-xs min-w-0">
               <div className="flex items-center justify-between text-emerald-700 mb-1">
                 <span className="text-xs font-black uppercase">إجمالي المقبوضات (وارد +)</span>
                 <TrendingUp size={18} />
               </div>
-              <p className="text-2xl font-black text-emerald-800 font-mono">
-                {formatKWD(totals.totalReceipts)} <span className="text-xs font-bold font-sans">د.ك</span>
+              <p className="fluid-kpi font-black text-emerald-800 font-mono">
+                <span className="bidi-ltr">{formatKWD(totals.totalReceipts)}</span> <span className="text-xs font-bold font-sans">د.ك</span>
               </p>
               <p className="text-[11px] text-slate-500 font-bold mt-1">
                 مبيعات نقدية، تحصيلات، وتغذية عهد واردة
@@ -632,31 +682,31 @@ export default function BranchMultiColumnJournal({
             </div>
 
             {/* Card 2: Branch Expenses (المصروفات) */}
-            <div className="bg-white p-4 rounded-2xl border-2 border-rose-200 shadow-xs">
+            <div className="bg-white p-4 rounded-2xl border-2 border-rose-200 shadow-xs min-w-0">
               <div className="flex items-center justify-between text-rose-600 mb-1">
                 <span className="text-xs font-black uppercase">إجمالي مصروفات الأفرع (-)</span>
                 <TrendingDown size={18} />
               </div>
-              <p className="text-2xl font-black text-rose-700 font-mono">
-                {formatKWD(totals.totalExpenses)} <span className="text-xs font-bold font-sans">د.ك</span>
+              <p className="fluid-kpi font-black text-rose-700 font-mono">
+                <span className="bidi-ltr">{formatKWD(totals.totalExpenses)}</span> <span className="text-xs font-bold font-sans">د.ك</span>
               </p>
               <p className="text-[11px] text-slate-500 font-bold mt-1">
-                موزعة عبر {displayBranches.length} أفرع ومواقع تشغيلية
+                موزعة عبر <span className="bidi-ltr">{displayBranches.length}</span> أفرع ومواقع تشغيلية
               </p>
             </div>
 
             {/* Card 3: Net Cash Flow (الصافي) */}
-            <div className={`bg-white p-4 rounded-2xl border-2 shadow-xs ${
+            <div className={`bg-white p-4 rounded-2xl border-2 shadow-xs min-w-0 ${
               totals.netBalance >= 0 ? 'border-blue-200' : 'border-amber-300'
             }`}>
               <div className="flex items-center justify-between text-slate-700 mb-1">
                 <span className="text-xs font-black uppercase">صافي حركة النقدية لليوم</span>
                 <Coins size={18} className={totals.netBalance >= 0 ? 'text-blue-600' : 'text-amber-600'} />
               </div>
-              <p className={`text-2xl font-black font-mono ${
+              <p className={`fluid-kpi font-black font-mono ${
                 totals.netBalance >= 0 ? 'text-blue-700' : 'text-amber-700'
               }`}>
-                {totals.netBalance >= 0 ? '+' : ''}{formatKWD(totals.netBalance)} <span className="text-xs font-bold font-sans">د.ك</span>
+                <span className="bidi-ltr">{totals.netBalance >= 0 ? '+' : ''}{formatKWD(totals.netBalance)}</span> <span className="text-xs font-bold font-sans">د.ك</span>
               </p>
               <p className="text-[11px] text-slate-500 font-bold mt-1">
                 {totals.netBalance >= 0 ? 'فائض نقدي موجب باليومية' : 'عجز / منصرف يتجاوز المقبوضات'}
@@ -664,13 +714,13 @@ export default function BranchMultiColumnJournal({
             </div>
 
             {/* Card 4: Operations Count */}
-            <div className="bg-slate-900 text-white p-4 rounded-2xl border border-slate-800 shadow-xs">
+            <div className="bg-slate-900 text-white p-4 rounded-2xl border border-slate-800 shadow-xs min-w-0">
               <div className="flex items-center justify-between text-slate-300 mb-1">
                 <span className="text-xs font-black uppercase">عدد العمليات المسجلة</span>
                 <CheckCircle2 size={18} className="text-emerald-400" />
               </div>
-              <p className="text-2xl font-black text-emerald-400 font-mono">
-                {multiColumnRows.length} <span className="text-xs font-bold font-sans text-slate-300">حركة</span>
+              <p className="fluid-kpi font-black text-emerald-400 font-mono">
+                <span className="bidi-ltr">{multiColumnRows.length}</span> <span className="text-xs font-bold font-sans text-slate-300">حركة</span>
               </p>
               <p className="text-[11px] text-slate-400 font-bold mt-1">
                 بيان يومي معتمد وموثق محاسبياً
@@ -708,27 +758,27 @@ export default function BranchMultiColumnJournal({
                 </thead>
                 <tbody className="divide-y divide-slate-200">
                   {branchBreakdown.map((b, idx) => {
-                    const net = b.receipts - b.expenses;
-                    const pct = totals.totalExpenses > 0 ? ((b.expenses / totals.totalExpenses) * 100).toFixed(1) : '0.0';
+                    const net = toKWD(toFils(b.receipts) - toFils(b.expenses));
+                    const pct = formatSafePercentage(b.expenses, totals.totalExpenses);
                     return (
                       <tr key={idx} className="hover:bg-slate-50">
                         <td className="py-2 px-3 font-black text-slate-900 flex items-center gap-1.5">
                           <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
                           <span>{b.name}</span>
                         </td>
-                        <td className="py-2 px-3 font-mono font-bold text-emerald-700 text-left">
+                        <td className="py-2 px-3 font-mono font-bold text-emerald-700 text-left bidi-ltr">
                           {b.receipts > 0 ? `+${formatKWD(b.receipts)}` : '-'}
                         </td>
-                        <td className="py-2 px-3 font-mono font-bold text-rose-700 text-left">
+                        <td className="py-2 px-3 font-mono font-bold text-rose-700 text-left bidi-ltr">
                           {b.expenses > 0 ? `-${formatKWD(b.expenses)}` : '-'}
                         </td>
-                        <td className={`py-2 px-3 font-mono font-black text-left ${net >= 0 ? 'text-blue-700' : 'text-amber-700'}`}>
+                        <td className={`py-2 px-3 font-mono font-black text-left bidi-ltr ${net >= 0 ? 'text-blue-700' : 'text-amber-700'}`}>
                           {net >= 0 ? '+' : ''}{formatKWD(net)} د.ك
                         </td>
-                        <td className="py-2 px-3 text-center font-mono text-slate-600 font-bold">
-                          {pct}%
+                        <td className="py-2 px-3 text-center font-mono text-slate-600 font-bold bidi-ltr">
+                          {pct}
                         </td>
-                        <td className="py-2 px-3 text-center font-mono text-slate-600">
+                        <td className="py-2 px-3 text-center font-mono text-slate-600 bidi-ltr">
                           {b.count}
                         </td>
                       </tr>
@@ -738,27 +788,45 @@ export default function BranchMultiColumnJournal({
                 <tfoot>
                   <tr className="bg-slate-100 font-black border-t-2 border-slate-300">
                     <td className="py-2 px-3 text-slate-900">إجمالي الأفرع</td>
-                    <td className="py-2 px-3 font-mono text-emerald-800 text-left">
+                    <td className="py-2 px-3 font-mono text-emerald-800 text-left bidi-ltr">
                       {formatKWD(totals.totalReceipts)} د.ك
                     </td>
-                    <td className="py-2 px-3 font-mono text-rose-700 text-left">
+                    <td className="py-2 px-3 font-mono text-rose-700 text-left bidi-ltr">
                       {formatKWD(totals.totalExpenses)} د.ك
                     </td>
-                    <td className={`py-2 px-3 font-mono text-left ${totals.netBalance >= 0 ? 'text-blue-800' : 'text-amber-800'}`}>
+                    <td className={`py-2 px-3 font-mono text-left bidi-ltr ${totals.netBalance >= 0 ? 'text-blue-800' : 'text-amber-800'}`}>
                       {totals.netBalance >= 0 ? '+' : ''}{formatKWD(totals.netBalance)} د.ك
                     </td>
-                    <td className="py-2 px-3 text-center font-mono">100%</td>
-                    <td className="py-2 px-3 text-center font-mono">{multiColumnRows.length}</td>
+                    <td className="py-2 px-3 text-center font-mono bidi-ltr">{totals.totalExpenses > 0 ? '100%' : '—'}</td>
+                    <td className="py-2 px-3 text-center font-mono bidi-ltr">{multiColumnRows.length}</td>
                   </tr>
                 </tfoot>
               </table>
             </div>
+            {(totals.totalTransfersIn > 0 || totals.totalTransfersOut > 0 || totals.totalSettlements > 0 || totals.totalUnpaidAccruals > 0) && (
+              <div className="mt-3 p-3 bg-blue-50/70 border border-blue-200 rounded-xl flex flex-wrap items-center gap-3 text-[11px] font-bold text-blue-950">
+                <Info size={15} className="text-blue-700 shrink-0" />
+                <span>تم استبعاد الحركات غير التشغيلية من مصروفات ومقبوضات الأفرع أعلاه (مع إثباتها في تقفيل الصندوق):</span>
+                {totals.totalTransfersIn > 0 && (
+                  <span>تحويلات عهد واردة: <strong className="font-mono bidi-ltr">{formatKWD(totals.totalTransfersIn)} د.ك</strong></span>
+                )}
+                {totals.totalTransfersOut > 0 && (
+                  <span>تحويلات عهد صادرة: <strong className="font-mono bidi-ltr">{formatKWD(totals.totalTransfersOut)} د.ك</strong></span>
+                )}
+                {totals.totalSettlements > 0 && (
+                  <span>سداد مستحقات آجلة: <strong className="font-mono bidi-ltr">{formatKWD(totals.totalSettlements)} د.ك</strong></span>
+                )}
+                {totals.totalUnpaidAccruals > 0 && (
+                  <span>فواتير آجلة غير مسددة: <strong className="font-mono bidi-ltr">{formatKWD(totals.totalUnpaidAccruals)} د.ك</strong></span>
+                )}
+              </div>
+            )}
           </div>
         )}
 
         {/* Main Multi-Column Table (الجدول التحليلي متعدد الأعمدة) */}
-        <div className="p-6">
-          <div className="flex items-center justify-between mb-3">
+        <div className="p-4 sm:p-6">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
             <div className="flex items-center gap-2">
               <Calendar size={18} className="text-emerald-600" />
               <h3 className="text-sm font-black text-slate-900">
@@ -766,18 +834,27 @@ export default function BranchMultiColumnJournal({
               </h3>
             </div>
             <span className="text-xs font-mono font-bold text-slate-500">
-              {multiColumnRows.length} حركة مسجلة
+              <span className="bidi-ltr">{multiColumnRows.length}</span> حركة مسجلة
             </span>
           </div>
 
-          {multiColumnRows.length === 0 ? (
+          {loading && transactions.length === 0 ? (
+            <div className="space-y-3 py-6">
+              {[1, 2, 3, 4].map((s) => (
+                <div key={s} className="h-12 bg-slate-100 rounded-xl animate-pulse" />
+              ))}
+              <p className="text-center text-xs font-bold text-slate-500 pt-1">
+                جاري تحميل اليومية التحليلية بالأفرع...
+              </p>
+            </div>
+          ) : multiColumnRows.length === 0 ? (
             <div className="py-16 text-center text-slate-400 bg-slate-50/50 rounded-2xl border border-dashed border-slate-300">
-              <p className="text-sm font-bold text-slate-700">لا توجد حركات مالية مسجلة لتاريخ {selectedDate}.</p>
+              <p className="text-sm font-bold text-slate-700">لا توجد حركات مالية مسجلة لتاريخ <span className="bidi-ltr">{selectedDate}</span>.</p>
               <p className="text-xs text-slate-400 mt-1">اختر تاريخاً آخر أو قم بتعديل فلاتر البحث.</p>
             </div>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs text-right border-collapse">
+            <div className="overflow-x-auto max-h-[65vh] rounded-xl border border-slate-200">
+              <table className="w-full text-xs text-right border-collapse sticky-table">
                 {/* Two-tier Table Header */}
                 <thead>
                   {/* Top Tier Header */}

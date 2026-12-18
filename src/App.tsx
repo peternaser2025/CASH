@@ -17,10 +17,13 @@ import {
 } from 'firebase/auth';
 import { auth } from './firebase';
 import { motion, AnimatePresence } from 'motion/react';
-import { gasService } from './services/gasService';
+import { gasService, GasHealthCheckResult } from './services/gasService';
+import { apiService } from './services/apiService';
+import { invalidateCanonicalData, fetchCanonicalBalances } from './services/canonicalDataService';
 import { BRANCHES, CATEGORIES } from './constants';
 import { EmployeeBalance } from './types';
 import { workspaceService } from './services/workspaceService';
+import { formatKuwaitDateLabel } from './utils/kuwaitTime';
 
 // Layout & Authentication
 import Sidebar, { TabId } from './components/layout/Sidebar';
@@ -45,7 +48,8 @@ import OrdersManager from './components/OrdersManager';
 import SettingsManager from './components/SettingsManager';
 
 export default function App() {
-  const [user, setUser] = useState<User | any>(null);
+  const [user, setUser] = useState<User | null>(null);
+  const [userRole, setUserRole] = useState<'admin' | 'user' | null>(null);
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<TabId>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -55,6 +59,8 @@ export default function App() {
   const [branches, setBranches] = useState<string[]>(BRANCHES);
   const [categories, setCategories] = useState<string[]>(CATEGORIES);
   const [loadingData, setLoadingData] = useState(false);
+  const [dataLoadError, setDataLoadError] = useState<string | null>(null);
+  const [balancesSourceLabel, setBalancesSourceLabel] = useState<string | null>(null);
   const [prefilledEmployee, setPrefilledEmployee] = useState<string | undefined>(undefined);
 
   // Custody Alert Threshold & Counter
@@ -67,83 +73,72 @@ export default function App() {
     return balances.filter(b => b.balance <= savedThreshold).length;
   }, [balances]);
 
-  // Live connection status with Google Sheets
+  // Live read-only connection health status with Google Sheets
   const [gasConnected, setGasConnected] = useState<boolean | null>(null);
   const [gasChecking, setGasChecking] = useState<boolean>(false);
+  const [gasHealth, setGasHealth] = useState<GasHealthCheckResult | null>(null);
 
   const checkGasConnection = async () => {
     setGasChecking(true);
     try {
-      const url = gasService.getGasUrl();
-      if (!url || url.includes('...')) {
-        setGasConnected(false);
-        setGasChecking(false);
-        return;
-      }
-      
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 8000);
-      
-      const response = await fetch(url, { 
-        method: 'GET',
-        redirect: 'follow',
-        signal: controller.signal
+      const health = await gasService.checkHealthReadOnly();
+      setGasHealth(health);
+      setGasConnected(health.connected);
+    } catch (err: any) {
+      console.warn('GAS connection check failed:', err);
+      setGasHealth({
+        success: false,
+        connected: false,
+        status: 'network_error',
+        reasonCode: 'CORS_OR_NETWORK',
+        readOnly: true,
+        checkedAt: new Date().toISOString(),
+        error: err?.message || 'تعذر التحقق من اتصال Google Sheets حالياً.'
       });
-      clearTimeout(timeoutId);
-      
-      if (response.ok) {
-        setGasConnected(true);
-      } else {
-        setGasConnected(false);
-      }
-    } catch (err) {
-      console.warn("GAS connection check failed:", err);
       setGasConnected(false);
     } finally {
       setGasChecking(false);
     }
   };
 
-  // Monitor Authentication State and seed Admin automatically to GAS
+  // Monitor Authentication State cleanly via Firebase Auth only
   useEffect(() => {
     checkGasConnection();
 
-    const seedAdminAutomatically = async () => {
-      try {
-        await gasService.addUser('daralsalam2factory@gmail.com', 'admin', 'المدير العام (مسؤول)', 'admin');
-      } catch (err) {
-        console.warn("Could not automatically seed admin account on mount:", err);
-      }
-    };
-    seedAdminAutomatically();
+    // Purge any stale legacy unverified session keys
+    try {
+      localStorage.removeItem('gas_user_session');
+    } catch {}
 
-    const savedGASUser = localStorage.getItem('gas_user_session');
-    if (savedGASUser) {
-      try {
-        setUser(JSON.parse(savedGASUser));
-        setLoading(false);
-        return;
-      } catch (e) {
-        localStorage.removeItem('gas_user_session');
-      }
-    }
-
-    const unsubscribe = onAuthStateChanged(auth, (u) => {
-      if (!localStorage.getItem('gas_user_session')) {
-        setUser(u);
+    const unsubscribe = onAuthStateChanged(auth, async (u) => {
+      setUser(u);
+      if (u) {
+        const profile = await apiService.getSessionRole();
+        setUserRole(profile?.role || 'user');
+      } else {
+        workspaceService.setAccessToken(null);
+        setUserRole(null);
       }
       setLoading(false);
     });
     return unsubscribe;
   }, []);
 
-  // Fetch data from GAS Service
+  // Fetch data via canonical read-only service
   const fetchData = async (forceRefresh: boolean = false) => {
     setLoadingData(true);
+    setDataLoadError(null);
     try {
-      const bData = await gasService.getBalances(forceRefresh);
-      setBalances(bData);
-      
+      if (forceRefresh) {
+        invalidateCanonicalData();
+      }
+      const canonical = await fetchCanonicalBalances(forceRefresh);
+      setBalances(canonical.balances);
+      setBalancesSourceLabel(canonical.meta.sourceLabelAr);
+      if (canonical.meta.error) {
+        setDataLoadError(canonical.meta.error);
+      }
+
       const settings = await gasService.getSettings();
       if (settings.branches && settings.branches.length > 0) {
         setBranches(settings.branches);
@@ -151,8 +146,10 @@ export default function App() {
       if (settings.categories && settings.categories.length > 0) {
         setCategories(settings.categories);
       }
-    } catch (err) {
-      console.error("Error fetching data:", err);
+    } catch (err: any) {
+      console.error('Error fetching data:', err);
+      setDataLoadError(err?.message || 'تعذر جلب أرصدة العهد من Google Sheets أو الخادم.');
+      setBalancesSourceLabel('غير متاح / فشل التحميل');
     } finally {
       setLoadingData(false);
     }
@@ -164,94 +161,45 @@ export default function App() {
     }
   }, [user]);
 
-  // Google Login Handler
+  // Google Login Handler (basic authentication only — least privilege)
   const handleGoogleLogin = async () => {
     const provider = new GoogleAuthProvider();
-    provider.addScope('https://www.googleapis.com/auth/spreadsheets');
-    provider.addScope('https://www.googleapis.com/auth/drive');
-    provider.addScope('https://www.googleapis.com/auth/documents');
-    provider.addScope('https://www.googleapis.com/auth/tasks');
     try {
-      const result = await signInWithPopup(auth, provider);
-      const credential = GoogleAuthProvider.credentialFromResult(result);
-      if (credential?.accessToken) {
-        workspaceService.setAccessToken(credential.accessToken);
-      }
+      await signInWithPopup(auth, provider);
     } catch (error: any) {
       console.error("Google login failed", error);
-      let errMsg = "فشل تسجيل الدخول باستخدام Google (" + (error.code || error.message) + "). يرجى استخدام اسم المستخدم وكلمة المرور (admin / admin) أو الدخول التجريبي الفوري.";
+      let errMsg = "فشل تسجيل الدخول باستخدام Google (" + (error.code || error.message) + ").";
       if (error.code === 'auth/unauthorized-domain') {
-        errMsg = "نطاق التطبيق (Domain) غير مضاف في قائمة النطاقات المصرح بها لـ Google OAuth في Firebase Console. يمكنك تسجيل الدخول بـ (admin / admin) أو عبر زر 'الدخول التجريبي الفوري'.";
+        errMsg = "نطاق التطبيق (Domain) غير مضاف في قائمة النطاقات المصرح بها لـ Google OAuth في Firebase Console.";
       } else if (error.code === 'auth/popup-blocked') {
-        errMsg = "تم حظر نافذة تسجيل الدخول المنبثقة من قبل المتصفح. يرجى استخدام تسجيل الدخول بالبريد الإلكتروني أو فتح التطبيق في نافذة جديدة.";
+        errMsg = "تم حظر نافذة تسجيل الدخول المنبثقة من قبل المتصفح. يرجى السماح بالنوافذ المنبثقة أو استخدام البريد الإلكتروني.";
       }
       throw new Error(errMsg);
     }
   };
 
-  // Email / Password Authentication Handler
+  // Email / Password Authentication Handler (strictly Firebase Auth)
   const handleEmailAuth = async (emailInput: string, passwordInput: string, isSignUpMode: boolean): Promise<{ success: boolean; error?: string; message?: string }> => {
-    if (!emailInput.trim() || !passwordInput.trim()) {
-      return { success: false, error: "يرجى كتابة اسم المستخدم/البريد وكلمة المرور" };
-    }
-
-    // Quick admin credentials
-    if (emailInput.trim().toLowerCase() === 'admin' && passwordInput === 'admin') {
-      const gasUser = {
-        email: 'daralsalam2factory@gmail.com',
-        displayName: 'المدير العام (مسؤول)',
-        photoURL: 'https://api.dicebear.com/7.x/bottts/svg?seed=admin',
-        isGAS: true
-      };
-      localStorage.setItem('gas_user_session', JSON.stringify(gasUser));
-      setUser(gasUser);
-      return { success: true, message: "تم تسجيل الدخول بنجاح كمسؤول (admin)!" };
+    const trimmedEmail = emailInput.trim();
+    if (!trimmedEmail || !passwordInput.trim()) {
+      return { success: false, error: "يرجى كتابة البريد الإلكتروني وكلمة المرور" };
     }
 
     try {
       if (isSignUpMode) {
-        await createUserWithEmailAndPassword(auth, emailInput, passwordInput);
-        try {
-          await gasService.addUser(emailInput, passwordInput, 'المدير العام (مسؤول)', 'admin');
-        } catch (gasErr) {
-          console.warn("Failed to write credentials to Google Sheet", gasErr);
-        }
-        return { success: true, message: "تم إنشاء الحساب بنجاح وتجهيز النظام وربطه بـ Google Sheets!" };
+        await createUserWithEmailAndPassword(auth, trimmedEmail, passwordInput);
+        return { success: true, message: "تم إنشاء الحساب بنجاح وتسجيل الدخول." };
       } else {
-        let gasSuccess = false;
-        try {
-          const gasResult = await gasService.checkLogin(emailInput, passwordInput);
-          if (gasResult && gasResult.success) {
-            const gasUser = {
-              email: emailInput,
-              displayName: gasResult.displayName || 'المدير العام (مسؤول)',
-              photoURL: 'https://api.dicebear.com/7.x/bottts/svg?seed=admin',
-              isGAS: true
-            };
-            localStorage.setItem('gas_user_session', JSON.stringify(gasUser));
-            setUser(gasUser);
-            gasSuccess = true;
-            return { success: true, message: "تم تسجيل الدخول بنجاح عبر قاعدة بيانات Excel (جوجل شيت)!" };
-          } else if (gasResult && gasResult.error && gasResult.error.includes("غير صحيحة")) {
-            return { success: false, error: gasResult.error };
-          }
-        } catch (gasErr) {
-          console.warn("GAS login check failed, falling back to Firebase Auth", gasErr);
-        }
-
-        if (!gasSuccess) {
-          await signInWithEmailAndPassword(auth, emailInput, passwordInput);
-          return { success: true };
-        }
+        await signInWithEmailAndPassword(auth, trimmedEmail, passwordInput);
+        return { success: true };
       }
-      return { success: true };
     } catch (error: any) {
       console.error("Email auth failed", error);
       let msg = "حدث خطأ أثناء تسجيل الدخول. يرجى المحاولة مرة أخرى.";
-      if (error.code === 'auth/wrong-password') {
-        msg = "كلمة المرور غير صحيحة.";
+      if (error.code === 'auth/wrong-password' || error.code === 'auth/invalid-credential') {
+        msg = "البريد الإلكتروني أو كلمة المرور غير صحيحة.";
       } else if (error.code === 'auth/user-not-found') {
-        msg = "البريد الإلكتروني غير مسجل في النظام. يرجى إنشاء حساب جديد.";
+        msg = "البريد الإلكتروني غير مسجل في النظام.";
       } else if (error.code === 'auth/email-already-in-use') {
         msg = "البريد الإلكتروني مستخدم بالفعل.";
       } else if (error.code === 'auth/weak-password') {
@@ -263,25 +211,15 @@ export default function App() {
     }
   };
 
-  // Tester Bypass
-  const handleBypassLogin = () => {
-    const adminUser = {
-      email: 'daralsalam2factory@gmail.com',
-      displayName: 'المدير العام (مسؤول)',
-      photoURL: 'https://api.dicebear.com/7.x/bottts/svg?seed=admin',
-      isGAS: true
-    };
-    localStorage.setItem('gas_user_session', JSON.stringify(adminUser));
-    setUser(adminUser);
-  };
-
   // Logout Handler
   const handleLogout = () => {
-    localStorage.removeItem('gas_user_session');
+    workspaceService.setAccessToken(null);
     signOut(auth).then(() => {
       setUser(null);
+      setUserRole(null);
     }).catch(() => {
       setUser(null);
+      setUserRole(null);
     });
   };
 
@@ -294,22 +232,22 @@ export default function App() {
 
   if (loading) {
     return (
-      <div className="h-screen w-screen flex flex-col items-center justify-center bg-gray-50" dir="rtl">
+      <div className="h-dvh w-screen flex flex-col items-center justify-center bg-gray-50" dir="rtl">
         <div className="animate-spin rounded-full h-12 w-12 border-b-4 border-emerald-600 mb-4"></div>
-        <p className="text-gray-600 font-bold">جاري تحميل النظام المالي...</p>
+        <p className="text-gray-600 font-bold">جاري التحقق من الجلسة وتحميل النظام المالي...</p>
       </div>
     );
   }
 
-  // Render Authentication Modal if user not logged in
+  // Require verified sign-in before rendering financial data
   if (!user) {
     return (
       <AuthManager 
         onEmailAuth={handleEmailAuth}
         onGoogleLogin={handleGoogleLogin}
-        onBypassLogin={handleBypassLogin}
         gasConnected={gasConnected}
         gasChecking={gasChecking}
+        gasHealth={gasHealth}
         onRetryGas={checkGasConnection}
       />
     );
@@ -326,6 +264,7 @@ export default function App() {
       case 'journal-entries': return 'دفتر ومولد القيود المحاسبية اليومية المزدوجة';
       case 'budgets': return 'سقف الموازنات التقديرية وضبط الانحرافات';
       case 'employees': return 'إدارة الموظفين وصلاحيات العهد';
+      case 'settings': return 'الإعدادات المركزية وبيانات المنشأة';
       case 'profit-loss': return 'حساب ومطابقة الأرباح والخسائر للفروع';
       case 'cost-control': return 'رادار ضبط التكاليف وكشف الهدر المالي';
       case 'accruals': return 'دفتر المشتريات الآجلة والالتزامات المستحقة';
@@ -343,72 +282,70 @@ export default function App() {
   };
 
   return (
-    <div className="flex h-screen bg-[#F0F2F5] overflow-hidden" dir="rtl">
-      {/* Sidebar - Structured Enterprise Arabic Navigation */}
+    <div className="flex min-h-dvh h-dvh w-full max-w-full bg-[#F0F2F5] overflow-hidden print:h-auto print:min-h-0 print:overflow-visible" dir="rtl">
       <Sidebar
         activeTab={activeTab}
         onNavigate={navigateTo}
         mobileMenuOpen={mobileMenuOpen}
         onCloseMobileMenu={() => setMobileMenuOpen(false)}
-        user={user}
+        user={{ ...user, role: userRole }}
         onLogout={handleLogout}
         activeCustodyAlertsCount={activeCustodyAlertsCount}
         balancesCount={balances.length}
         gasConnected={gasConnected}
       />
 
-      {/* Main Content Area */}
-      <main className="flex-1 flex flex-col min-w-0 bg-[#F0F2F5] overflow-y-auto print:bg-white print:overflow-visible">
-        {/* Header - Facebook / eBay Style */}
-        <header className="h-16 lg:h-18 bg-white border-b border-[#E4E6EB] flex items-center justify-between px-4 sm:px-6 lg:px-8 sticky top-0 z-40 no-print shrink-0 shadow-xs">
-          <div className="flex items-center gap-3">
+      <main className="flex-1 flex flex-col min-w-0 max-w-full bg-[#F0F2F5] overflow-y-auto overflow-x-hidden print:bg-white print:overflow-visible">
+        <header className="min-h-16 h-auto py-2.5 bg-white border-b border-[#E4E6EB] flex flex-wrap items-center justify-between gap-2.5 px-3 sm:px-6 lg:px-8 sticky top-0 z-40 no-print shrink-0 shadow-xs w-full max-w-full">
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1">
             <button
               onClick={() => setMobileMenuOpen(true)}
-              className="md:hidden p-2 text-[#050505] hover:bg-[#F0F2F5] rounded-xl cursor-pointer"
+              aria-label="فتح القائمة الجانبية"
+              className="md:hidden min-w-[40px] min-h-[40px] flex items-center justify-center p-2 text-[#050505] hover:bg-[#F0F2F5] rounded-xl cursor-pointer shrink-0"
             >
               <Menu size={20} />
             </button>
-            <div className="w-1.5 h-6 bg-[#1877F2] rounded-full"></div>
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="text-[11px] font-black text-[#1877F2] bg-[#E7F3FF] px-2.5 py-0.5 rounded-md">
+            <div className="w-1.5 h-6 bg-[#1877F2] rounded-full shrink-0"></div>
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
+                <span className="text-[11px] font-black text-[#1877F2] bg-[#E7F3FF] px-2.5 py-0.5 rounded-md whitespace-nowrap shrink-0">
                   {getSectionCategory()}
                 </span>
-                <span className="text-[10px] text-[#8A8D91] font-bold">/</span>
-                <h2 className="text-sm sm:text-base lg:text-lg font-black text-[#050505] truncate">
+                <span className="text-[10px] text-[#8A8D91] font-bold shrink-0">/</span>
+                <h2 className="text-sm sm:text-base lg:text-lg font-black text-[#050505] leading-snug whitespace-normal break-words min-w-0">
                   {getSectionTitle()}
                 </h2>
               </div>
             </div>
           </div>
 
-          <div className="flex items-center gap-2 sm:gap-3">
-            {/* Quick Action Button - Facebook Blue */}
+          <div className="flex flex-wrap items-center gap-2 sm:gap-2.5 shrink-0 max-w-full">
             {activeTab !== 'new-transaction' && (
               <button
                 onClick={() => setActiveTab('new-transaction')}
-                className="hidden sm:flex items-center gap-1.5 px-3.5 py-2 bg-[#1877F2] hover:bg-[#166FE5] active:scale-95 text-white text-xs font-black rounded-xl transition-all shadow-xs cursor-pointer"
+                aria-label="تسجيل حركة مالية جديدة"
+                className="flex items-center justify-center gap-1.5 px-3.5 py-2 min-h-[40px] bg-[#1877F2] hover:bg-[#166FE5] active:scale-95 text-white text-xs font-black rounded-xl transition-all shadow-xs cursor-pointer whitespace-nowrap shrink-0"
               >
                 <PlusCircle size={15} />
                 <span>حركة جديدة</span>
               </button>
             )}
 
-            {/* Quick Search Button - Facebook Pill Style */}
             {activeTab !== 'global-search' && (
               <button
                 onClick={() => setActiveTab('global-search')}
-                className="px-3.5 py-2 bg-[#F0F2F5] hover:bg-[#E4E6EB] text-[#050505] text-xs font-bold rounded-full transition-all flex items-center gap-2 cursor-pointer border border-[#CCD0D5]/50"
+                aria-label="البحث والتدقيق المالي"
+                className="px-3.5 py-2 min-h-[40px] bg-[#F0F2F5] hover:bg-[#E4E6EB] text-[#050505] text-xs font-bold rounded-full transition-all flex items-center justify-center gap-2 cursor-pointer border border-[#CCD0D5]/50 whitespace-nowrap shrink-0"
                 title="البحث والتدقيق الشامل"
               >
-                <Search size={15} className="text-[#65676B]" />
-                <span className="hidden md:inline">بحث وتدقيق مالي</span>
+                <Search size={15} className="text-[#65676B] shrink-0" />
+                <span>بحث وتدقيق مالي</span>
               </button>
             )}
 
             {gasConnected === true ? (
-              <div className="hidden sm:flex items-center gap-1.5 px-3 py-1 bg-[#E3FCEF] text-[#00875A] rounded-full border border-[#ABF5D1] text-[11px] font-black">
-                <span className="relative flex h-2 w-2">
+              <div className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] bg-[#E3FCEF] text-[#00875A] rounded-full border border-[#ABF5D1] text-[11px] font-black whitespace-nowrap shrink-0">
+                <span className="relative flex h-2 w-2 shrink-0">
                   <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#00875A] opacity-75"></span>
                   <span className="relative inline-flex rounded-full h-2 w-2 bg-[#00875A]"></span>
                 </span>
@@ -417,48 +354,48 @@ export default function App() {
             ) : gasConnected === false ? (
               <button 
                 onClick={checkGasConnection}
-                className="hidden sm:flex items-center gap-1.5 px-3 py-1 bg-[#FFF0B3] hover:bg-[#FFE380] text-[#974F0C] rounded-full border border-[#FFE380] text-[11px] font-black transition-all cursor-pointer"
+                aria-label="إعادة فحص الاتصال بسحابة Google"
+                className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 min-h-[40px] bg-[#FFF0B3] hover:bg-[#FFE380] text-[#974F0C] rounded-full border border-[#FFE380] text-[11px] font-black transition-all cursor-pointer whitespace-nowrap shrink-0"
               >
                 ⚠️ إعادة فحص الاتصال
               </button>
             ) : (
-              <div className="hidden sm:flex items-center gap-1.5 px-3 py-1 bg-[#F0F2F5] text-[#65676B] rounded-full border border-[#E4E6EB] text-[11px] font-bold animate-pulse">
+              <div className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 bg-[#F0F2F5] text-[#65676B] rounded-full border border-[#E4E6EB] text-[11px] font-bold animate-pulse whitespace-nowrap shrink-0">
                 جاري الفحص...
               </div>
             )}
 
             {loadingData && (
-              <div className="flex items-center gap-2 text-xs text-[#65676B] font-bold bg-[#F0F2F5] px-3 py-1 rounded-full border border-[#E4E6EB] animate-pulse">
-                <RefreshCw size={12} className="animate-spin text-[#1877F2]" />
-                <span className="hidden md:inline">جاري التحديث...</span>
+              <div className="flex items-center gap-2 text-xs text-[#65676B] font-bold bg-[#F0F2F5] px-3 py-1.5 min-h-[36px] rounded-full border border-[#E4E6EB] animate-pulse whitespace-nowrap shrink-0">
+                <RefreshCw size={12} className="animate-spin text-[#1877F2] shrink-0" />
+                <span>جاري التحديث...</span>
               </div>
             )}
 
-            {/* Notification Bell */}
             <button
               onClick={() => setActiveTab('dashboard')}
-              className="relative p-2.5 bg-[#F0F2F5] hover:bg-[#E4E6EB] text-[#050505] rounded-full transition-all cursor-pointer group"
+              aria-label="رادار تنبيهات العهد"
+              className="relative min-w-[40px] min-h-[40px] flex items-center justify-center p-2.5 bg-[#F0F2F5] hover:bg-[#E4E6EB] text-[#050505] rounded-full transition-all cursor-pointer group shrink-0"
               title="رادار تنبيهات العهد"
             >
               <BellRing size={17} className={activeCustodyAlertsCount > 0 ? 'text-[#E41E3F] animate-pulse' : 'text-[#65676B]'} />
               {activeCustodyAlertsCount > 0 && (
-                <span className="absolute -top-1 -right-1 px-1.5 py-0.2 bg-[#E41E3F] text-white text-[9px] font-black rounded-full border-2 border-white flex items-center justify-center">
+                <span className="absolute -top-1 -right-1 px-1.5 py-0.2 bg-[#E41E3F] text-white text-[9px] font-black rounded-full border-2 border-white flex items-center justify-center bidi-ltr">
                   {activeCustodyAlertsCount}
                 </span>
               )}
             </button>
 
-            <div className="hidden xl:block text-left pr-2 border-r border-[#E4E6EB]">
-              <p className="text-[9px] font-bold text-[#8A8D91]">اليوم والتاريخ</p>
-              <p className="text-xs font-black text-[#050505] mt-0.5">
-                {new Date().toLocaleDateString('ar-KW', { weekday: 'short', year: 'numeric', month: 'numeric', day: 'numeric' })}
+            <div className="hidden xl:block text-left pr-2 border-r border-[#E4E6EB] shrink-0">
+              <p className="text-[9px] font-bold text-[#8A8D91]">اليوم (توقيت الكويت)</p>
+              <p className="text-xs font-black text-[#050505] mt-0.5 bidi-ltr">
+                {formatKuwaitDateLabel()}
               </p>
             </div>
           </div>
         </header>
 
-        {/* Dynamic Views Panel */}
-        <div className="p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto flex-1 print:p-0 print:max-w-none">
+        <div className="p-3 sm:p-5 lg:p-8 max-w-7xl w-full min-w-0 mx-auto flex-1 print:p-0 print:max-w-none">
           <AnimatePresence mode="wait">
             <motion.div
               key={activeTab}
@@ -466,12 +403,14 @@ export default function App() {
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -12 }}
               transition={{ duration: 0.2 }}
-              className="print:p-0"
+              className="min-w-0 max-w-full print:p-0"
             >
               {activeTab === 'dashboard' && (
                 <Dashboard 
                   balances={balances} 
                   loading={loadingData} 
+                  loadError={dataLoadError}
+                  sourceLabel={balancesSourceLabel}
                   onRefresh={() => fetchData(true)}
                   onFeedCustody={(emp) => {
                     setPrefilledEmployee(emp);
@@ -491,6 +430,7 @@ export default function App() {
                     fetchData(true);
                   }} 
                   employees={employeeNames} 
+                  balances={balances}
                   branches={branches} 
                   categories={categories}
                   initialEmployee={prefilledEmployee}
@@ -599,7 +539,7 @@ export default function App() {
               {activeTab === 'google-tools' && (
                 <GoogleTools 
                   balances={balances} 
-                  onRefresh={fetchData} 
+                  onRefresh={() => fetchData(true)} 
                 />
               )}
             </motion.div>

@@ -26,6 +26,13 @@ import PrintWatermark from './print/PrintWatermark';
 import PrintToolbar from './print/PrintToolbar';
 import PrintSettingsModal from './PrintSettingsModal';
 import { gasService } from '../services/gasService';
+import {
+  fetchCanonicalLedger,
+  fetchCanonicalBalances,
+  invalidateCanonicalData,
+  subscribeDataVersion,
+  CanonicalDataMeta
+} from '../services/canonicalDataService';
 import { ReportFilter, ReportData, EmployeeBalance } from '../types';
 import VoucherModal, { VoucherData } from './VoucherModal';
 import { 
@@ -43,7 +50,12 @@ import {
   isArabicSearchMatch,
   calculateRowCashFlow
 } from '../utils/format';
-import { toFils, toKWD, addMoney, subMoney, sumMoney } from '../utils/money';
+import { toFils, toKWD } from '../utils/money';
+import {
+  formatKuwaitDateLabel,
+  formatSafePercentage,
+  dedupeStringList
+} from '../utils/kuwaitTime';
 
 import ReportTable, { ComputedReportRow } from './report/ReportTable';
 import ReportAnalytics from './report/ReportAnalytics';
@@ -97,11 +109,15 @@ export default function ReportViewer({
     setCurrentBalances(balances);
   }, [balances]);
 
+  const uniqueEmployees = useMemo(() => dedupeStringList(employees), [employees]);
+  const uniqueBranches = useMemo(() => dedupeStringList(branches), [branches]);
+  const uniqueCategories = useMemo(() => dedupeStringList(categories), [categories]);
+
   const refreshLiveBalances = async () => {
     try {
-      const fresh = await gasService.getBalances(true);
-      if (Array.isArray(fresh) && fresh.length > 0) {
-        setCurrentBalances(fresh);
+      const fresh = await fetchCanonicalBalances(true);
+      if (Array.isArray(fresh.balances) && fresh.balances.length > 0) {
+        setCurrentBalances(fresh.balances);
       }
       if (onRefreshBalances) {
         onRefreshBalances();
@@ -112,6 +128,7 @@ export default function ReportViewer({
   };
 
   const [report, setReport] = useState<ReportData | null>(null);
+  const [dataMeta, setDataMeta] = useState<CanonicalDataMeta | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [editingTransaction, setEditingTransaction] = useState<any | null>(null);
@@ -162,39 +179,62 @@ export default function ReportViewer({
   }));
   const [isPrintSettingsModalOpen, setIsPrintSettingsModalOpen] = useState(false);
 
-  // Auto-generate report when initialEmployee is passed from parent (e.g., from Balance cards or Journal)
+  // Load statement via canonical layer
+  const loadStatement = async (targetFilters: ReportFilter, forceRefresh: boolean = false) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const cleanFilters: ReportFilter = {
+        ...targetFilters,
+        type: targetFilters.type === 'All' ? '' : targetFilters.type,
+        startDate: targetFilters.startDate || '',
+        endDate: targetFilters.endDate || ''
+      };
+      const result = await fetchCanonicalLedger(cleanFilters, forceRefresh);
+      setDataMeta(result.meta);
+      if (result.meta.error) {
+        setError(result.meta.error);
+        setReport(null);
+        return;
+      }
+      setError(null);
+      setReport({
+        rows: result.rawRows || [],
+        openingBalance: 0,
+        finalBalance: 0,
+        totalIncome: 0,
+        totalExpense: 0
+      });
+    } catch (err) {
+      console.error('Failed to load statement:', err);
+      setError('حدث خطأ غير متوقع أثناء جلب كشف الحساب. يرجى إعادة المحاولة.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Auto-generate report when initialEmployee is passed from parent
   useEffect(() => {
     if (initialEmployee) {
-      setFilters(prev => ({ 
-        ...prev, 
+      const nextFilters: ReportFilter = {
+        ...filters,
         employee: initialEmployee,
-        startDate: '',
-        endDate: ''
-      }));
-      const cleanFilters = {
-        employee: initialEmployee,
-        branch: '',
-        department: '',
-        type: '',
         startDate: '',
         endDate: ''
       };
-      setLoading(true);
-      setError(null);
-      gasService.getReport(cleanFilters)
-        .then(data => {
-          if (data && Array.isArray(data.rows)) {
-            setReport(data);
-          }
-        })
-        .catch(err => {
-          console.error('Failed to auto-load report for employee:', err);
-        })
-        .finally(() => {
-          setLoading(false);
-        });
+      setFilters(nextFilters);
+      loadStatement(nextFilters, false);
     }
   }, [initialEmployee]);
+
+  useEffect(() => {
+    const unsub = subscribeDataVersion(() => {
+      if (filters.employee || filters.branch) {
+        loadStatement(filters, false);
+      }
+    });
+    return unsub;
+  }, [filters.employee, filters.branch]);
 
   const toggleColumn = (colId: ReportColumnId) => {
     setVisibleColumns(prev => {
@@ -258,42 +298,10 @@ export default function ReportViewer({
 
   const handleGenerate = async (forceRefresh: boolean = false) => {
     if (!filters.employee && !filters.branch) {
-      setError('يرجى اختيار موظف أو فرع على الأقل لتوليد التقرير');
+      setError('يرجى اختيار موظف أو فرع على الأقل لتوليد كشف الحساب.');
       return;
     }
-
-    if (!forceRefresh) {
-      setLoading(true);
-      setError(null);
-      setReport(null);
-    }
-
-    try {
-      const cleanFilters = {
-        ...filters,
-        type: filters.type === 'All' ? '' : filters.type,
-        startDate: filters.startDate || '',
-        endDate: filters.endDate || ''
-      };
-
-      const data = await gasService.getReport(cleanFilters, forceRefresh);
-      
-      if (!data) {
-        if (!forceRefresh) setError('لم يتم العثور على بيانات لهذا البحث. يرجى التأكد من اختيار الموظف الصحيح أو الفترة الزمنية.');
-      } else if (!Array.isArray(data.rows)) {
-        if (!forceRefresh) setError('تنسيق البيانات المستلمة غير صحيح. يرجى مراجعة السيرفر.');
-      } else {
-        setReport(data);
-        if (data.rows.length === 0 && !forceRefresh) {
-          setError('لا توجد حركات مسجلة لهذا الموظف في هذه الفترة.');
-        }
-      }
-    } catch (err) {
-      if (!forceRefresh) setError('حدث خطأ غير متوقع أثناء جلب التقرير.');
-      console.error(err);
-    } finally {
-      if (!forceRefresh) setLoading(false);
-    }
+    await loadStatement(filters, forceRefresh);
   };
 
   const handlePrint = () => {
@@ -429,21 +437,17 @@ export default function ReportViewer({
       setIsEditModalOpen(false);
       
       if (res && res.success !== false) {
+        invalidateCanonicalData();
         showToast('تم حفظ وتحديث الحركة المالية وتحديث الرصيد فورياً', 'success');
         await refreshLiveBalances();
-        if (onRefreshBalances) onRefreshBalances();
         handleGenerate(true);
       } else {
-        showToast(res?.error || 'تم التحديث في الكشف محلياً بنجاح', 'info');
-        await refreshLiveBalances();
-        if (onRefreshBalances) onRefreshBalances();
+        showToast(res?.error || 'تعذر تأكيد التحديث مع المصدر، يرجى المحاولة لاحقاً.', 'warning');
       }
     } catch (err: any) {
       setIsUpdating(false);
       setIsEditModalOpen(false);
-      showToast('تم حفظ التعديل محلياً في الكشف', 'info');
-      await refreshLiveBalances();
-      if (onRefreshBalances) onRefreshBalances();
+      showToast('تعذر إتمام التحديث في المصدر الرئيسي، يرجى التحقق من الاتصال.', 'error');
     }
   };
 
@@ -638,8 +642,8 @@ export default function ReportViewer({
                          !!(filters.targetMonth && filters.targetMonth !== 'All' && filters.targetMonth !== 'الكل' && filters.targetMonth !== '') ||
                          accrualFilter !== 'All';
 
-  // Ending cash balance is universally: Opening Balance + Total Inflow - Total Cash Outflow
-  const cashEndingBalanceFils = initialOpeningBalanceFils + totalDisplayIncomeFils - totalDisplayCashExpenseFils;
+  // Period ending cash balance is always anchored to full period scope (never skewed by keyword/month/accrual display filters)
+  const cashEndingBalanceFils = initialOpeningBalanceFils + periodNetCashFils;
 
   const initialOpeningBalance = toKWD(initialOpeningBalanceFils);
   const filteredIn = toKWD(totalDisplayIncomeFils);
@@ -675,15 +679,15 @@ export default function ReportViewer({
     if (visibleColumns.balance) openingRow.push(initialOpeningBalance);
 
     const rows: (string | number)[][] = [openingRow];
-    const categoryTotals: Record<string, { count: number; totalExpense: number; totalIncome: number }> = {};
+    const categoryTotals: Record<string, { count: number; totalExpenseFils: number; totalIncomeFils: number }> = {};
     
     computedRows.forEach(row => {
       if (!categoryTotals[row.category]) {
-        categoryTotals[row.category] = { count: 0, totalExpense: 0, totalIncome: 0 };
+        categoryTotals[row.category] = { count: 0, totalExpenseFils: 0, totalIncomeFils: 0 };
       }
       categoryTotals[row.category].count += 1;
-      categoryTotals[row.category].totalExpense += row.expense;
-      categoryTotals[row.category].totalIncome += row.income;
+      categoryTotals[row.category].totalExpenseFils += toFils(row.expense);
+      categoryTotals[row.category].totalIncomeFils += toFils(row.income);
 
       const r: (string | number)[] = [];
       if (visibleColumns.date) r.push(row.date);
@@ -699,13 +703,24 @@ export default function ReportViewer({
       rows.push(r);
     });
 
+    const totalsRow: (string | number)[] = [];
+    if (visibleColumns.date) totalsRow.push('الإجمالي النهائي');
+    if (visibleColumns.branch) totalsRow.push('-');
+    if (visibleColumns.category) totalsRow.push('-');
+    if (visibleColumns.opType) totalsRow.push('-');
+    if (visibleColumns.category) totalsRow.push('-');
+    if (visibleColumns.description) totalsRow.push('مجموع الحركات المفلترة');
+    if (visibleColumns.income) totalsRow.push(filteredIn);
+    if (visibleColumns.expense) totalsRow.push(filteredCashOut);
+    if (visibleColumns.balance) totalsRow.push(cashEndingBalance);
+
     const categoryBreakdownRows = Object.entries(categoryTotals).map(([catName, stat]) => {
-      const sharePercentage = filteredCashOut > 0 ? ((stat.totalExpense / filteredCashOut) * 100).toFixed(1) + '%' : '0%';
+      const sharePercentage = formatSafePercentage(toKWD(stat.totalExpenseFils), filteredCashOut);
       return [
         catName,
         stat.count,
-        stat.totalIncome,
-        stat.totalExpense,
+        toKWD(stat.totalIncomeFils),
+        toKWD(stat.totalExpenseFils),
         sharePercentage
       ];
     });
@@ -714,7 +729,7 @@ export default function ReportViewer({
       fileName,
       sheetName: 'كشف الحساب التفصيلي',
       reportTitle: 'كشف الحساب المالي والعهد التفصيلي للموظف',
-      subtitle: `الموظف المسؤول: ${filters.employee || 'كافة الموظفين'} | الفرع: ${filters.branch || 'كافة الفروع'} | الفترة: من ${filters.startDate} إلى ${filters.endDate}`,
+      subtitle: `الموظف المسؤول: ${filters.employee || 'كافة الموظفين'} | الفرع: ${filters.branch || 'كافة الفروع'} | الفترة: من ${filters.startDate || 'البداية'} إلى ${filters.endDate || 'الآن'}`,
       summaryCards: [
         { label: 'الرصيد الافتتاحي (د.ك)', value: initialOpeningBalance },
         { label: 'إجمالي التوريدات والمقبوضات (+)', value: filteredIn },
@@ -724,19 +739,7 @@ export default function ReportViewer({
       ],
       headers,
       rows,
-      totalsRow: [
-        'الإجمالي النهائي',
-        '-',
-        '-',
-        '-',
-        '-',
-        '-',
-        'مجموع الحركات المفلترة',
-        '-',
-        filteredIn,
-        filteredCashOut,
-        cashEndingBalance
-      ],
+      totalsRow,
       sections: [
         {
           title: 'جدول تفصيلي بمشتريات ومصاريف كل بند على حدة (ملخص التصنيفات)',
@@ -747,7 +750,7 @@ export default function ReportViewer({
             computedRows.length,
             filteredIn,
             filteredCashOut,
-            '100%'
+            filteredCashOut > 0 ? '100%' : '—'
           ]
         }
       ]
@@ -866,72 +869,88 @@ export default function ReportViewer({
         description: row.description
       });
       if (res && res.success !== false) {
+        invalidateCanonicalData();
         showToast('تم حذف الحركة المالية وتحديث الرصيد بنجاح', 'success');
         await refreshLiveBalances();
         handleGenerate(true);
       } else {
-        showToast('تمت إزالة الحركة محلياً من الكشف', 'info');
-        await refreshLiveBalances();
+        showToast('تعذر تأكيد الحذف مع المصدر، يرجى المحاولة مجدداً.', 'warning');
       }
     } catch (err: any) {
-      showToast('تمت إزالة الحركة محلياً', 'info');
-      await refreshLiveBalances();
+      showToast('حدث خطأ أثناء حذف العملية من المصدر.', 'error');
     }
   };
 
   return (
-    <div className="max-w-7xl mx-auto space-y-8 pb-20">
+    <div className="max-w-7xl mx-auto space-y-6 pb-20 min-w-0">
       {/* Header Section */}
-      <div className="flex flex-col md:flex-row md:items-end justify-between gap-8 no-print border-b border-gray-200 pb-10">
-        <div className="space-y-4">
-          <div className="flex items-center gap-2">
-            <div className="w-10 h-1px bg-emerald-500"></div>
-            <span className="text-[10px] font-black text-emerald-600 uppercase tracking-[0.4em]">Financial Intelligence</span>
+      <div className="flex flex-col md:flex-row md:items-end justify-between gap-6 no-print border-b border-gray-200 pb-6 min-w-0">
+        <div className="space-y-3 min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="w-8 h-px bg-emerald-500"></div>
+            <span className="text-[11px] font-black text-emerald-700 uppercase tracking-[0.3em]">Financial Intelligence</span>
+            {dataMeta && (
+              <span className={`px-2.5 py-0.5 rounded-lg text-[11px] font-bold border ${
+                dataMeta.source === 'unavailable'
+                  ? 'bg-rose-50 text-rose-700 border-rose-200'
+                  : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+              }`}>
+                المصدر: {dataMeta.sourceLabelAr} • <span className="bidi-ltr">{dataMeta.rowCount}</span> حركة • <span className="bidi-ltr">{dataMeta.asOf}</span>
+              </span>
+            )}
           </div>
-          <h2 className="text-6xl font-black text-gray-900 tracking-tighter leading-none">
+          <h2 className="fluid-page-title font-black text-gray-900 tracking-tight leading-tight">
             كشف <span className="text-emerald-600 italic font-serif font-light">الحساب</span>
           </h2>
-          <p className="text-gray-500 max-w-md font-medium text-lg leading-relaxed">
+          <p className="text-gray-500 max-w-xl font-medium text-sm sm:text-base leading-relaxed">
             تحليل دقيق وشامل لكافة الحركات المالية والعهد النقدية بنظام التدقيق الموحد.
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-3 relative">
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
           <button
+            type="button"
             onClick={() => setShowColumnModal(true)}
-            disabled={!report}
-            className="flex items-center gap-2 px-5 py-4 bg-amber-500 hover:bg-amber-600 text-slate-950 rounded-full font-black text-sm shadow-md transition-all disabled:opacity-30 disabled:pointer-events-none cursor-pointer"
+            disabled={loading || !report}
+            aria-label="تحديد الأعمدة الظاهرة في الكشف والتصدير"
+            className="min-h-[40px] flex items-center gap-2 px-4 py-2.5 bg-amber-500 hover:bg-amber-600 text-slate-950 rounded-2xl font-black text-xs shadow-sm transition-all disabled:opacity-40 disabled:pointer-events-none cursor-pointer whitespace-nowrap"
           >
-            <Columns size={18} />
+            <Columns size={16} />
             <span>تحديد أعمدة الـ PDF</span>
-            <span className="px-2 py-0.5 bg-slate-900 text-amber-400 rounded-full text-[10px] font-black mr-1">
+            <span className="bidi-ltr px-2 py-0.5 bg-slate-900 text-amber-400 rounded-md text-[10px] font-black">
               {Object.values(visibleColumns).filter(Boolean).length}/{ALL_COLUMNS.length}
             </span>
           </button>
 
           <button
+            type="button"
             onClick={handleExportPDF}
-            disabled={!report || pdfLoading}
-            className="flex items-center gap-2 px-6 py-4 bg-red-600 hover:bg-red-700 text-white rounded-full font-bold text-sm shadow-md transition-all disabled:opacity-30 disabled:pointer-events-none cursor-pointer"
+            disabled={loading || !report || pdfLoading}
+            aria-label="تصدير كشف الحساب إلى PDF"
+            className="min-h-[40px] flex items-center gap-2 px-4 py-2.5 bg-red-600 hover:bg-red-700 text-white rounded-2xl font-bold text-xs shadow-sm transition-all disabled:opacity-40 disabled:pointer-events-none cursor-pointer whitespace-nowrap"
           >
-            {pdfLoading ? <Loader2 size={18} className="animate-spin" /> : <FileText size={18} />}
+            {pdfLoading ? <Loader2 size={16} className="animate-spin" /> : <FileText size={16} />}
             <span>تصدير كـ PDF</span>
           </button>
 
           <button
+            type="button"
             onClick={handleExportExcel}
-            disabled={!report}
-            className="flex items-center gap-2 px-6 py-4 bg-emerald-600 hover:bg-emerald-700 text-white rounded-full font-bold text-sm shadow-md transition-all disabled:opacity-30 disabled:pointer-events-none cursor-pointer"
+            disabled={loading || !report}
+            aria-label="تصدير كشف الحساب إلى إكسيل Excel"
+            className="min-h-[40px] flex items-center gap-2 px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-2xl font-bold text-xs shadow-sm transition-all disabled:opacity-40 disabled:pointer-events-none cursor-pointer whitespace-nowrap"
           >
-            <FileSpreadsheet size={18} />
+            <FileSpreadsheet size={16} />
             <span>تصدير إلى إكسيل (Excel)</span>
           </button>
 
           <button
+            type="button"
             onClick={handlePrint}
-            disabled={!report}
-            className="flex items-center gap-2 px-6 py-4 bg-slate-900 hover:bg-black text-white rounded-full font-bold text-sm shadow-md transition-all disabled:opacity-30 disabled:pointer-events-none cursor-pointer"
+            disabled={loading || !report}
+            aria-label="طباعة كشف الحساب فوراً"
+            className="min-h-[40px] flex items-center gap-2 px-4 py-2.5 bg-slate-900 hover:bg-black text-white rounded-2xl font-bold text-xs shadow-sm transition-all disabled:opacity-40 disabled:pointer-events-none cursor-pointer whitespace-nowrap"
           >
-            <Printer size={18} />
+            <Printer size={16} />
             <span>طباعة فورية</span>
           </button>
         </div>
@@ -941,12 +960,12 @@ export default function ReportViewer({
       <ReportFilterSection
         filters={filters}
         onChangeFilters={setFilters}
-        employees={employees}
-        branches={branches}
+        employees={uniqueEmployees}
+        branches={uniqueBranches}
         availableTargetMonths={availableTargetMonths}
         accrualFilter={accrualFilter}
         onChangeAccrualFilter={setAccrualFilter}
-        onGenerate={handleGenerate}
+        onGenerate={() => handleGenerate(false)}
         loading={loading}
         totalRecordsCount={report ? report.rows.length : undefined}
       />
@@ -954,23 +973,23 @@ export default function ReportViewer({
       {/* Live Custody Ledger Summary Card */}
       {filters.employee && liveEmployeeBalance !== null && (
         <div className="no-print p-4 bg-emerald-50/80 border border-emerald-200 rounded-2xl flex flex-wrap items-center justify-between gap-4 shadow-2xs">
-          <div className="flex items-center gap-3.5">
-            <div className="w-11 h-11 rounded-xl bg-emerald-600 text-white flex items-center justify-center font-black text-base shadow-xs">
+          <div className="flex items-center gap-3.5 min-w-0">
+            <div className="w-11 h-11 rounded-xl bg-emerald-600 text-white flex items-center justify-center font-black text-base shadow-xs shrink-0">
               {filters.employee.charAt(0)}
             </div>
-            <div>
-              <div className="flex items-center gap-2">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
                 <span className="text-base font-black text-slate-900">{filters.employee}</span>
-                <span className="px-2.5 py-0.5 bg-emerald-100 text-emerald-800 rounded-full text-xs font-black">
+                <span className="px-2.5 py-0.5 bg-emerald-100 text-emerald-800 rounded-lg text-xs font-black">
                   رصيد الخزينة الحي
                 </span>
                 {report && Math.abs(cashEndingBalance - liveEmployeeBalance) < 0.001 ? (
-                  <span className="px-2.5 py-0.5 bg-emerald-600 text-white rounded-full text-[11px] font-black flex items-center gap-1 shadow-2xs">
+                  <span className="px-2.5 py-0.5 bg-emerald-600 text-white rounded-lg text-[11px] font-black flex items-center gap-1 shadow-2xs">
                     <CheckCircle2 size={12} />
                     مطابق 100% مع كشف الحساب
                   </span>
                 ) : report ? (
-                  <span className="px-2.5 py-0.5 bg-blue-100 text-blue-900 rounded-full text-[11px] font-black">
+                  <span className="px-2.5 py-0.5 bg-blue-100 text-blue-900 rounded-lg text-[11px] font-black">
                     كشف حساب لفترة محددة
                   </span>
                 ) : null}
@@ -979,30 +998,30 @@ export default function ReportViewer({
             </div>
           </div>
           
-          <div className="flex items-center gap-6">
+          <div className="flex flex-wrap items-center gap-4 sm:gap-6">
             {report && (
               <div className="text-right pl-4 border-l border-emerald-200/80">
                 <span className="text-[11px] font-bold text-slate-500 block">رصيد نهاية الكشف</span>
                 <span className="text-lg font-black font-mono text-slate-900">
-                  {formatKWD(cashEndingBalance)} د.ك
+                  <span className="bidi-ltr">{formatKWD(cashEndingBalance)}</span> د.ك
                 </span>
               </div>
             )}
             <div className="text-left font-mono">
-              <span className="text-[11px] font-bold text-slate-500 block text-right">الرصيد الحي المعتمد</span>
-              <span className={`text-2xl font-black ${liveEmployeeBalance < 0 ? 'text-rose-600' : 'text-emerald-700'}`}>
-                {formatKWD(liveEmployeeBalance)} د.ك
+              <span className="text-[11px] font-bold text-slate-500 block text-right font-sans">الرصيد الحي المعتمد</span>
+              <span className={`fluid-kpi font-black ${liveEmployeeBalance < 0 ? 'text-rose-600' : 'text-emerald-700'}`}>
+                <span className="bidi-ltr">{formatKWD(liveEmployeeBalance)}</span> د.ك
               </span>
             </div>
             {report && Math.abs(cashEndingBalance - liveEmployeeBalance) >= 0.001 && (
               <button
                 type="button"
                 onClick={() => {
-                  setFilters(prev => ({ ...prev, startDate: '', endDate: '' }));
-                  gasService.getReport({ ...filters, startDate: '', endDate: '' }, true)
-                    .then(data => data && setReport(data));
+                  const next = { ...filters, startDate: '', endDate: '' };
+                  setFilters(next);
+                  loadStatement(next, true);
                 }}
-                className="px-3 py-1.5 bg-white hover:bg-emerald-100 text-emerald-900 rounded-xl text-xs font-black border border-emerald-300 transition-all cursor-pointer shadow-2xs"
+                className="min-h-[40px] px-3 py-1.5 bg-white hover:bg-emerald-100 text-emerald-900 rounded-xl text-xs font-black border border-emerald-300 transition-all cursor-pointer shadow-2xs whitespace-nowrap"
                 title="عرض كشف الحساب الشامل من البداية حتى الآن للمطابقة التامة"
               >
                 عرض السجل الكامل للمطابقة
@@ -1012,11 +1031,50 @@ export default function ReportViewer({
         </div>
       )}
 
-      {/* Error Message */}
+      {/* Error Message with Retry & Clear */}
       {error && (
-        <div className="p-4 bg-red-50 border border-red-200 text-red-700 text-sm font-bold rounded-2xl flex items-center gap-3">
-          <div className="w-2 h-2 rounded-full bg-red-500 animate-ping"></div>
-          {error}
+        <div className="no-print p-4 bg-red-50 border border-red-200 text-red-700 text-sm font-bold rounded-2xl flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <AlertTriangle size={18} className="text-red-600 shrink-0" />
+            <span>{error}</span>
+          </div>
+          <div className="flex items-center gap-2">
+            {(filters.employee || filters.branch) && (
+              <button
+                type="button"
+                onClick={() => handleGenerate(true)}
+                className="min-h-[40px] px-4 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-black cursor-pointer whitespace-nowrap"
+              >
+                إعادة المحاولة
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setError(null)}
+              className="min-h-[40px] px-3 py-1.5 bg-white border border-red-200 text-red-700 rounded-xl text-xs font-bold cursor-pointer whitespace-nowrap"
+            >
+              إغلاق
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Loading Skeleton instead of empty state / zero values */}
+      {loading && !report && (
+        <div className="no-print bg-white rounded-2xl border border-slate-200 p-6 space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+            {[1, 2, 3, 4, 5].map(i => (
+              <div key={i} className="h-24 bg-slate-100 rounded-xl animate-pulse" />
+            ))}
+          </div>
+          <div className="space-y-2.5">
+            {[1, 2, 3, 4, 5].map(i => (
+              <div key={i} className="h-12 bg-slate-100 rounded-xl animate-pulse" />
+            ))}
+          </div>
+          <p className="text-center text-xs font-bold text-slate-500">
+            جاري تحميل كشف الحساب التفصيلي من المصدر...
+          </p>
         </div>
       )}
 
@@ -1142,7 +1200,7 @@ export default function ReportViewer({
                   documentTitleAr="كشف حساب مالي تفصيلي ومطابقة عهدة"
                   documentTitleEn="FINANCIAL STATEMENT & RECONCILIATION SCHEDULE"
                   documentNumber={`STMT-${Date.now().toString().slice(-6)}`}
-                  date={new Date().toLocaleDateString('ar-KW')}
+                  date={formatKuwaitDateLabel()}
                   profile={companyProfile}
                   showQRCode={printOptions.showQRCode}
                   showLetterhead={printOptions.showLetterhead}
@@ -1153,7 +1211,7 @@ export default function ReportViewer({
                     br: filters.branch,
                     start: filters.startDate,
                     end: filters.endDate,
-                    bal: report.finalBalance
+                    bal: cashEndingBalance
                   })}
                   extraMeta={[
                     { label: 'الموظف / العهدة', value: filters.employee || 'كافة الموظفين' },
@@ -1174,42 +1232,42 @@ export default function ReportViewer({
                   <div className="grid grid-cols-5 divide-x divide-x-reverse divide-slate-300 text-center bg-slate-50 text-slate-900 p-2 text-[8pt]">
                     <div className="p-1">
                       <span className="text-[7.5pt] font-bold text-slate-500 block">الرصيد الافتتاحي:</span>
-                      <span className="font-black font-mono text-[9pt] text-slate-800">{formatKWD(initialOpeningBalance)} د.ك</span>
+                      <span className="font-black font-mono text-[9pt] text-slate-800"><span className="bidi-ltr">{formatKWD(initialOpeningBalance)}</span> د.ك</span>
                     </div>
                     <div className="p-1">
                       <span className="text-[7.5pt] font-bold text-emerald-800 block">إجمالي المقبوضات (مدين):</span>
-                      <span className="font-black font-mono text-[9pt] text-emerald-700">+{formatKWD(filteredIn)} د.ك</span>
+                      <span className="font-black font-mono text-[9pt] text-emerald-700"><span className="bidi-ltr">+{formatKWD(filteredIn)}</span> د.ك</span>
                     </div>
                     <div className="p-1">
                       <span className="text-[7.5pt] font-bold text-rose-800 block">إجمالي المدفوعات (دائن):</span>
-                      <span className="font-black font-mono text-[9pt] text-rose-700">-{formatKWD(filteredCashOut)} د.ك</span>
+                      <span className="font-black font-mono text-[9pt] text-rose-700"><span className="bidi-ltr">-{formatKWD(filteredCashOut)}</span> د.ك</span>
                     </div>
                     <div className="p-1">
                       <span className="text-[7.5pt] font-bold text-amber-800 block">الآجل غير المسدد:</span>
-                      <span className="font-black font-mono text-[9pt] text-amber-700">{formatKWD(filteredUnpaidAccruals)} د.ك</span>
+                      <span className="font-black font-mono text-[9pt] text-amber-700"><span className="bidi-ltr">{formatKWD(filteredUnpaidAccruals)}</span> د.ك</span>
                     </div>
                     <div className="p-1 bg-slate-900 text-white rounded-lg">
                       <span className="text-[7.5pt] font-bold text-emerald-400 block">رصيد العهدة الختامي:</span>
-                      <span className="font-black font-mono text-[9.5pt] text-white">{formatKWD(cashEndingBalance)} د.ك</span>
+                      <span className="font-black font-mono text-[9.5pt] text-white"><span className="bidi-ltr">{formatKWD(cashEndingBalance)}</span> د.ك</span>
                     </div>
                   </div>
                 </div>
               </div>
 
               {/* On-screen Header */}
-              <div className="p-6 border-b border-slate-200 flex justify-between items-center print:hidden bg-slate-900 text-white">
-                <div className="flex gap-4 items-center">
-                  <div className="w-12 h-12 bg-white/10 rounded-xl flex items-center justify-center text-emerald-400">
-                    <FileText size={26} />
+              <div className="p-4 sm:p-6 border-b border-slate-200 flex flex-wrap justify-between items-center gap-4 print:hidden bg-slate-900 text-white">
+                <div className="flex gap-3 sm:gap-4 items-center min-w-0">
+                  <div className="w-11 h-11 sm:w-12 sm:h-12 bg-white/10 rounded-xl flex items-center justify-center text-emerald-400 shrink-0">
+                    <FileText size={24} />
                   </div>
-                  <div>
-                    <h1 className="text-xl font-black text-white">كشف الحساب التدقيقي التفصيلي</h1>
-                    <div className="flex gap-2 mt-1">
+                  <div className="min-w-0">
+                    <h1 className="text-lg sm:text-xl font-black text-white">كشف الحساب التدقيقي التفصيلي</h1>
+                    <div className="flex flex-wrap gap-2 mt-1">
                       <span className="px-2.5 py-0.5 bg-white/10 text-emerald-300 text-xs font-bold rounded-md">
                         {filters.employee || 'كافة الموظفين'}
                       </span>
-                      <span className="px-2.5 py-0.5 bg-white/10 text-slate-300 text-xs font-bold rounded-md">
-                        {filters.startDate} ↔ {filters.endDate}
+                      <span className="bidi-ltr px-2.5 py-0.5 bg-white/10 text-slate-300 text-xs font-bold rounded-md">
+                        {filters.startDate || 'البداية'} ↔ {filters.endDate || 'الآن'}
                       </span>
                       {filters.targetMonth && (
                         <span className="px-2.5 py-0.5 bg-amber-400/20 text-amber-300 border border-amber-400/30 text-xs font-bold rounded-md">
@@ -1219,18 +1277,22 @@ export default function ReportViewer({
                     </div>
                   </div>
                 </div>
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center gap-2.5">
                   <button
+                    type="button"
                     onClick={handleExportPDF}
                     disabled={!report || pdfLoading}
-                    className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all shadow-sm cursor-pointer disabled:opacity-40"
+                    aria-label="تصدير كشف الحساب إلى PDF"
+                    className="min-h-[40px] px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all shadow-sm cursor-pointer disabled:opacity-40 whitespace-nowrap"
                   >
                     {pdfLoading ? <Loader2 size={15} className="animate-spin" /> : <FileText size={15} />}
                     <span>تصدير كـ PDF</span>
                   </button>
                   <button
+                    type="button"
                     onClick={handleExportExcel}
-                    className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all shadow-sm cursor-pointer"
+                    aria-label="تصدير كشف الحساب إلى إكسيل"
+                    className="min-h-[40px] px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all shadow-sm cursor-pointer whitespace-nowrap"
                   >
                     <FileSpreadsheet size={15} />
                     <span>تصدير إكسيل (.xlsx)</span>
@@ -1319,6 +1381,11 @@ export default function ReportViewer({
                   searchKeyword={filters.searchKeyword || ''}
                   onSearchChange={(val) => setFilters(prev => ({ ...prev, searchKeyword: val }))}
                   totalUnfilteredCount={rawRows.length}
+                  isSearchActive={isSearchActive}
+                  onResetAllFilters={() => {
+                    setFilters(prev => ({ ...prev, searchKeyword: '', targetMonth: '' }));
+                    setAccrualFilter('All');
+                  }}
                   onPrintVoucher={handlePrintVoucher}
                   onEditTransaction={handleEditTransaction}
                   onDeleteTransaction={handleDeleteTransaction}
@@ -1361,9 +1428,9 @@ export default function ReportViewer({
         transaction={editingTransaction}
         onChangeTransaction={setEditingTransaction}
         onSubmit={handleUpdate}
-        employees={employees}
-        branches={branches}
-        categories={categories}
+        employees={uniqueEmployees}
+        branches={uniqueBranches}
+        categories={uniqueCategories}
         isUpdating={isUpdating}
       />
 
@@ -1408,9 +1475,9 @@ export default function ReportViewer({
       {/* Delete Confirmation Modal */}
       {deletingItem && (
         <div className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs no-print">
-          <div className="bg-white max-w-md w-full rounded-3xl p-6 shadow-2xl border border-slate-200 space-y-5 animate-in zoom-in-95 duration-200">
+          <div className="bg-white max-w-md w-full max-h-[92dvh] overflow-y-auto rounded-3xl p-6 shadow-2xl border border-slate-200 space-y-5 animate-in zoom-in-95 duration-200">
             <div className="flex items-center gap-3 text-rose-600">
-              <div className="p-3 bg-rose-50 rounded-2xl">
+              <div className="p-3 bg-rose-50 rounded-2xl shrink-0">
                 <Trash2 size={24} />
               </div>
               <div>
@@ -1420,32 +1487,34 @@ export default function ReportViewer({
             </div>
             
             <div className="p-4 bg-slate-50 rounded-2xl border border-slate-100 text-xs space-y-1.5 font-bold text-slate-700">
-              <div className="flex justify-between">
+              <div className="flex justify-between gap-2">
                 <span className="text-slate-500">التاريخ:</span>
-                <span className="font-mono text-slate-900">{deletingItem.row.date}</span>
+                <span className="bidi-ltr font-mono text-slate-900">{deletingItem.row.date}</span>
               </div>
-              <div className="flex justify-between">
+              <div className="flex justify-between gap-2">
                 <span className="text-slate-500">المبلغ:</span>
-                <span className="font-mono text-rose-700 font-black">
+                <span className="bidi-ltr font-mono text-rose-700 font-black">
                   {formatKWD(deletingItem.row.income > 0 ? deletingItem.row.income : deletingItem.row.expense)} د.ك
                 </span>
               </div>
-              <div className="flex justify-between">
+              <div className="flex justify-between gap-2">
                 <span className="text-slate-500">البيان:</span>
-                <span className="text-slate-900 line-clamp-1">{deletingItem.row.description || '-'}</span>
+                <span className="text-slate-900 text-left break-words">{deletingItem.row.description || '-'}</span>
               </div>
             </div>
 
-            <div className="flex gap-3 pt-2">
+            <div className="flex flex-wrap gap-3 pt-2">
               <button
+                type="button"
                 onClick={confirmDelete}
-                className="flex-1 py-3 bg-rose-600 hover:bg-rose-700 text-white font-black text-sm rounded-xl transition-all shadow-md shadow-rose-600/20 cursor-pointer"
+                className="min-h-[40px] flex-1 py-3 bg-rose-600 hover:bg-rose-700 text-white font-black text-sm rounded-xl transition-all shadow-md shadow-rose-600/20 cursor-pointer"
               >
                 نعم، احذف العملية
               </button>
               <button
+                type="button"
                 onClick={() => setDeletingItem(null)}
-                className="px-6 py-3 bg-slate-100 hover:bg-slate-200 text-slate-600 font-black text-sm rounded-xl transition-all cursor-pointer"
+                className="min-h-[40px] px-6 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 font-black text-sm rounded-xl transition-all cursor-pointer"
               >
                 إلغاء
               </button>

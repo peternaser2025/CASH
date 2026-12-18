@@ -6,26 +6,46 @@ import { createServer as createViteServer } from 'vite';
 import { transactionSchema, employeeSchema, orderSchema } from './server/validation';
 import { auditService } from './server/audit';
 import { performReconciliation } from './server/reconciliation';
+import { requireAuth, requireAdmin } from './server/authMiddleware';
 import { toFils, toKWD, normalizeEntityId } from './src/utils/money';
 import { normalizeExcelDate, calculateRowCashFlow, isAccrualType } from './src/utils/format';
+import { getKuwaitTodayISO } from './src/utils/kuwaitTime';
 import { getSupabaseServerClient } from './server/supabase';
 
 const app = express();
 const PORT = 3000;
 
+app.set('trust proxy', true);
+
 // Body Parsers
 app.use(express.json({ limit: '20mb' }));
 app.use(express.urlencoded({ extended: true, limit: '20mb' }));
 
-// CORS & Headers for internal API routes
+// Restricted Same-Origin / App-Origin CORS & Auth Enforcement on /api/*
 app.use('/api', (req, res, next) => {
-  res.header('Access-Control-Allow-Origin', '*');
+  const origin = req.headers.origin;
+  const host = req.headers['x-forwarded-host'] || req.headers.host;
+  if (origin && host) {
+    try {
+      const originHost = new URL(origin).host;
+      if (originHost === host || originHost.startsWith('localhost:')) {
+        res.header('Access-Control-Allow-Origin', origin);
+        res.header('Vary', 'Origin');
+        res.header('Access-Control-Allow-Credentials', 'true');
+      }
+    } catch {
+      // Ignore invalid origin headers
+    }
+  }
   res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization');
   res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
   if (req.method === 'OPTIONS') {
     return res.sendStatus(200);
   }
-  next();
+  if (req.path === '/health' || req.path === '/health/gas') {
+    return next();
+  }
+  return requireAuth(req, res, next);
 });
 
 // In-Memory & File-backed Store for persistent system state
@@ -271,17 +291,412 @@ recalculateAuthoritativeBalances();
 // BACKEND API ENDPOINTS
 // ----------------------------------------------------
 
-// 1. Health & Server Status
+const DEFAULT_SERVER_GAS_URL = 'https://script.google.com/macros/s/AKfycbwFEmOuT2zpaXd3eltQLf0GOkllzHjMUQCcYxxiyYpvA0VtCY5L9nZVPm3grJ3x9852iQ/exec';
+const ALLOWED_GAS_REDIRECT_HOSTS = new Set(['script.google.com', 'script.googleusercontent.com']);
+const inFlightGasHealthChecks = new Map<string, Promise<any>>();
+
+function validateAndNormalizeGasHealthTarget(rawUrl?: string): {
+  valid: boolean;
+  healthUrl?: string;
+  normalizedUrl?: string;
+  urlType?: 'exec' | 'dev';
+  reasonCode?: string;
+  messageAr?: string;
+  actionRequiredAr?: string;
+} {
+  const candidate = String(rawUrl || process.env.VITE_GAS_URL || DEFAULT_SERVER_GAS_URL).trim();
+  if (!candidate || candidate.includes('...')) {
+    return {
+      valid: false,
+      reasonCode: 'NOT_CONFIGURED',
+      messageAr: 'رابط Google Apps Script غير مهيأ بعد.',
+      actionRequiredAr: 'أدخل رابط نشر Web App المنتهي بـ /exec في الإعدادات.'
+    };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return {
+      valid: false,
+      reasonCode: 'INVALID_URL',
+      messageAr: 'صيغة رابط Google Apps Script غير صالحة.',
+      actionRequiredAr: 'تحقق من لصق الرابط الكامل الذي يبدأ بـ https://script.google.com/macros/s/...'
+    };
+  }
+
+  if (parsed.protocol !== 'https:' || parsed.hostname !== 'script.google.com') {
+    return {
+      valid: false,
+      reasonCode: 'INVALID_URL',
+      messageAr: 'الرابط لا ينتمي إلى نطاق script.google.com المعتمد.',
+      actionRequiredAr: 'استخدم رابط نشر Google Apps Script الرسمي فقط.'
+    };
+  }
+
+  const pathMatch = parsed.pathname.match(/^\/macros(?:\/u\/\d+)?\/s\/[A-Za-z0-9_-]+\/(exec|dev)$/);
+  if (!pathMatch) {
+    return {
+      valid: false,
+      reasonCode: 'INVALID_URL',
+      messageAr: 'مسار رابط Google Apps Script غير مكتمل أو غير صحيح.',
+      actionRequiredAr: 'يجب أن يكون الرابط بصيغة https://script.google.com/macros/s/<DEPLOYMENT_ID>/exec'
+    };
+  }
+
+  const urlType = pathMatch[1] as 'exec' | 'dev';
+  const normalizedUrl = `${parsed.origin}${parsed.pathname}`;
+
+  if (urlType === 'dev') {
+    return {
+      valid: false,
+      normalizedUrl,
+      urlType: 'dev',
+      reasonCode: 'DEV_URL',
+      messageAr: 'الرابط الحالي ينتهي بـ /dev (رابط اختبار للمطور)، ولا يعمل للاتصال العام أو عبر المتصفح.',
+      actionRequiredAr: 'انسخ رابط Web App المنشور المنتهي بـ /exec من Deploy -> Manage deployments.'
+    };
+  }
+
+  return {
+    valid: true,
+    normalizedUrl,
+    healthUrl: `${normalizedUrl}?action=health`,
+    urlType: 'exec'
+  };
+}
+
+async function probeGasHealthOnce(healthUrl: string, timeoutMs: number): Promise<{ retryable: boolean; result: any }> {
+  const startedAt = Date.now();
+  const checkedAt = new Date().toISOString();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    let currentUrl = healthUrl;
+    let response: globalThis.Response | null = null;
+
+    for (let hop = 0; hop < 4; hop++) {
+      response = await fetch(currentUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: {
+          Accept: 'application/json, text/plain;q=0.9'
+        }
+      });
+
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get('location');
+        if (!location) {
+          return {
+            retryable: false,
+            result: {
+              success: true,
+              connected: false,
+              status: 'redirect_error',
+              reasonCode: 'HTTP_ERROR',
+              httpStatus: response.status,
+              latencyMs: Date.now() - startedAt,
+              urlType: 'exec',
+              messageAr: `استجاب السكريبت بإعادة توجيه (${response.status}) بدون عنوان وجهة صالح.`,
+              checkedAt
+            }
+          };
+        }
+
+        let targetLoc: URL;
+        try {
+          targetLoc = new URL(location, currentUrl);
+        } catch {
+          return {
+            retryable: false,
+            result: {
+              success: true,
+              connected: false,
+              status: 'redirect_error',
+              reasonCode: 'HTTP_ERROR',
+              httpStatus: response.status,
+              latencyMs: Date.now() - startedAt,
+              urlType: 'exec',
+              messageAr: 'استجابة إعادة التوجيه من Google Apps Script غير صالحة.',
+              checkedAt
+            }
+          };
+        }
+
+        if (targetLoc.hostname === 'accounts.google.com' || targetLoc.pathname.includes('ServiceLogin')) {
+          return {
+            retryable: false,
+            result: {
+              success: true,
+              connected: false,
+              status: 'auth_required',
+              reasonCode: 'AUTH_REDIRECT_302',
+              httpStatus: response.status,
+              latencyMs: Date.now() - startedAt,
+              urlType: 'exec',
+              messageAr: 'فشل الفحص: رابط Google Apps Script يعيد التوجيه (302) إلى صفحة تسجيل دخول Google بدلاً من إرجاع JSON.',
+              actionRequiredAr: 'في Google Apps Script افتح Deploy -> Manage deployments، واضبط "Execute as: Me" و"Who has access: Anyone" (الجميع)، ثم انشر إصداراً جديداً وحدّث رابط /exec في الإعدادات.',
+              checkedAt
+            }
+          };
+        }
+
+        if (!ALLOWED_GAS_REDIRECT_HOSTS.has(targetLoc.hostname)) {
+          return {
+            retryable: false,
+            result: {
+              success: true,
+              connected: false,
+              status: 'redirect_blocked',
+              reasonCode: 'HTTP_ERROR',
+              httpStatus: response.status,
+              latencyMs: Date.now() - startedAt,
+              urlType: 'exec',
+              messageAr: 'أعاد رابط السكريبت التوجيه إلى نطاق خارجي غير متوقع.',
+              checkedAt
+            }
+          };
+        }
+
+        currentUrl = targetLoc.toString();
+        continue;
+      }
+
+      break;
+    }
+
+    const latencyMs = Date.now() - startedAt;
+    if (!response) {
+      return {
+        retryable: true,
+        result: {
+          success: true,
+          connected: false,
+          status: 'error',
+          reasonCode: 'CORS_OR_NETWORK',
+          latencyMs,
+          urlType: 'exec',
+          messageAr: 'تعذر الحصول على استجابة من Google Apps Script.',
+          checkedAt
+        }
+      };
+    }
+
+    if (!response.ok) {
+      return {
+        retryable: response.status >= 500,
+        result: {
+          success: true,
+          connected: false,
+          status: 'http_error',
+          reasonCode: 'HTTP_ERROR',
+          httpStatus: response.status,
+          latencyMs,
+          urlType: 'exec',
+          messageAr: `استجاب خادم Google Apps Script برمز خطأ HTTP ${response.status}.`,
+          actionRequiredAr: 'تأكد من صلاحية النشر (Anyone) ومن أن آخر إصدار (Version) من السكريبت منشور بنجاح.',
+          checkedAt
+        }
+      };
+    }
+
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+    const rawText = (await response.text()).trim().replace(/^\uFEFF/, '');
+
+    if (
+      contentType.includes('text/html') ||
+      rawText.startsWith('<!DOCTYPE') ||
+      rawText.startsWith('<html') ||
+      rawText.startsWith('<')
+    ) {
+      return {
+        retryable: false,
+        result: {
+          success: true,
+          connected: false,
+          status: 'non_json',
+          reasonCode: 'NON_JSON_HTML',
+          httpStatus: response.status,
+          latencyMs,
+          urlType: 'exec',
+          messageAr: 'أعاد رابط Apps Script صفحة HTML بدلاً من JSON (غالباً صفحة تسجيل دخول أو خطأ نشر/صلاحيات).',
+          actionRequiredAr: 'تأكد من نشر السكريبت كـ Web App بصلاحية "Anyone" ومن عدم انتهاء صلاحية الرابط.',
+          checkedAt
+        }
+      };
+    }
+
+    let parsed: any = null;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      return {
+        retryable: false,
+        result: {
+          success: true,
+          connected: false,
+          status: 'non_json',
+          reasonCode: 'NON_JSON_HTML',
+          httpStatus: response.status,
+          latencyMs,
+          urlType: 'exec',
+          messageAr: 'الاستجابة الواردة من Google Apps Script ليست بصيغة JSON صالحة.',
+          checkedAt
+        }
+      };
+    }
+
+    if (!parsed || parsed.success === false) {
+      return {
+        retryable: false,
+        result: {
+          success: true,
+          connected: false,
+          status: 'script_error',
+          reasonCode: 'HTTP_ERROR',
+          httpStatus: response.status,
+          latencyMs,
+          urlType: 'exec',
+          messageAr: parsed?.error || 'أبلغ السكريبت عن فشل في الفحص.',
+          checkedAt
+        }
+      };
+    }
+
+    // Sanitize strictly to read-only metadata ONLY (NO financial amounts, NO employee/person names, NO passwords/secrets)
+    const hasExpectedSheets = Array.isArray(parsed.expectedSheets);
+    const expectedSheets = hasExpectedSheets
+      ? parsed.expectedSheets.map((s: any) => ({
+          key: String(s?.key || ''),
+          labelAr: String(s?.labelAr || s?.key || ''),
+          sheetName: String(s?.sheetName || ''),
+          exists: Boolean(s?.exists),
+          rowCount: Math.max(0, Number(s?.rowCount) || 0)
+        }))
+      : undefined;
+
+    const missingSheets = Array.isArray(parsed.missingSheets)
+      ? parsed.missingSheets.map((m: any) => String(m))
+      : expectedSheets
+        ? expectedSheets.filter((s: any) => !s.exists).map((s: any) => s.key)
+        : undefined;
+
+    const totalRows = expectedSheets
+      ? expectedSheets.reduce((acc: number, s: any) => acc + (Number(s.rowCount) || 0), 0)
+      : undefined;
+
+    const lastReadAt = typeof parsed.lastReadAt === 'string'
+      ? parsed.lastReadAt
+      : typeof parsed.timestamp === 'string'
+      ? parsed.timestamp
+      : checkedAt;
+
+    return {
+      retryable: false,
+      result: {
+        success: true,
+        connected: true,
+        status: 'ok',
+        reasonCode: hasExpectedSheets ? 'OK' : 'OK_LEGACY_PING',
+        scriptNeedsHealthUpgrade: !hasExpectedSheets,
+        httpStatus: response.status,
+        latencyMs,
+        urlType: 'exec',
+        service: String(parsed.service || 'KWD FINANCE PRO'),
+        version: String(parsed.version || ''),
+        readOnly: true,
+        expectedSheets,
+        expectedSheetsTotal: expectedSheets ? expectedSheets.length : undefined,
+        expectedSheetsPresent: expectedSheets ? expectedSheets.filter((s: any) => s.exists).length : undefined,
+        missingSheets,
+        totalRows,
+        lastReadAt,
+        checkedAt,
+        messageAr: hasExpectedSheets
+          ? `الاتصال نشط مع Google Sheets (${latencyMs}ms)`
+          : `تم الاتصال بنجاح (${latencyMs}ms) — يُنصح بتحديث كود Apps Script لعرض إحصائيات الشيتات القرائية`
+      }
+    };
+  } catch (err: any) {
+    const latencyMs = Date.now() - startedAt;
+    const isAbort = err?.name === 'AbortError' || String(err?.message || '').toLowerCase().includes('abort');
+    return {
+      retryable: true,
+      result: {
+        success: true,
+        connected: false,
+        status: isAbort ? 'timeout' : 'network_error',
+        reasonCode: isAbort ? 'TIMEOUT_ABORT' : 'CORS_OR_NETWORK',
+        latencyMs,
+        urlType: 'exec',
+        messageAr: isAbort
+          ? `انتهت مهلة انتظار استجابة Google Apps Script بعد ${Math.round(latencyMs / 1000)} ثوانٍ (AbortError).`
+          : 'تعذر الوصول إلى خادم Google Apps Script بسبب خطأ شبكة.',
+        actionRequiredAr: 'تحقق من سرعة الاستجابة أو أعد نشر السكريبت وتأكد من استخدام رابط ?action=health.',
+        checkedAt
+      }
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 app.get('/api/health', (_req, res) => {
   res.json({
     status: 'ok',
     timestamp: new Date().toISOString(),
-    uptime: process.uptime(),
-    storage: {
-      transactionsCount: serverStore.transactions.length,
-      ordersCount: serverStore.orders.length,
-      employeesCount: serverStore.employees.length
-    }
+    uptime: process.uptime()
+  });
+});
+
+// Read-only GAS WebApp Health Check (Metadata Only: connection, expected sheets, row counts, lastReadAt)
+app.get('/api/health/gas', async (req, res) => {
+  const customUrl = typeof req.query.url === 'string' ? req.query.url : undefined;
+  const validation = validateAndNormalizeGasHealthTarget(customUrl);
+  const checkedAt = new Date().toISOString();
+
+  if (!validation.valid || !validation.healthUrl) {
+    return res.json({
+      success: true,
+      connected: false,
+      status: validation.reasonCode === 'DEV_URL' ? 'dev_url' : 'invalid_config',
+      reasonCode: validation.reasonCode,
+      urlType: validation.urlType,
+      messageAr: validation.messageAr,
+      actionRequiredAr: validation.actionRequiredAr,
+      checkedAt
+    });
+  }
+
+  const dedupeKey = validation.healthUrl;
+  let promise = inFlightGasHealthChecks.get(dedupeKey);
+  if (!promise) {
+    promise = (async () => {
+      // Bounded retry (max 2 total attempts) ONLY on transient timeout/network/5xx
+      const first = await probeGasHealthOnce(dedupeKey, 12000);
+      if (!first.retryable) {
+        return first.result;
+      }
+      await new Promise((r) => setTimeout(r, 600));
+      const second = await probeGasHealthOnce(dedupeKey, 14000);
+      return second.result;
+    })().finally(() => {
+      inFlightGasHealthChecks.delete(dedupeKey);
+    });
+    inFlightGasHealthChecks.set(dedupeKey, promise);
+  }
+
+  const healthResult = await promise;
+  return res.json(healthResult);
+});
+
+// Return verified session profile & RBAC role
+app.get('/api/auth/me', (req, res) => {
+  res.json({
+    success: true,
+    user: req.authUser || null
   });
 });
 
@@ -308,7 +723,7 @@ app.get('/api/settings', (_req, res) => {
   });
 });
 
-app.post('/api/settings', (req, res) => {
+app.post('/api/settings', requireAdmin, (req, res) => {
   const { branches, categories, vendors, employees, settings } = req.body;
 
   // 1. Structured settings object update
@@ -449,8 +864,7 @@ app.post('/api/settings/check-delete', (req, res) => {
   });
 });
 
-// Delete or Soft-Delete Setting Item
-app.delete('/api/settings/:type/:id', (req, res) => {
+app.delete('/api/settings/:type/:id', requireAdmin, (req, res) => {
   const { type, id } = req.params;
   const { forceSoftDelete } = req.body || {};
 
@@ -630,7 +1044,7 @@ app.post('/api/transactions', (req, res) => {
     const senderTx = {
       id: newId,
       rowId: newId,
-      date: normalizeExcelDate(data.date) || new Date().toISOString().split('T')[0],
+      date: normalizeExcelDate(data.date) || getKuwaitTodayISO(),
       employee: senderName,
       branch: data.branch || 'الرئيسي',
       department: assignedDepartment,
@@ -650,7 +1064,7 @@ app.post('/api/transactions', (req, res) => {
     const receiverTx = {
       id: receiverId,
       rowId: receiverId,
-      date: normalizeExcelDate(data.date) || new Date().toISOString().split('T')[0],
+      date: normalizeExcelDate(data.date) || getKuwaitTodayISO(),
       employee: receiverName,
       branch: data.branch || 'الرئيسي',
       department: assignedDepartment,
@@ -694,7 +1108,7 @@ app.post('/api/transactions', (req, res) => {
   const tx = {
     id: newId,
     rowId: newId,
-    date: normalizeExcelDate(data.date) || new Date().toISOString().split('T')[0],
+    date: normalizeExcelDate(data.date) || getKuwaitTodayISO(),
     employee: data.employee.trim(),
     branch: data.branch || 'الرئيسي',
     department: assignedDepartment,
@@ -948,7 +1362,7 @@ app.put('/api/transactions/:id', (req, res) => {
   });
 });
 
-app.delete('/api/transactions/:id', (req, res) => {
+app.delete('/api/transactions/:id', requireAdmin, (req, res) => {
   const { id } = req.params;
   let idx = serverStore.transactions.findIndex(t => t.id === id || String(t.rowId) === String(id));
 
@@ -1045,7 +1459,7 @@ app.get('/api/reconciliation', (_req, res) => {
   });
 });
 
-app.post('/api/reconciliation', (req, res) => {
+app.post('/api/reconciliation', requireAdmin, (req, res) => {
   // Re-synchronize and force-balance all employee ledgers strictly to calculated transaction sums
   const beforeReport = performReconciliation(
     serverStore.transactions,
@@ -1129,7 +1543,7 @@ app.post('/api/employees', (req, res) => {
   res.json({ success: true, employees: serverStore.employees, data: serverStore.employees });
 });
 
-app.delete('/api/employees/:name', (req, res) => {
+app.delete('/api/employees/:name', requireAdmin, (req, res) => {
   const rawName = decodeURIComponent(req.params.name);
   const target = serverStore.employees.find(e => normalizeEntityId(e.name) === normalizeEntityId(rawName));
 
@@ -1218,7 +1632,7 @@ app.put('/api/orders/:id', (req, res) => {
   res.json({ success: true, order: serverStore.orders[idx], data: serverStore.orders[idx] });
 });
 
-app.delete('/api/orders/:id', (req, res) => {
+app.delete('/api/orders/:id', requireAdmin, (req, res) => {
   const { id } = req.params;
   const target = serverStore.orders.find(o => o.id === id);
 
@@ -1276,7 +1690,7 @@ app.get('/api/budgets', (_req, res) => {
   res.json({ success: true, budgets: serverStore.budgets || [] });
 });
 
-app.post('/api/budgets', (req, res) => {
+app.post('/api/budgets', requireAdmin, (req, res) => {
   const { budgets } = req.body;
   if (Array.isArray(budgets)) {
     serverStore.budgets = budgets;
@@ -1363,7 +1777,7 @@ app.post('/api/sync', (req, res) => {
 });
 
 // 9.1. Direct In-Order Excel Uploader to Supabase
-app.post('/api/supabase/upload-excel', async (req, res) => {
+app.post('/api/supabase/upload-excel', requireAdmin, async (req, res) => {
   try {
     const { rows } = req.body;
     if (!Array.isArray(rows) || rows.length === 0) {

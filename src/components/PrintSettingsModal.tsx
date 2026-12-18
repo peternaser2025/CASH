@@ -33,6 +33,7 @@ export default function PrintSettingsModal({
   const [profile, setProfile] = useState<CompanyPrintProfile>(getCompanyProfile());
   const [options, setOptions] = useState<PrintDisplayOptions>(getPrintDisplayOptions());
   const [savedSuccess, setSavedSuccess] = useState(false);
+  const [confirmReset, setConfirmReset] = useState(false);
   const [activeTab, setActiveTab] = useState<'profile' | 'options' | 'preview'>('profile');
 
   if (!isOpen) return null;
@@ -50,29 +51,27 @@ export default function PrintSettingsModal({
   };
 
   const handleResetDefaults = () => {
-    if (window.confirm('هل تريد استعادة بيانات الهوية والترويسة الافتراضية لمصنع دار السلام؟')) {
-      setProfile(DEFAULT_COMPANY_PROFILE);
-    }
+    setConfirmReset(true);
   };
 
   return (
     <AnimatePresence>
-      <div className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-black/70 backdrop-blur-xs no-print">
+      <div className="fixed inset-0 z-[120] flex items-center justify-center p-2 sm:p-4 bg-black/70 backdrop-blur-xs no-print" dir="rtl">
         <motion.div
           initial={{ opacity: 0, scale: 0.95, y: 15 }}
           animate={{ opacity: 1, scale: 1, y: 0 }}
           exit={{ opacity: 0, scale: 0.95, y: 15 }}
-          className="bg-white w-full max-w-4xl rounded-3xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[90vh]"
+          className="bg-white w-full max-w-4xl rounded-3xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[92dvh]"
         >
           {/* Header */}
-          <div className="p-5 border-b border-slate-200 bg-slate-900 text-white flex items-center justify-between">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-emerald-600/20 text-emerald-400 border border-emerald-500/30 flex items-center justify-center">
+          <div className="p-4 sm:p-5 border-b border-slate-200 bg-slate-900 text-white flex items-center justify-between gap-2 shrink-0">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-10 h-10 rounded-xl bg-emerald-600/20 text-emerald-400 border border-emerald-500/30 flex items-center justify-center shrink-0">
                 <Printer size={20} />
               </div>
-              <div>
-                <h2 className="text-base font-black text-white">إعدادات هوية الطباعة والترويسة الرسمية</h2>
-                <p className="text-xs text-slate-400 font-bold">
+              <div className="min-w-0">
+                <h2 className="text-sm sm:text-base font-black text-white">إعدادات هوية الطباعة والترويسة الرسمية</h2>
+                <p className="text-[11px] sm:text-xs text-slate-400 font-bold">
                   تخصيص بيانات الترويسة والختم المعتمد لكافة السندات والتقارير المالية
                 </p>
               </div>
@@ -80,17 +79,18 @@ export default function PrintSettingsModal({
 
             <button
               onClick={onClose}
-              className="p-2 hover:bg-slate-800 rounded-xl transition-colors cursor-pointer text-slate-400 hover:text-white"
+              className="min-w-[40px] min-h-[40px] flex items-center justify-center p-2 hover:bg-slate-800 rounded-xl transition-colors cursor-pointer text-slate-400 hover:text-white shrink-0"
+              aria-label="إغلاق إعدادات الطباعة"
             >
               <X size={20} />
             </button>
           </div>
 
           {/* Nav Tabs */}
-          <div className="flex items-center gap-2 p-3 bg-slate-100 border-b border-slate-200 text-xs font-bold">
+          <div className="flex flex-wrap items-center gap-2 p-3 bg-slate-100 border-b border-slate-200 text-xs font-bold shrink-0">
             <button
               onClick={() => setActiveTab('profile')}
-              className={`px-4 py-2 rounded-xl transition-all cursor-pointer ${
+              className={`min-h-[40px] px-4 py-2 rounded-xl transition-all cursor-pointer whitespace-nowrap ${
                 activeTab === 'profile'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
@@ -100,7 +100,7 @@ export default function PrintSettingsModal({
             </button>
             <button
               onClick={() => setActiveTab('options')}
-              className={`px-4 py-2 rounded-xl transition-all cursor-pointer ${
+              className={`min-h-[40px] px-4 py-2 rounded-xl transition-all cursor-pointer whitespace-nowrap ${
                 activeTab === 'options'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
@@ -110,7 +110,7 @@ export default function PrintSettingsModal({
             </button>
             <button
               onClick={() => setActiveTab('preview')}
-              className={`px-4 py-2 rounded-xl transition-all cursor-pointer ${
+              className={`min-h-[40px] px-4 py-2 rounded-xl transition-all cursor-pointer whitespace-nowrap ${
                 activeTab === 'preview'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
@@ -119,6 +119,31 @@ export default function PrintSettingsModal({
               معاينة حية للمستند المطبوع
             </button>
           </div>
+
+          {confirmReset && (
+            <div className="px-4 py-3 bg-amber-50 border-b border-amber-200 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+              <span className="font-bold text-amber-900">هل تريد استعادة القيم الافتراضية لهوية الطباعة والترويسة؟</span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setConfirmReset(false)}
+                  className="min-h-[36px] px-3 py-1 bg-white border border-amber-200 rounded-lg font-bold text-slate-700 cursor-pointer"
+                >
+                  إلغاء
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setProfile(DEFAULT_COMPANY_PROFILE);
+                    setConfirmReset(false);
+                  }}
+                  className="min-h-[36px] px-3 py-1 bg-amber-600 text-white rounded-lg font-black cursor-pointer"
+                >
+                  تأكيد الاستعادة
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Body Content */}
           <div className="p-6 overflow-y-auto flex-1 space-y-6">
@@ -333,33 +358,35 @@ export default function PrintSettingsModal({
             )}
 
             {activeTab === 'preview' && (
-              <div className="p-6 bg-slate-100 rounded-2xl border border-slate-300 overflow-x-auto">
-                <div className="bg-white p-8 rounded-xl shadow-md max-w-2xl mx-auto space-y-6">
+              <div className="p-4 sm:p-6 bg-slate-100 rounded-2xl border border-slate-300 overflow-x-auto">
+                <div className="bg-white p-5 sm:p-8 rounded-xl shadow-md max-w-2xl mx-auto space-y-6">
                   <PrintHeader
-                    documentTitleAr="سند صرف نقدي معتمد"
-                    documentTitleEn="PAYMENT VOUCHER"
-                    documentNumber="VCH-20260905-001"
+                    documentTitleAr="معاينة نموذج سند صرف نقدي"
+                    documentTitleEn="PAYMENT VOUCHER PREVIEW"
+                    documentNumber="DRAFT-PREVIEW"
                     profile={profile}
+                    approvalStatus="approved"
                     showQRCode={options.showQRCode}
                     showLetterhead={options.showLetterhead}
                     extraMeta={[
-                      { label: 'المستفيد', value: 'شركة التوريدات الصناعية' },
-                      { label: 'الفرع', value: 'مصنع صبحان' },
+                      { label: 'المستفيد', value: 'نموذج معاينة الطباعة' },
+                      { label: 'الفرع', value: 'حسب إعدادات المنشأة' },
                       { label: 'طريقة الدفع', value: 'نقداً من الصندوق' },
-                      { label: 'المبلغ', value: '145.500 د.ك' }
+                      { label: 'المبلغ', value: '0.000 د.ك' }
                     ]}
                   />
 
                   <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl text-center space-y-1">
-                    <span className="text-[10px] text-slate-500 font-bold">محتوى تجريبي للتقرير المالي المعتمد</span>
+                    <span className="text-[10px] text-slate-500 font-bold">نموذج معاينة شكل الطباعة</span>
                     <p className="text-xs text-slate-700 font-semibold">
-                      سيظهر هذا المحتوى بدقة عالية على ورق A4 أو A5 أو الطابعات الحرارية كما تم ضبطه أعلاه.
+                      سيتم عرض بيانات المنشأة المعتمدة من الإعدادات هنا عند طباعة المستندات.
                     </p>
                   </div>
 
                   {options.showSignatures && (
                     <PrintSignatures
                       showStamp={options.showStamp}
+                      approvalStatus="approved"
                       profile={profile}
                     />
                   )}

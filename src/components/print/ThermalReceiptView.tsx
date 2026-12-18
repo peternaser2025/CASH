@@ -2,7 +2,8 @@ import React from 'react';
 import QRCodeBadge from './QRCodeBadge';
 import { formatKWD } from '../../utils/format';
 import { tafqeetKWD } from '../../utils/tafqeet';
-import { CompanyPrintProfile, getCompanyProfile } from '../../utils/printConfig';
+import { ApprovalStatus, CompanyPrintProfile, getCompanyProfile } from '../../utils/printConfig';
+import { KUWAIT_TIMEZONE } from '../../utils/kuwaitTime';
 
 interface ThermalReceiptViewProps {
   title: string;
@@ -16,6 +17,7 @@ interface ThermalReceiptViewProps {
   category?: string;
   description: string;
   profile?: CompanyPrintProfile;
+  approvalStatus?: ApprovalStatus;
 }
 
 export default function ThermalReceiptView({
@@ -29,16 +31,27 @@ export default function ThermalReceiptView({
   branch,
   category,
   description,
-  profile
+  profile,
+  approvalStatus = 'draft'
 }: ThermalReceiptViewProps) {
   const comp = profile || getCompanyProfile();
-  const timeStr = new Date().toLocaleTimeString('ar-KW', { hour: '2-digit', minute: '2-digit' });
+  const timeStr = new Intl.DateTimeFormat('en-GB', {
+    timeZone: KUWAIT_TIMEZONE,
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false
+  }).format(new Date());
+
+  const isApproved = approvalStatus === 'approved';
+  const contactParts = [comp.phone, comp.address].filter(Boolean);
+  const displayReceiptNo = isApproved ? receiptNumber : (receiptNumber || 'مسودة');
 
   const qrPayload = JSON.stringify({
     co: comp.companyNameAr,
-    rc: receiptNumber,
+    rc: displayReceiptNo,
     amt: amount,
-    dt: date
+    dt: date,
+    status: approvalStatus
   });
 
   return (
@@ -46,13 +59,20 @@ export default function ThermalReceiptView({
       {/* Header */}
       <div className="text-center space-y-1 pb-2 border-b-2 border-dashed border-slate-800">
         <h2 className="text-sm font-black tracking-tight">{comp.companyNameAr}</h2>
-        <p className="text-[10px] text-slate-600 font-bold">{comp.subTitleAr}</p>
-        <p className="text-[9px] font-mono text-slate-500">{comp.phone} • {comp.address}</p>
-        
-        <div className="pt-1">
+        {comp.subTitleAr && <p className="text-[10px] text-slate-600 font-bold">{comp.subTitleAr}</p>}
+        {contactParts.length > 0 && (
+          <p className="text-[9px] font-mono text-slate-500">{contactParts.join(' • ')}</p>
+        )}
+
+        <div className="pt-1 flex flex-col items-center gap-1">
           <span className="inline-block px-3 py-1 bg-slate-900 text-white rounded-md text-xs font-black">
             {title}
           </span>
+          {!isApproved && (
+            <span className="inline-block px-2 py-0.5 bg-amber-100 text-amber-900 rounded text-[9px] font-black border border-amber-300">
+              مسودة — غير معتمد
+            </span>
+          )}
         </div>
       </div>
 
@@ -60,11 +80,11 @@ export default function ThermalReceiptView({
       <div className="py-2 border-b border-dashed border-slate-400 space-y-1 text-[11px] font-mono">
         <div className="flex justify-between">
           <span className="font-bold">رقم الإيصال:</span>
-          <span className="font-black">{receiptNumber}</span>
+          <span className="font-black bidi-ltr">{displayReceiptNo}</span>
         </div>
         <div className="flex justify-between">
           <span>التاريخ:</span>
-          <span>{date} {timeStr}</span>
+          <span className="bidi-ltr">{date} {timeStr}</span>
         </div>
         {branch && (
           <div className="flex justify-between">
@@ -82,9 +102,11 @@ export default function ThermalReceiptView({
 
       {/* Amount Box */}
       <div className="py-3 text-center bg-slate-50 my-2 rounded-lg border border-slate-300">
-        <span className="text-[10px] text-slate-500 font-bold block">المبلغ الإجمالي المعتمد</span>
+        <span className="text-[10px] text-slate-500 font-bold block">
+          {isApproved ? 'المبلغ الإجمالي المعتمد' : 'المبلغ الإجمالي (مسودة)'}
+        </span>
         <div className="text-xl font-black font-mono text-slate-950 mt-0.5">
-          {formatKWD(amount)} <span className="text-xs">د.ك</span>
+          <span className="bidi-ltr">{formatKWD(amount)}</span> <span className="text-xs">د.ك</span>
         </div>
         <div className="text-[10px] font-bold text-slate-800 mt-1 px-2 leading-tight">
           {tafqeetKWD(amount)}
@@ -129,12 +151,10 @@ export default function ThermalReceiptView({
       <div className="pt-3 flex flex-col items-center gap-1 text-center">
         <QRCodeBadge value={qrPayload} size={55} label="" />
         <span className="text-[8px] text-slate-500 font-mono">
-          تم الإصدار عبر منظومة مصنع دار السلام المالية
-        </span>
-        <span className="text-[8px] text-slate-400">
-          *** شكراً لتعاملكم معنا ***
+          تم الإصدار عبر {comp.companyNameAr}
         </span>
       </div>
     </div>
   );
 }
+

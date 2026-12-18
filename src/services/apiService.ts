@@ -1,7 +1,30 @@
+import { auth } from '../firebase';
 import { EmployeeBalance, Order, ReportFilter, ReportData } from '../types';
 
+async function getAuthHeaders(extraHeaders: Record<string, string> = {}): Promise<Record<string, string>> {
+  const headers: Record<string, string> = { ...extraHeaders };
+  try {
+    const user = auth.currentUser;
+    if (user) {
+      const token = await user.getIdToken();
+      if (token) {
+        headers['Authorization'] = `Bearer ${token}`;
+      }
+    }
+  } catch (e) {
+    console.warn('Could not retrieve Firebase ID token:', e);
+  }
+  return headers;
+}
+
+async function authorizedFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+  const existingHeaders = (init.headers as Record<string, string>) || {};
+  const headers = await getAuthHeaders(existingHeaders);
+  return fetch(input, { ...init, headers });
+}
+
 export const apiService = {
-  // 1. Health & Server Status
+  // 1. Health & Server Status (Public)
   async getHealth(): Promise<any> {
     try {
       const res = await fetch('/api/health');
@@ -13,10 +36,21 @@ export const apiService = {
     }
   },
 
+  async getSessionRole(): Promise<{ email: string; role: 'admin' | 'user'; name: string } | null> {
+    try {
+      const res = await authorizedFetch('/api/auth/me');
+      if (!res.ok) return null;
+      const data = await res.json();
+      return data.user || null;
+    } catch {
+      return null;
+    }
+  },
+
   // 2. Settings (Branches, Categories, Vendors, Employees)
   async getSettings(): Promise<{ branches: string[]; categories: string[]; vendors?: string[]; employees?: string[]; settings?: any } | null> {
     try {
-      const res = await fetch('/api/settings');
+      const res = await authorizedFetch('/api/settings');
       if (!res.ok) return null;
       return await res.json();
     } catch (e) {
@@ -27,7 +61,7 @@ export const apiService = {
 
   async updateSettings(branches: string[], categories: string[]): Promise<boolean> {
     try {
-      const res = await fetch('/api/settings', {
+      const res = await authorizedFetch('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ branches, categories })
@@ -41,13 +75,13 @@ export const apiService = {
 
   async updateFullSettings(settings: any): Promise<{ success: boolean; data?: any; error?: string }> {
     try {
-      const res = await fetch('/api/settings', {
+      const res = await authorizedFetch('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ settings })
       });
       const data = await res.json();
-      return { success: res.ok && data.success, data };
+      return { success: res.ok && data.success, data, error: data.error };
     } catch (e: any) {
       console.warn('Backend updateFullSettings failed:', e);
       return { success: false, error: e.message || 'خطأ في تحديث الإعدادات' };
@@ -56,7 +90,7 @@ export const apiService = {
 
   async checkReferentialIntegrity(type: 'branch' | 'category' | 'vendor' | 'employee', name: string, id?: string): Promise<{ canDelete: boolean; linkedCount: number; sampleTransactions?: any[]; reason?: string }> {
     try {
-      const res = await fetch('/api/settings/check-delete', {
+      const res = await authorizedFetch('/api/settings/check-delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ type, name, id })
@@ -73,7 +107,7 @@ export const apiService = {
 
   async deleteSettingItem(type: string, id: string, forceSoftDelete = false): Promise<{ success: boolean; softDeleted?: boolean; hardDeleted?: boolean; error?: string; message?: string }> {
     try {
-      const res = await fetch(`/api/settings/${type}/${encodeURIComponent(id)}`, {
+      const res = await authorizedFetch(`/api/settings/${type}/${encodeURIComponent(id)}`, {
         method: 'DELETE',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ forceSoftDelete })
@@ -95,7 +129,7 @@ export const apiService = {
       if (filters?.startDate) params.append('startDate', filters.startDate);
       if (filters?.endDate) params.append('endDate', filters.endDate);
 
-      const res = await fetch(`/api/transactions?${params.toString()}`);
+      const res = await authorizedFetch(`/api/transactions?${params.toString()}`);
       if (!res.ok) return null;
       const data = await res.json();
       return {
@@ -110,13 +144,12 @@ export const apiService = {
 
   async addTransaction(transaction: any): Promise<{ success: boolean; id?: string; error?: string }> {
     try {
-      const res = await fetch('/api/transactions', {
+      const res = await authorizedFetch('/api/transactions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(transaction)
       });
-      const data = await res.json();
-      return data;
+      return await res.json();
     } catch (e: any) {
       return { success: false, error: e.message || 'خطأ في الاتصال بالخادم' };
     }
@@ -124,7 +157,7 @@ export const apiService = {
 
   async updateTransaction(id: string, data: any): Promise<{ success: boolean; error?: string }> {
     try {
-      const res = await fetch(`/api/transactions/${encodeURIComponent(id)}`, {
+      const res = await authorizedFetch(`/api/transactions/${encodeURIComponent(id)}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(data)
@@ -137,7 +170,7 @@ export const apiService = {
 
   async deleteTransaction(id: string): Promise<{ success: boolean; error?: string }> {
     try {
-      const res = await fetch(`/api/transactions/${encodeURIComponent(id)}`, {
+      const res = await authorizedFetch(`/api/transactions/${encodeURIComponent(id)}`, {
         method: 'DELETE'
       });
       return await res.json();
@@ -149,7 +182,7 @@ export const apiService = {
   // 4. Balances
   async getBalances(): Promise<EmployeeBalance[] | null> {
     try {
-      const res = await fetch('/api/balances');
+      const res = await authorizedFetch('/api/balances');
       if (!res.ok) return null;
       const data = await res.json();
       return data.balances || [];
@@ -162,7 +195,7 @@ export const apiService = {
   // 5. Employees
   async getEmployees(): Promise<{ name: string; balance: number }[] | null> {
     try {
-      const res = await fetch('/api/employees');
+      const res = await authorizedFetch('/api/employees');
       if (!res.ok) return null;
       const data = await res.json();
       return data.employees || [];
@@ -173,7 +206,7 @@ export const apiService = {
 
   async addEmployee(name: string): Promise<{ success: boolean; error?: string }> {
     try {
-      const res = await fetch('/api/employees', {
+      const res = await authorizedFetch('/api/employees', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name })
@@ -186,7 +219,7 @@ export const apiService = {
 
   async deleteEmployee(name: string): Promise<{ success: boolean; error?: string }> {
     try {
-      const res = await fetch(`/api/employees/${encodeURIComponent(name)}`, {
+      const res = await authorizedFetch(`/api/employees/${encodeURIComponent(name)}`, {
         method: 'DELETE'
       });
       return await res.json();
@@ -198,7 +231,7 @@ export const apiService = {
   // 6. Orders
   async getOrders(): Promise<Order[]> {
     try {
-      const res = await fetch('/api/orders');
+      const res = await authorizedFetch('/api/orders');
       if (!res.ok) return [];
       const data = await res.json();
       return data.orders || [];
@@ -210,14 +243,14 @@ export const apiService = {
   async saveOrder(order: Partial<Order>): Promise<{ success: boolean; order?: Order; error?: string }> {
     try {
       if (order.id) {
-        const res = await fetch(`/api/orders/${encodeURIComponent(order.id)}`, {
+        const res = await authorizedFetch(`/api/orders/${encodeURIComponent(order.id)}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(order)
         });
         return await res.json();
       } else {
-        const res = await fetch('/api/orders', {
+        const res = await authorizedFetch('/api/orders', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(order)
@@ -231,7 +264,7 @@ export const apiService = {
 
   async deleteOrder(id: string): Promise<{ success: boolean; error?: string }> {
     try {
-      const res = await fetch(`/api/orders/${encodeURIComponent(id)}`, {
+      const res = await authorizedFetch(`/api/orders/${encodeURIComponent(id)}`, {
         method: 'DELETE'
       });
       return await res.json();
@@ -243,7 +276,7 @@ export const apiService = {
   // 7. Budgets
   async getBudgets(): Promise<any[]> {
     try {
-      const res = await fetch('/api/budgets');
+      const res = await authorizedFetch('/api/budgets');
       if (!res.ok) return [];
       const data = await res.json();
       return data.budgets || [];
@@ -254,7 +287,7 @@ export const apiService = {
 
   async saveBudgets(budgets: any[]): Promise<boolean> {
     try {
-      const res = await fetch('/api/budgets', {
+      const res = await authorizedFetch('/api/budgets', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ budgets })
@@ -268,7 +301,7 @@ export const apiService = {
   // 8. Settlements
   async getSettlements(): Promise<any[]> {
     try {
-      const res = await fetch('/api/settlements');
+      const res = await authorizedFetch('/api/settlements');
       if (!res.ok) return [];
       const data = await res.json();
       return data.settlements || [];
@@ -279,7 +312,7 @@ export const apiService = {
 
   async saveSettlement(settlement: any): Promise<{ success: boolean; settlement?: any }> {
     try {
-      const res = await fetch('/api/settlements', {
+      const res = await authorizedFetch('/api/settlements', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(settlement)
@@ -298,7 +331,7 @@ export const apiService = {
     settings?: { branches?: string[]; categories?: string[] };
   }): Promise<any> {
     try {
-      const res = await fetch('/api/sync', {
+      const res = await authorizedFetch('/api/sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
@@ -314,10 +347,10 @@ export const apiService = {
   // 9.1 Upload Excel Directly to Supabase in Exact Original Order
   async uploadExcelToSupabase(rows: any[]): Promise<{ success: boolean; message?: string; totalInserted?: number; error?: string }> {
     try {
-      const res = await fetch('/api/supabase/upload-excel', {
+      const res = await authorizedFetch('/api/supabase/upload-excel', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ rows, actor: 'المشرف المالي' })
+        body: JSON.stringify({ rows })
       });
       return await res.json();
     } catch (e: any) {
@@ -325,7 +358,7 @@ export const apiService = {
     }
   },
 
-  // 10. Gemini AI Financial Audit
+  // 10. Gemini AI Financial Auditor (Server-Side)
   async requestAiAudit(params: {
     branch?: string;
     month?: string;
@@ -334,7 +367,7 @@ export const apiService = {
     prompt?: string;
   }): Promise<{ success: boolean; analysis?: string; error?: string }> {
     try {
-      const res = await fetch('/api/ai/audit', {
+      const res = await authorizedFetch('/api/ai/audit', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(params)
@@ -347,23 +380,23 @@ export const apiService = {
 
   // 11. Reconciliation Engine
   async getReconciliation(): Promise<any> {
-    try {
-      const res = await fetch('/api/reconciliation');
-      if (!res.ok) return null;
-      const data = await res.json();
-      return data.report || data.data || null;
-    } catch (e) {
-      console.warn('getReconciliation failed:', e);
-      return null;
+    const res = await authorizedFetch('/api/reconciliation');
+    if (!res.ok) {
+      throw new Error(`تعذر تحميل تقرير المطابقة المحاسبية (HTTP ${res.status})`);
     }
+    const data = await res.json();
+    if (!data?.report && !data?.data) {
+      throw new Error('لم تُرجع بيانات المطابقة المحاسبية من الخادم');
+    }
+    return data.report || data.data;
   },
 
   async reconcileAll(): Promise<any> {
     try {
-      const res = await fetch('/api/reconciliation', {
+      const res = await authorizedFetch('/api/reconciliation', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ actor: 'المراقب المالي' })
+        body: JSON.stringify({})
       });
       return await res.json();
     } catch (e: any) {
@@ -373,29 +406,24 @@ export const apiService = {
 
   // 12. Audit Trail Logs
   async getAuditLogs(options?: { entityType?: string; limit?: number }): Promise<any[]> {
-    try {
-      const params = new URLSearchParams();
-      if (options?.entityType) params.append('entityType', options.entityType);
-      if (options?.limit) params.append('limit', String(options.limit));
+    const params = new URLSearchParams();
+    if (options?.entityType) params.append('entityType', options.entityType);
+    if (options?.limit) params.append('limit', String(options.limit));
 
-      const res = await fetch(`/api/audit-logs?${params.toString()}`);
-      if (!res.ok) return [];
-      const data = await res.json();
-      return data.logs || data.data || [];
-    } catch (e) {
-      console.warn('getAuditLogs failed:', e);
-      return [];
+    const res = await authorizedFetch(`/api/audit-logs?${params.toString()}`);
+    if (!res.ok) {
+      throw new Error(`تعذر تحميل سجل التعديلات (HTTP ${res.status})`);
     }
+    const data = await res.json();
+    return data.logs || data.data || [];
   },
 
   // 13. System Health & Diagnostic Test Suite
   async getTestSuiteDiagnostic(): Promise<any> {
-    try {
-      const res = await fetch('/api/health/test-suite');
-      if (!res.ok) return null;
-      return await res.json();
-    } catch (e) {
-      return null;
+    const res = await authorizedFetch('/api/health/test-suite');
+    if (!res.ok) {
+      throw new Error(`تعذر تشغيل فحوصات الدقة الحسابية (HTTP ${res.status})`);
     }
+    return await res.json();
   }
 };

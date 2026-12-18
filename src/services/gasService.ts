@@ -1,15 +1,59 @@
 import { ReportFilter, EmployeeBalance, ReportData } from '../types';
 import { apiService } from './apiService';
-import { isAccrualType, calculateRowCashFlow } from '../utils/format';
+import { calculateRowCashFlow } from '../utils/format';
 import { toFils, toKWD } from '../utils/money';
 
 const DEFAULT_GAS_URL = 'https://script.google.com/macros/s/AKfycbwFEmOuT2zpaXd3eltQLf0GOkllzHjMUQCcYxxiyYpvA0VtCY5L9nZVPm3grJ3x9852iQ/exec';
+
+export type GasHealthReasonCode =
+  | 'OK'
+  | 'OK_LEGACY_PING'
+  | 'NOT_CONFIGURED'
+  | 'INVALID_URL'
+  | 'DEV_URL'
+  | 'AUTH_REDIRECT_302'
+  | 'TIMEOUT_ABORT'
+  | 'NON_JSON_HTML'
+  | 'HTTP_ERROR'
+  | 'CORS_OR_NETWORK';
+
+export interface GasSheetHealthInfo {
+  key: string;
+  labelAr: string;
+  sheetName: string;
+  exists: boolean;
+  rowCount: number;
+}
+
+export interface GasHealthCheckResult {
+  success: boolean;
+  connected: boolean;
+  status: string;
+  reasonCode: GasHealthReasonCode;
+  httpStatus?: number;
+  latencyMs?: number;
+  urlType?: 'exec' | 'dev';
+  service?: string;
+  version?: string;
+  readOnly: true;
+  scriptNeedsHealthUpgrade?: boolean;
+  expectedSheets?: GasSheetHealthInfo[];
+  expectedSheetsTotal?: number;
+  expectedSheetsPresent?: number;
+  missingSheets?: string[];
+  totalRows?: number;
+  lastReadAt?: string;
+  checkedAt: string;
+  message?: string;
+  error?: string;
+  actionRequiredAr?: string;
+}
 
 export function getEffectiveGasUrl(): string {
   try {
     const saved = localStorage.getItem('kwd_gas_webapp_url');
     if (saved && saved.trim().startsWith('http')) return saved.trim();
-  } catch (e) {}
+  } catch {}
   return (import.meta as any).env.VITE_GAS_URL || DEFAULT_GAS_URL;
 }
 
@@ -19,6 +63,204 @@ let GAS_URL = getEffectiveGasUrl();
 const reportCache: Map<string, { data: ReportData; timestamp: number }> = new Map();
 let balancesCache: { data: EmployeeBalance[]; timestamp: number } | null = null;
 const CACHE_TTL_MS = 30000; // 30 seconds fresh cache
+
+// Deduplication registry for concurrent identical READ requests ONLY
+const inFlightReads = new Map<string, Promise<any>>();
+
+let lastBalancesMeta: {
+  source: 'google_sheets' | 'express_server' | 'cache' | 'error';
+  error: string | null;
+  lastReadAt: string | null;
+} = {
+  source: 'cache',
+  error: null,
+  lastReadAt: null
+};
+
+let lastReportMeta: {
+  source: 'google_sheets' | 'express_server' | 'cache' | 'error';
+  error: string | null;
+  lastReadAt: string | null;
+} = {
+  source: 'cache',
+  error: null,
+  lastReadAt: null
+};
+
+function dedupeRead<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const existing = inFlightReads.get(key);
+  if (existing) {
+    return existing as Promise<T>;
+  }
+  const p = fn().finally(() => {
+    inFlightReads.delete(key);
+  });
+  inFlightReads.set(key, p);
+  return p;
+}
+
+export function validateGasUrlLocal(rawUrl?: string): {
+  valid: boolean;
+  normalizedUrl?: string;
+  urlType?: 'exec' | 'dev';
+  reasonCode?: GasHealthReasonCode;
+  error?: string;
+  actionRequiredAr?: string;
+} {
+  const candidate = String(rawUrl || '').trim();
+  if (!candidate || candidate.includes('...')) {
+    return {
+      valid: false,
+      reasonCode: 'NOT_CONFIGURED',
+      error: 'رابط Google Apps Script غير مهيأ بعد.',
+      actionRequiredAr: 'أدخل رابط نشر Web App المنتهي بـ /exec في الإعدادات.'
+    };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return {
+      valid: false,
+      reasonCode: 'INVALID_URL',
+      error: 'صيغة رابط Google Apps Script غير صالحة.',
+      actionRequiredAr: 'تأكد من أن الرابط يبدأ بـ https://script.google.com/macros/s/...'
+    };
+  }
+  if (parsed.protocol !== 'https:' || parsed.hostname !== 'script.google.com') {
+    return {
+      valid: false,
+      reasonCode: 'INVALID_URL',
+      error: 'الرابط لا ينتمي إلى نطاق script.google.com المعتمد.',
+      actionRequiredAr: 'استخدم رابط نشر Google Apps Script الرسمي فقط.'
+    };
+  }
+  const pathMatch = parsed.pathname.match(/^\/macros(?:\/u\/\d+)?\/s\/[A-Za-z0-9_-]+\/(exec|dev)$/);
+  if (!pathMatch) {
+    return {
+      valid: false,
+      reasonCode: 'INVALID_URL',
+      error: 'مسار رابط Google Apps Script غير مكتمل أو غير صحيح.',
+      actionRequiredAr: 'يجب أن ينتهي الرابط بـ /exec من نافذة النشر في Apps Script.'
+    };
+  }
+  const urlType = pathMatch[1] as 'exec' | 'dev';
+  const normalizedUrl = `${parsed.origin}${parsed.pathname}`;
+  if (urlType === 'dev') {
+    return {
+      valid: false,
+      normalizedUrl,
+      urlType: 'dev',
+      reasonCode: 'DEV_URL',
+      error: 'الرابط ينتهي بـ /dev (وضع اختبار المطور) وليس رابط الإنتاج /exec.',
+      actionRequiredAr: 'انسخ رابط Web App المنتهي بـ /exec من Deploy -> Manage deployments.'
+    };
+  }
+  return {
+    valid: true,
+    normalizedUrl,
+    urlType: 'exec'
+  };
+}
+
+class NonRetryableFetchError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'NonRetryableFetchError';
+  }
+}
+
+/**
+ * READ-ONLY fetch wrapper with realistic AbortController timeout + bounded retries (never used for writes).
+ */
+async function fetchReadWithTimeoutAndRetry(
+  url: string,
+  init: RequestInit,
+  options: { timeoutMs?: number; maxRetries?: number } = {}
+): Promise<Response> {
+  const timeoutMs = options.timeoutMs ?? 15000;
+  const maxRetries = Math.min(2, Math.max(0, options.maxRetries ?? 1));
+  let lastError: any = null;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetch(url, {
+        ...init,
+        signal: controller.signal
+      });
+      clearTimeout(timer);
+
+      // Never retry 4xx auth/permission errors
+      if (response.status >= 400 && response.status < 500) {
+        return response;
+      }
+
+      // Retry bounded on 5xx transient server errors
+      if (response.status >= 500 && attempt < maxRetries) {
+        await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+        continue;
+      }
+
+      return response;
+    } catch (err: any) {
+      clearTimeout(timer);
+      lastError = err;
+      if (err instanceof NonRetryableFetchError) {
+        throw err;
+      }
+      if (attempt < maxRetries) {
+        const jitter = Math.floor(Math.random() * 200);
+        await new Promise((r) => setTimeout(r, 500 * (attempt + 1) + jitter));
+        continue;
+      }
+    }
+  }
+
+  throw lastError;
+}
+
+/**
+ * WRITE fetch wrapper with realistic timeout and STRICTLY ZERO AUTOMATIC RETRIES.
+ */
+async function fetchWriteWithTimeoutNoRetry(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number = 20000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      ...init,
+      signal: controller.signal
+    });
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      throw new Error('انتهت مهلة انتظار استجابة Google Sheets أثناء الحفظ (Timeout). لم تتم إعادة الإرسال تلقائياً منعاً لتكرار السجل؛ يرجى التحقق من الشيت قبل المحاولة يدوياً.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function formatAbortOrNetworkError(err: any): { reasonCode: GasHealthReasonCode; message: string; actionRequiredAr: string } {
+  const isAbort = err?.name === 'AbortError' || String(err?.message || '').toLowerCase().includes('abort');
+  if (isAbort) {
+    return {
+      reasonCode: 'TIMEOUT_ABORT',
+      message: 'انتهت مهلة انتظار فحص Google Apps Script (AbortError).',
+      actionRequiredAr: 'تأكد من أن السكريبت منشور بصلاحية "Anyone" على رابط /exec ويدعم action=health.'
+    };
+  }
+  return {
+    reasonCode: 'CORS_OR_NETWORK',
+    message: 'تعذر إتمام الاتصال برابط WebApp بسبب قيود CORS أو إعادة توجيه لتسجيل الدخول أو انقطاع الشبكة.',
+    actionRequiredAr: 'تحقق من صلاحية النشر "Anyone" في Google Apps Script وتأكد من صحة رابط /exec.'
+  };
+}
 
 // Helper to robustly parse responses from Google Apps Script
 function safeParseGasResponse(text: string, responseOk: boolean = true): { success: boolean; data?: any; error?: string; [key: string]: any } {
@@ -30,6 +272,13 @@ function safeParseGasResponse(text: string, responseOk: boolean = true): { succe
   }
 
   const cleaned = text.trim().replace(/^\uFEFF/, '');
+
+  // Detect HTML login / error pages immediately BEFORE attempting loose matches
+  if (cleaned.startsWith('<!DOCTYPE') || cleaned.startsWith('<html') || cleaned.includes('<html') || cleaned.includes('ServiceLogin')) {
+    const errMsgMatch = cleaned.match(/Exception:\s*([^<]+)/i) || cleaned.match(/<title>([^<]+)<\/title>/i);
+    const detail = errMsgMatch ? errMsgMatch[1].trim() : 'أعاد السكريبت صفحة HTML (قد يتطلب إعادة النشر بصلاحية Anyone)';
+    return { success: false, error: detail };
+  }
 
   // 1. Direct JSON parse
   try {
@@ -49,11 +298,11 @@ function safeParseGasResponse(text: string, responseOk: boolean = true): { succe
         if (typeof inner === 'object' && inner !== null) {
           return { success: inner.success !== false, ...inner };
         }
-      } catch (e) {
+      } catch {
         // ignore
       }
     }
-  } catch (e) {
+  } catch {
     // Continue
   }
 
@@ -68,7 +317,7 @@ function safeParseGasResponse(text: string, responseOk: boolean = true): { succe
         }
         return { success: true, ...parsed };
       }
-    } catch (e) {
+    } catch {
       // ignore
     }
   }
@@ -78,11 +327,9 @@ function safeParseGasResponse(text: string, responseOk: boolean = true): { succe
     return { success: true };
   }
 
-  // 4. HTML error or Exception
-  if (cleaned.includes('<html') || cleaned.includes('<!DOCTYPE') || cleaned.includes('Exception:')) {
-    const errMsgMatch = cleaned.match(/Exception:\s*([^<]+)/i) || cleaned.match(/<title>([^<]+)<\/title>/i);
-    const detail = errMsgMatch ? errMsgMatch[1].trim() : 'حدث خطأ أثناء تنفيذ السكريبت في جوجل شيت';
-    return { success: false, error: detail };
+  if (cleaned.includes('Exception:')) {
+    const errMsgMatch = cleaned.match(/Exception:\s*([^\n<]+)/i);
+    return { success: false, error: errMsgMatch ? errMsgMatch[1].trim() : 'حدث خطأ أثناء تنفيذ السكريبت في جوجل شيت' };
   }
 
   if (responseOk) {
@@ -116,67 +363,271 @@ export const gasService = {
     return DEFAULT_GAS_URL;
   },
 
-  async testConnection(customUrl?: string): Promise<{ success: boolean; latencyMs?: number; message?: string; error?: string }> {
-    const targetUrl = customUrl?.trim() || this.getGasUrl();
-    const start = Date.now();
-    try {
-      const pingUrl = targetUrl.includes('?') ? `${targetUrl}&action=ping` : `${targetUrl}?action=ping`;
-      const response = await fetch(pingUrl, { method: 'GET', redirect: 'follow' });
-      const latencyMs = Date.now() - start;
-      if (response.ok) {
-        return { success: true, latencyMs, message: `الاتصال نشط وسريع بنجاح (${latencyMs}ms)` };
-      }
-      return { success: false, error: `استجابة غير متوقعة: كود ${response.status}` };
-    } catch (e: any) {
-      return { success: false, error: e.message || 'تعذر الاتصال برابط WebApp. يرجى التأكد من نشر السكريبت بصلاحية Anyone' };
+  getLastBalancesMeta() {
+    return { ...lastBalancesMeta };
+  },
+
+  getLastReportMeta() {
+    return { ...lastReportMeta };
+  },
+
+  /**
+   * Read-only metadata health check (NO financial amounts, NO names, NO credentials).
+   * Deduplicates concurrent checks and uses bounded read-only retry.
+   */
+  async checkHealthReadOnly(customUrl?: string): Promise<GasHealthCheckResult> {
+    const targetUrl = (customUrl ?? this.getGasUrl()).trim();
+    const localCheck = validateGasUrlLocal(targetUrl);
+    const checkedAt = new Date().toISOString();
+
+    if (!localCheck.valid || !localCheck.normalizedUrl) {
+      return {
+        success: false,
+        connected: false,
+        status: localCheck.reasonCode === 'DEV_URL' ? 'dev_url' : 'invalid_config',
+        reasonCode: localCheck.reasonCode || 'INVALID_URL',
+        urlType: localCheck.urlType,
+        readOnly: true,
+        checkedAt,
+        error: localCheck.error,
+        actionRequiredAr: localCheck.actionRequiredAr
+      };
     }
+
+    const normalizedUrl = localCheck.normalizedUrl;
+
+    return dedupeRead(`health:${normalizedUrl}`, async (): Promise<GasHealthCheckResult> => {
+      // Primary: Server-side read-only probe so HTTP 302 -> accounts.google.com, /dev, and HTML errors are diagnosed accurately without CORS blindness
+      try {
+        const proxyUrl = `/api/health/gas?url=${encodeURIComponent(normalizedUrl)}`;
+        const proxyRes = await fetchReadWithTimeoutAndRetry(
+          proxyUrl,
+          { method: 'GET', headers: { Accept: 'application/json' } },
+          { timeoutMs: 18000, maxRetries: 0 } // server endpoint already performs bounded retry once
+        );
+
+        if (proxyRes.ok) {
+          const data = await proxyRes.json();
+          const connected = Boolean(data.connected);
+          return {
+            success: connected,
+            connected,
+            status: String(data.status || (connected ? 'ok' : 'error')),
+            reasonCode: (data.reasonCode || (connected ? 'OK' : 'CORS_OR_NETWORK')) as GasHealthReasonCode,
+            httpStatus: data.httpStatus,
+            latencyMs: data.latencyMs,
+            urlType: data.urlType || 'exec',
+            service: data.service,
+            version: data.version,
+            readOnly: true,
+            scriptNeedsHealthUpgrade: Boolean(data.scriptNeedsHealthUpgrade),
+            expectedSheets: Array.isArray(data.expectedSheets) ? data.expectedSheets : undefined,
+            expectedSheetsTotal: data.expectedSheetsTotal,
+            expectedSheetsPresent: data.expectedSheetsPresent,
+            missingSheets: Array.isArray(data.missingSheets) ? data.missingSheets : undefined,
+            totalRows: typeof data.totalRows === 'number' ? data.totalRows : undefined,
+            lastReadAt: data.lastReadAt,
+            checkedAt: data.checkedAt || checkedAt,
+            message: connected ? data.messageAr : undefined,
+            error: !connected ? data.messageAr : undefined,
+            actionRequiredAr: data.actionRequiredAr
+          };
+        }
+      } catch (proxyErr) {
+        console.warn('Server /api/health/gas probe unavailable, trying direct read-only GAS health probe:', proxyErr);
+      }
+
+      // Direct browser fallback (read-only ?action=health with strict JSON check & bounded retry)
+      const startedAt = Date.now();
+      const healthUrl = `${normalizedUrl}?action=health`;
+      try {
+        const res = await fetchReadWithTimeoutAndRetry(
+          healthUrl,
+          { method: 'GET', redirect: 'follow' },
+          { timeoutMs: 12000, maxRetries: 1 }
+        );
+        const latencyMs = Date.now() - startedAt;
+
+        if (!res.ok) {
+          return {
+            success: false,
+            connected: false,
+            status: 'http_error',
+            reasonCode: 'HTTP_ERROR',
+            httpStatus: res.status,
+            latencyMs,
+            urlType: 'exec',
+            readOnly: true,
+            checkedAt,
+            error: `استجابة غير متوقعة من Google Apps Script: كود ${res.status}`,
+            actionRequiredAr: 'تحقق من صلاحية النشر (Anyone) ومن صحة رابط /exec.'
+          };
+        }
+
+        const ctype = (res.headers.get('content-type') || '').toLowerCase();
+        const rawText = (await res.text()).trim().replace(/^\uFEFF/, '');
+        if (ctype.includes('text/html') || rawText.startsWith('<!DOCTYPE') || rawText.startsWith('<html') || rawText.startsWith('<')) {
+          return {
+            success: false,
+            connected: false,
+            status: 'non_json',
+            reasonCode: 'NON_JSON_HTML',
+            httpStatus: res.status,
+            latencyMs,
+            urlType: 'exec',
+            readOnly: true,
+            checkedAt,
+            error: 'أعاد السكريبت صفحة HTML بدلاً من JSON (يرجى التحقق من صلاحية النشر للجميع Anyone).',
+            actionRequiredAr: 'اضبط "Who has access" على "Anyone" وأعد نشر Web App.'
+          };
+        }
+
+        const parsed = JSON.parse(rawText);
+        if (!parsed || parsed.success === false) {
+          return {
+            success: false,
+            connected: false,
+            status: 'script_error',
+            reasonCode: 'HTTP_ERROR',
+            httpStatus: res.status,
+            latencyMs,
+            urlType: 'exec',
+            readOnly: true,
+            checkedAt,
+            error: parsed?.error || 'فشل الفحص القرائي من السكريبت.'
+          };
+        }
+
+        const hasSheets = Array.isArray(parsed.expectedSheets);
+        return {
+          success: true,
+          connected: true,
+          status: 'ok',
+          reasonCode: hasSheets ? 'OK' : 'OK_LEGACY_PING',
+          scriptNeedsHealthUpgrade: !hasSheets,
+          httpStatus: res.status,
+          latencyMs,
+          urlType: 'exec',
+          service: parsed.service,
+          version: parsed.version,
+          readOnly: true,
+          expectedSheets: hasSheets
+            ? parsed.expectedSheets.map((s: any) => ({
+                key: String(s?.key || ''),
+                labelAr: String(s?.labelAr || s?.key || ''),
+                sheetName: String(s?.sheetName || ''),
+                exists: Boolean(s?.exists),
+                rowCount: Math.max(0, Number(s?.rowCount) || 0)
+              }))
+            : undefined,
+          expectedSheetsTotal: parsed.expectedSheetsTotal,
+          expectedSheetsPresent: parsed.expectedSheetsPresent,
+          missingSheets: Array.isArray(parsed.missingSheets) ? parsed.missingSheets : undefined,
+          totalRows: typeof parsed.totalRows === 'number' ? parsed.totalRows : undefined,
+          lastReadAt: parsed.lastReadAt || parsed.timestamp || checkedAt,
+          checkedAt,
+          message: `الاتصال نشط مع Google Sheets (${latencyMs}ms)`
+        };
+      } catch (err: any) {
+        const latencyMs = Date.now() - startedAt;
+        const diagnosed = formatAbortOrNetworkError(err);
+        return {
+          success: false,
+          connected: false,
+          status: diagnosed.reasonCode === 'TIMEOUT_ABORT' ? 'timeout' : 'network_error',
+          reasonCode: diagnosed.reasonCode,
+          latencyMs,
+          urlType: 'exec',
+          readOnly: true,
+          checkedAt,
+          error: diagnosed.message,
+          actionRequiredAr: diagnosed.actionRequiredAr
+        };
+      }
+    });
+  },
+
+  async testConnection(customUrl?: string): Promise<GasHealthCheckResult> {
+    return this.checkHealthReadOnly(customUrl);
   },
 
   clearCache() {
     reportCache.clear();
     balancesCache = null;
+    inFlightReads.clear();
     try {
       sessionStorage.removeItem('kwd_balances_cache');
       sessionStorage.removeItem('kwd_report_cache');
-    } catch (e) {}
+      window.dispatchEvent(new CustomEvent('kwd-cache-cleared'));
+    } catch {}
   },
 
   async getBalances(forceRefresh: boolean = false): Promise<EmployeeBalance[]> {
-    if (!GAS_URL || GAS_URL.includes('...')) {
+    const activeUrl = this.getGasUrl();
+    if (!activeUrl || activeUrl.includes('...')) {
       const serverBalances = await apiService.getBalances();
-      if (serverBalances && serverBalances.length > 0) return serverBalances;
-      return [];
+      if (Array.isArray(serverBalances)) {
+        lastBalancesMeta = {
+          source: 'express_server',
+          error: null,
+          lastReadAt: new Date().toISOString()
+        };
+        return serverBalances;
+      }
+      lastBalancesMeta = {
+        source: 'error',
+        error: 'رابط Google Apps Script غير مهيأ وتعذر جلب الأرصدة من الخادم.',
+        lastReadAt: null
+      };
+      throw new Error(lastBalancesMeta.error);
     }
 
     const now = Date.now();
-    if (!forceRefresh && balancesCache && (now - balancesCache.timestamp < CACHE_TTL_MS)) {
+    if (!forceRefresh && balancesCache && now - balancesCache.timestamp < CACHE_TTL_MS) {
+      lastBalancesMeta = {
+        source: 'cache',
+        error: null,
+        lastReadAt: new Date(balancesCache.timestamp).toISOString()
+      };
       return balancesCache.data;
     }
 
-    try {
-      const response = await fetch(GAS_URL, { 
-        method: 'GET',
-        redirect: 'follow'
-      });
-      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
-      const data = await response.json();
-      
-      // Filter out non-employee names
-      const ignoreSheets = ['Balances', 'Settings', 'Sheet1', 'الرئيسية', 'عمليات', 'employee', 'البيانات', 'Dashboard', 'Sheet2', 'Sheet3', 'Users'];
-      
-      const balancesMap = new Map<string, number>();
+    if (forceRefresh) {
+      balancesCache = null;
+    }
 
-      if (Array.isArray(data) && data.length > 0) {
-        data
-          .filter(([name]: [string, any]) => name && !ignoreSheets.includes(name))
-          .forEach(([name, balance]: [string, number]) => {
-            balancesMap.set(String(name).trim(), parseFloat(String(balance)) || 0);
-          });
-      }
+    return dedupeRead(`read:balances:${activeUrl}`, async () => {
+      try {
+        const response = await fetchReadWithTimeoutAndRetry(
+          activeUrl,
+          { method: 'GET', redirect: 'follow' },
+          { timeoutMs: 15000, maxRetries: 1 }
+        );
+        if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
 
-      // If balancesMap is empty, calculate balances directly from report transactions using the standard cash balance formula
-      if (balancesMap.size === 0) {
-        try {
+        const rawText = (await response.text()).trim().replace(/^\uFEFF/, '');
+        if (rawText.startsWith('<!DOCTYPE') || rawText.startsWith('<html') || rawText.includes('ServiceLogin')) {
+          throw new Error('أعاد رابط Google Apps Script صفحة HTML/تسجيل دخول بدلاً من بيانات الأرصدة');
+        }
+
+        const data = JSON.parse(rawText);
+        if (data && !Array.isArray(data) && data.success === false) {
+          throw new Error(data.error || 'فشل جلب أرصدة العهد من Google Sheets');
+        }
+
+        const ignoreSheets = ['Balances', 'Settings', 'Sheet1', 'الرئيسية', 'عمليات', 'employee', 'البيانات', 'Dashboard', 'Sheet2', 'Sheet3', 'Users'];
+        const balancesMap = new Map<string, number>();
+
+        if (Array.isArray(data) && data.length > 0) {
+          data
+            .filter(([name]: [string, any]) => name && !ignoreSheets.includes(name))
+            .forEach(([name, balance]: [string, number]) => {
+              balancesMap.set(String(name).trim(), parseFloat(String(balance)) || 0);
+            });
+        }
+
+        // If balancesMap is empty, derive from report transactions
+        if (balancesMap.size === 0) {
           const report = await this.getReport({}, forceRefresh);
           if (report && Array.isArray(report.rows) && report.rows.length > 0) {
             report.rows.forEach((row: any) => {
@@ -188,51 +639,76 @@ export const gasService = {
               }
             });
           }
-        } catch (e) {
-          console.warn('Could not calculate balances from report rows:', e);
         }
+
+        const parsedBalances: EmployeeBalance[] = Array.from(balancesMap.entries()).map(([name, balance]) => ({
+          name,
+          balance
+        }));
+
+        balancesCache = { data: parsedBalances, timestamp: Date.now() };
+        lastBalancesMeta = {
+          source: 'google_sheets',
+          error: null,
+          lastReadAt: new Date().toISOString()
+        };
+
+        // Background sync with server backend
+        try {
+          apiService.syncAll({ employees: parsedBalances }).catch(() => {});
+        } catch {}
+
+        return parsedBalances;
+      } catch (error: any) {
+        const errMsg = error?.name === 'AbortError'
+          ? 'انتهت مهلة قراءة أرصدة العهد من Google Sheets (AbortError).'
+          : (error?.message || 'تعذر جلب أرصدة العهد من Google Sheets.');
+        console.error('Error fetching balances from GAS:', error);
+
+        const serverBalances = await apiService.getBalances();
+        if (Array.isArray(serverBalances) && serverBalances.length > 0) {
+          lastBalancesMeta = {
+            source: 'express_server',
+            error: errMsg,
+            lastReadAt: new Date().toISOString()
+          };
+          return serverBalances;
+        }
+        if (balancesCache) {
+          lastBalancesMeta = {
+            source: 'cache',
+            error: errMsg,
+            lastReadAt: new Date(balancesCache.timestamp).toISOString()
+          };
+          return balancesCache.data;
+        }
+
+        lastBalancesMeta = {
+          source: 'error',
+          error: errMsg,
+          lastReadAt: null
+        };
+        throw new Error(errMsg);
       }
-
-      const parsedBalances: EmployeeBalance[] = Array.from(balancesMap.entries()).map(([name, balance]) => ({
-        name,
-        balance
-      }));
-
-      balancesCache = { data: parsedBalances, timestamp: now };
-
-      // Background sync with server backend
-      try {
-        apiService.syncAll({
-          employees: parsedBalances
-        }).catch(() => {});
-      } catch (e) {}
-
-      return parsedBalances;
-    } catch (error) {
-      console.error('Error fetching balances from GAS:', error);
-      const serverBalances = await apiService.getBalances();
-      if (serverBalances && serverBalances.length > 0) {
-        return serverBalances;
-      }
-      return balancesCache ? balancesCache.data : [];
-    }
+    });
   },
 
+  // WRITE OPERATION: STRICTLY ZERO AUTOMATIC RETRIES
   async addTransaction(transaction: any): Promise<{ success: boolean; id?: number | string; error?: string }> {
     this.clearCache();
-    // 1. Also save in Express Server Store
     try {
       apiService.addTransaction(transaction).catch(err => console.warn('Server sync transaction warning:', err));
-    } catch (e) {}
+    } catch {}
 
-    if (!GAS_URL || GAS_URL.includes('...')) {
+    const activeUrl = this.getGasUrl();
+    if (!activeUrl || activeUrl.includes('...')) {
       const serverRes = await apiService.addTransaction(transaction);
       this.clearCache();
       return serverRes;
     }
 
     try {
-      const response = await fetch(GAS_URL, {
+      const response = await fetchWriteWithTimeoutNoRetry(activeUrl, {
         method: 'POST',
         mode: 'cors',
         redirect: 'follow',
@@ -240,24 +716,22 @@ export const gasService = {
           'Content-Type': 'text/plain;charset=utf-8',
         },
         body: JSON.stringify({ action: 'add', data: transaction }),
-      });
+      }, 20000);
       const text = await response.text();
-      this.clearCache(); // Invalidate cache on write
+      this.clearCache();
       const parsed = safeParseGasResponse(text, response.ok);
       if (parsed.success) return parsed;
 
-      // Fallback to server if GAS failed with logical error
       const serverRes = await apiService.addTransaction(transaction);
       if (serverRes.success) return serverRes;
       return parsed;
-    } catch (error) {
+    } catch (error: any) {
       console.error('Error adding transaction to GAS:', error);
-      // Fallback to backend API
       const serverRes = await apiService.addTransaction(transaction);
       if (serverRes.success) {
         return serverRes;
       }
-      return { success: false, error: 'خطأ في الاتصال. يرجى التأكد من نشر السكريبت بصلاحية "Anyone" أو التحقق من اتصال الإنترنت.' };
+      return { success: false, error: error?.message || 'خطأ في الاتصال. يرجى التأكد من نشر السكريبت بصلاحية "Anyone" أو التحقق من اتصال الإنترنت.' };
     }
   },
 
@@ -268,89 +742,197 @@ export const gasService = {
     if (!forceRefresh && reportCache.has(cacheKey)) {
       const cached = reportCache.get(cacheKey)!;
       if (now - cached.timestamp < CACHE_TTL_MS) {
+        lastReportMeta = {
+          source: 'cache',
+          error: null,
+          lastReadAt: new Date(cached.timestamp).toISOString(),
+        };
         return cached.data;
       }
     }
 
-    if (!GAS_URL || GAS_URL.includes('...')) {
+    const activeUrl = this.getGasUrl();
+    if (!activeUrl || activeUrl.includes('...')) {
       const serverTxs = await apiService.getTransactions(filters);
       if (serverTxs) {
         reportCache.set(cacheKey, { data: serverTxs, timestamp: now });
+        lastReportMeta = {
+          source: 'express_server',
+          error: null,
+          lastReadAt: new Date().toISOString(),
+        };
         return serverTxs;
       }
+      lastReportMeta = {
+        source: 'error',
+        error: 'تعذر الوصول إلى رابط Google Apps Script أو قاعدة البيانات المحلية.',
+        lastReadAt: new Date().toISOString(),
+      };
       return null;
     }
 
-    try {
-      const response = await fetch(GAS_URL, {
-        method: 'POST',
-        mode: 'cors',
-        redirect: 'follow',
-        headers: {
-          'Content-Type': 'text/plain;charset=utf-8',
-        },
-        body: JSON.stringify({ action: 'report', filters }),
-      });
-      
-      if (!response.ok) {
-        throw new Error(`HTTP error! status: ${response.status}`);
-      }
+    if (forceRefresh) {
+      reportCache.delete(cacheKey);
+    }
 
-      const text = await response.text();
-      
-      if (text.trim().startsWith('<!DOCTYPE') || text.trim().startsWith('<html')) {
-        console.error('Received HTML instead of JSON from GAS:', text.substring(0, 200));
-        const serverTxs = await apiService.getTransactions(filters);
-        if (serverTxs) return serverTxs;
-        return reportCache.has(cacheKey) ? reportCache.get(cacheKey)!.data : null;
-      }
-
+    return dedupeRead(`read:report:${activeUrl}:${cacheKey}`, async () => {
       try {
-        const data = JSON.parse(text);
-        if (data && data.error) {
-          console.error('GAS Error:', data.error);
+        const response = await fetchReadWithTimeoutAndRetry(
+          activeUrl,
+          {
+            method: 'POST',
+            mode: 'cors',
+            redirect: 'follow',
+            headers: {
+              'Content-Type': 'text/plain;charset=utf-8',
+            },
+            body: JSON.stringify({ action: 'report', filters }),
+          },
+          { timeoutMs: 18000, maxRetries: 1 }
+        );
+
+        if (!response.ok) {
+          throw new Error(`HTTP error! status: ${response.status}`);
+        }
+
+        const text = await response.text();
+        if (text.trim().startsWith('<!DOCTYPE') || text.trim().startsWith('<html')) {
+          console.error('Received HTML instead of JSON from GAS');
           const serverTxs = await apiService.getTransactions(filters);
-          if (serverTxs) return serverTxs;
+          if (serverTxs) {
+            lastReportMeta = {
+              source: 'express_server',
+              error: 'استجاب Google Apps Script بصفحة HTML بدلاً من JSON؛ تم العرض من النسخة المحلية.',
+              lastReadAt: new Date().toISOString(),
+            };
+            return serverTxs;
+          }
+          if (reportCache.has(cacheKey)) {
+            const cached = reportCache.get(cacheKey)!;
+            lastReportMeta = {
+              source: 'cache',
+              error: 'استجاب Google Apps Script بصفحة HTML؛ تم العرض من الذاكرة المؤقتة.',
+              lastReadAt: new Date(cached.timestamp).toISOString(),
+            };
+            return cached.data;
+          }
+          lastReportMeta = {
+            source: 'error',
+            error: 'استجاب رابط Google Apps Script بصفحة HTML بدلاً من بيانات JSON.',
+            lastReadAt: new Date().toISOString(),
+          };
           return null;
         }
-        if (data && !data.rows) {
-          data.rows = [];
-        }
 
-        // Sync report rows to Express backend in background
-        if (Array.isArray(data.rows) && data.rows.length > 0) {
-          try {
-            apiService.syncAll({ transactions: data.rows }).catch(() => {});
-          } catch (e) {}
-        }
+        try {
+          const data = JSON.parse(text);
+          if (data && data.error) {
+            console.error('GAS Error:', data.error);
+            const serverTxs = await apiService.getTransactions(filters);
+            if (serverTxs) {
+              lastReportMeta = {
+                source: 'express_server',
+                error: String(data.error),
+                lastReadAt: new Date().toISOString(),
+              };
+              return serverTxs;
+            }
+            lastReportMeta = {
+              source: 'error',
+              error: String(data.error),
+              lastReadAt: new Date().toISOString(),
+            };
+            return null;
+          }
+          if (data && !data.rows) {
+            data.rows = [];
+          }
 
-        reportCache.set(cacheKey, { data, timestamp: now });
-        return data;
-      } catch (e) {
-        console.error('Failed to parse report JSON:', text);
+          if (Array.isArray(data.rows) && data.rows.length > 0) {
+            try {
+              apiService.syncAll({ transactions: data.rows }).catch(() => {});
+            } catch {}
+          }
+
+          const readTs = Date.now();
+          reportCache.set(cacheKey, { data, timestamp: readTs });
+          lastReportMeta = {
+            source: 'google_sheets',
+            error: null,
+            lastReadAt: new Date(readTs).toISOString(),
+          };
+          return data;
+        } catch (e) {
+          console.error('Failed to parse report JSON:', e);
+          const serverTxs = await apiService.getTransactions(filters);
+          if (serverTxs) {
+            lastReportMeta = {
+              source: 'express_server',
+              error: 'تعذر تحليل استجابة JSON من Google Sheets؛ تم العرض من النسخة المحلية.',
+              lastReadAt: new Date().toISOString(),
+            };
+            return serverTxs;
+          }
+          if (reportCache.has(cacheKey)) {
+            const cached = reportCache.get(cacheKey)!;
+            lastReportMeta = {
+              source: 'cache',
+              error: 'تعذر تحليل استجابة Google Sheets؛ تم العرض من الذاكرة المؤقتة.',
+              lastReadAt: new Date(cached.timestamp).toISOString(),
+            };
+            return cached.data;
+          }
+          lastReportMeta = {
+            source: 'error',
+            error: 'تعذر قراءة بيانات التقرير (JSON غير صالح من Google Apps Script).',
+            lastReadAt: new Date().toISOString(),
+          };
+          return null;
+        }
+      } catch (error: any) {
+        console.error('Error fetching report from GAS:', error);
         const serverTxs = await apiService.getTransactions(filters);
-        if (serverTxs) return serverTxs;
-        return reportCache.has(cacheKey) ? reportCache.get(cacheKey)!.data : null;
+        if (serverTxs) {
+          lastReportMeta = {
+            source: 'express_server',
+            error: error?.message || 'تعذر الاتصال بـ Google Sheets؛ تم العرض من النسخة المحلية.',
+            lastReadAt: new Date().toISOString(),
+          };
+          return serverTxs;
+        }
+        if (reportCache.has(cacheKey)) {
+          const cached = reportCache.get(cacheKey)!;
+          lastReportMeta = {
+            source: 'cache',
+            error: error?.message || 'تعذر الاتصال بـ Google Sheets؛ تم العرض من الذاكرة المؤقتة.',
+            lastReadAt: new Date(cached.timestamp).toISOString(),
+          };
+          return cached.data;
+        }
+        lastReportMeta = {
+          source: 'error',
+          error: error?.name === 'AbortError'
+            ? 'انتهت مهلة الاتصال بخدمة Google Sheets أثناء جلب الحركات.'
+            : (error?.message || 'تعذر الاتصال بـ Google Sheets لجلب سجل الحركات.'),
+          lastReadAt: new Date().toISOString(),
+        };
+        return null;
       }
-    } catch (error) {
-      console.error('Error fetching report from GAS:', error);
-      const serverTxs = await apiService.getTransactions(filters);
-      if (serverTxs) return serverTxs;
-      return reportCache.has(cacheKey) ? reportCache.get(cacheKey)!.data : null;
-    }
+    });
   },
 
+  // WRITE OPERATION: STRICTLY ZERO AUTOMATIC RETRIES
   async addEmployee(name: string): Promise<{ success: boolean; error?: string }> {
-    // Sync with Server backend
     try {
       apiService.addEmployee(name).catch(() => {});
-    } catch (e) {}
+    } catch {}
 
-    if (!GAS_URL || GAS_URL.includes('...')) {
+    const activeUrl = this.getGasUrl();
+    if (!activeUrl || activeUrl.includes('...')) {
       return await apiService.addEmployee(name);
     }
     try {
-      const response = await fetch(GAS_URL, {
+      const response = await fetchWriteWithTimeoutNoRetry(activeUrl, {
         method: 'POST',
         mode: 'cors',
         redirect: 'follow',
@@ -358,7 +940,7 @@ export const gasService = {
           'Content-Type': 'text/plain;charset=utf-8',
         },
         body: JSON.stringify({ action: 'addEmployee', name }),
-      });
+      }, 20000);
       const text = await response.text();
       this.clearCache();
       return safeParseGasResponse(text, response.ok);
@@ -368,16 +950,18 @@ export const gasService = {
     }
   },
 
+  // WRITE OPERATION: STRICTLY ZERO AUTOMATIC RETRIES
   async deleteEmployee(name: string): Promise<{ success: boolean; error?: string }> {
     try {
       apiService.deleteEmployee(name).catch(() => {});
-    } catch (e) {}
+    } catch {}
 
-    if (!GAS_URL || GAS_URL.includes('...')) {
+    const activeUrl = this.getGasUrl();
+    if (!activeUrl || activeUrl.includes('...')) {
       return await apiService.deleteEmployee(name);
     }
     try {
-      const response = await fetch(GAS_URL, {
+      const response = await fetchWriteWithTimeoutNoRetry(activeUrl, {
         method: 'POST',
         mode: 'cors',
         redirect: 'follow',
@@ -385,7 +969,7 @@ export const gasService = {
           'Content-Type': 'text/plain;charset=utf-8',
         },
         body: JSON.stringify({ action: 'deleteEmployee', name }),
-      });
+      }, 20000);
       const text = await response.text();
       this.clearCache();
       return safeParseGasResponse(text, response.ok);
@@ -395,143 +979,150 @@ export const gasService = {
     }
   },
 
+  // WRITE OPERATION: STRICTLY ZERO AUTOMATIC RETRIES
   async updateTransaction(id: number | string, transaction: any): Promise<{ success: boolean; error?: string; data?: any }> {
     const targetId = String(transaction.id || transaction.rowId || transaction.rowIndex || id);
-    
-    // Always persist to backend server authoritative store
     const serverRes = await apiService.updateTransaction(targetId, transaction);
     this.clearCache();
 
-    if (!GAS_URL || GAS_URL.includes('...')) {
+    const activeUrl = this.getGasUrl();
+    if (!activeUrl || activeUrl.includes('...')) {
       return serverRes;
     }
 
     try {
-      const response = await fetch(GAS_URL, {
+      const response = await fetchWriteWithTimeoutNoRetry(activeUrl, {
         method: 'POST',
         mode: 'cors',
         redirect: 'follow',
         headers: {
           'Content-Type': 'text/plain;charset=utf-8',
         },
-        body: JSON.stringify({ 
-          action: 'update', 
-          id: targetId, 
-          rowId: targetId, 
-          rowIndex: transaction.rowIndex || targetId, 
-          data: { 
-            ...transaction, 
-            id: targetId, 
-            rowId: targetId, 
-            rowIndex: transaction.rowIndex || targetId 
-          } 
+        body: JSON.stringify({
+          action: 'update',
+          id: targetId,
+          rowId: targetId,
+          rowIndex: transaction.rowIndex || targetId,
+          data: {
+            ...transaction,
+            id: targetId,
+            rowId: targetId,
+            rowIndex: transaction.rowIndex || targetId
+          }
         }),
-      });
+      }, 20000);
       const text = await response.text();
       this.clearCache();
       const parsed = safeParseGasResponse(text, response.ok);
-      if (parsed.success) {
-        return parsed;
-      }
-      // If GAS fails or returns HTML / page not found, fallback to server result if server succeeded!
+      if (parsed.success) return parsed;
       if (serverRes && serverRes.success) {
         return { success: true, data: serverRes };
       }
       return parsed;
-    } catch (error) {
+    } catch (error: any) {
       console.error('Error updating transaction in GAS:', error);
       if (serverRes && serverRes.success) {
         return { success: true, data: serverRes };
       }
-      return await apiService.updateTransaction(targetId, transaction);
+      return { success: false, error: error?.message || 'تعذر تعديل الحركة في Google Sheets' };
     }
   },
 
+  // WRITE OPERATION: STRICTLY ZERO AUTOMATIC RETRIES
   async deleteTransaction(id: number | string, extraMeta?: any): Promise<{ success: boolean; error?: string; data?: any }> {
     const targetId = String(extraMeta?.id || extraMeta?.rowId || extraMeta?.rowIndex || id);
-    
     const serverRes = await apiService.deleteTransaction(targetId);
     this.clearCache();
 
-    if (!GAS_URL || GAS_URL.includes('...')) {
+    const activeUrl = this.getGasUrl();
+    if (!activeUrl || activeUrl.includes('...')) {
       return serverRes;
     }
 
     try {
-      const response = await fetch(GAS_URL, {
+      const response = await fetchWriteWithTimeoutNoRetry(activeUrl, {
         method: 'POST',
         mode: 'cors',
         redirect: 'follow',
         headers: {
           'Content-Type': 'text/plain;charset=utf-8',
         },
-        body: JSON.stringify({ 
-          action: 'delete', 
-          id: targetId, 
-          rowId: targetId, 
-          rowIndex: extraMeta?.rowIndex || targetId, 
-          ...extraMeta 
+        body: JSON.stringify({
+          action: 'delete',
+          id: targetId,
+          rowId: targetId,
+          rowIndex: extraMeta?.rowIndex || targetId,
+          ...extraMeta
         }),
-      });
+      }, 20000);
       const text = await response.text();
       this.clearCache();
       const parsed = safeParseGasResponse(text, response.ok);
-      if (parsed.success) {
-        return parsed;
-      }
+      if (parsed.success) return parsed;
       if (serverRes && serverRes.success) {
         return { success: true, data: serverRes };
       }
       return parsed;
-    } catch (error) {
+    } catch (error: any) {
       console.error('Error deleting transaction in GAS:', error);
       if (serverRes && serverRes.success) {
         return { success: true, data: serverRes };
       }
-      return await apiService.deleteTransaction(targetId);
+      return { success: false, error: error?.message || 'تعذر حذف الحركة في Google Sheets' };
     }
   },
 
-  async getSettings(): Promise<{ branches: string[], categories: string[], vendors?: string[], employees?: string[], settings?: any }> {
-    if (!GAS_URL || GAS_URL.includes('...')) {
+  async getSettings(): Promise<{ branches: string[]; categories: string[]; vendors?: string[]; employees?: string[]; settings?: any }> {
+    const activeUrl = this.getGasUrl();
+    if (!activeUrl || activeUrl.includes('...')) {
       const serverSettings = await apiService.getSettings();
       if (serverSettings && serverSettings.branches && serverSettings.branches.length > 0) return serverSettings;
       return { branches: [], categories: [], vendors: [], employees: [] };
     }
-    try {
-      const response = await fetch(GAS_URL, {
-        method: 'POST',
-        mode: 'cors',
-        redirect: 'follow',
-        headers: {
-          'Content-Type': 'text/plain;charset=utf-8',
-        },
-        body: JSON.stringify({ action: 'getSettings' }),
-      });
-      const text = await response.text();
-      const parsed = safeParseGasResponse(text, response.ok);
-      const branches = Array.isArray(parsed.branches) ? parsed.branches : [];
-      const categories = Array.isArray(parsed.categories) ? parsed.categories : [];
-      const settings = parsed.settings || undefined;
-      const vendors = Array.isArray(parsed.vendors) ? parsed.vendors : (settings?.vendors?.map((v: any) => v.name) || []);
-      const employees = Array.isArray(parsed.employees) ? parsed.employees : (settings?.employees?.map((e: any) => e.name) || []);
-      
-      if (settings) {
-        apiService.updateFullSettings(settings).catch(() => {});
-      } else if (branches.length > 0 || categories.length > 0) {
-        apiService.updateSettings(branches, categories).catch(() => {});
+
+    return dedupeRead(`read:settings:${activeUrl}`, async () => {
+      try {
+        const response = await fetchReadWithTimeoutAndRetry(
+          activeUrl,
+          {
+            method: 'POST',
+            mode: 'cors',
+            redirect: 'follow',
+            headers: {
+              'Content-Type': 'text/plain;charset=utf-8',
+            },
+            body: JSON.stringify({ action: 'getSettings' }),
+          },
+          { timeoutMs: 15000, maxRetries: 1 }
+        );
+        const text = await response.text();
+        const parsed = safeParseGasResponse(text, response.ok);
+        if (!parsed.success) {
+          throw new Error(parsed.error || 'فشل قراءة الإعدادات من Google Sheets');
+        }
+        const branches = Array.isArray(parsed.branches) ? parsed.branches : [];
+        const categories = Array.isArray(parsed.categories) ? parsed.categories : [];
+        const settings = parsed.settings || undefined;
+        const vendors = Array.isArray(parsed.vendors) ? parsed.vendors : (settings?.vendors?.map((v: any) => v.name) || []);
+        const employees = Array.isArray(parsed.employees) ? parsed.employees : (settings?.employees?.map((e: any) => e.name) || []);
+
+        if (settings) {
+          apiService.updateFullSettings(settings).catch(() => {});
+        } else if (branches.length > 0 || categories.length > 0) {
+          apiService.updateSettings(branches, categories).catch(() => {});
+        }
+        return { branches, categories, vendors, employees, settings };
+      } catch (error) {
+        console.error('Error fetching settings from GAS:', error);
+        const serverSettings = await apiService.getSettings();
+        if (serverSettings && serverSettings.branches && serverSettings.branches.length > 0) return serverSettings;
+        return { branches: [], categories: [], vendors: [], employees: [] };
       }
-      return { branches, categories, vendors, employees, settings };
-    } catch (error) {
-      console.error('Error fetching settings from GAS:', error);
-      const serverSettings = await apiService.getSettings();
-      if (serverSettings && serverSettings.branches && serverSettings.branches.length > 0) return serverSettings;
-      return { branches: [], categories: [], vendors: [], employees: [] };
-    }
+    });
   },
 
+  // WRITE OPERATION: STRICTLY ZERO AUTOMATIC RETRIES
   async updateSettings(branchesOrSettings: any, maybeCategories?: string[]): Promise<{ success: boolean; error?: string }> {
-    // Flexible polymorphic signature: handles both (branches, categories) and (settingsObject)
     let payload: any = {};
     if (Array.isArray(branchesOrSettings) && Array.isArray(maybeCategories)) {
       payload = { action: 'updateSettings', branches: branchesOrSettings, categories: maybeCategories };
@@ -543,11 +1134,12 @@ export const gasService = {
       payload = { action: 'updateSettings' };
     }
 
-    if (!GAS_URL || GAS_URL.includes('...')) {
+    const activeUrl = this.getGasUrl();
+    if (!activeUrl || activeUrl.includes('...')) {
       return { success: true };
     }
     try {
-      const response = await fetch(GAS_URL, {
+      const response = await fetchWriteWithTimeoutNoRetry(activeUrl, {
         method: 'POST',
         mode: 'cors',
         redirect: 'follow',
@@ -555,22 +1147,24 @@ export const gasService = {
           'Content-Type': 'text/plain;charset=utf-8',
         },
         body: JSON.stringify(payload),
-      });
+      }, 20000);
       const text = await response.text();
       this.clearCache();
       return safeParseGasResponse(text, response.ok);
-    } catch (error) {
+    } catch (error: any) {
       console.error('Error updating settings in GAS:', error);
-      return { success: true };
+      return { success: false, error: error?.message || 'تعذر حفظ الإعدادات في Google Sheets' };
     }
   },
 
+  // WRITE OPERATION: STRICTLY ZERO AUTOMATIC RETRIES
   async runSetupSettingsSheet(): Promise<{ success: boolean; message?: string; error?: string }> {
-    if (!GAS_URL || GAS_URL.includes('...')) {
+    const activeUrl = this.getGasUrl();
+    if (!activeUrl || activeUrl.includes('...')) {
       return { success: true, message: 'تم إعداد جداول الإعدادات بنجاح في قاعدة البيانات المحلية' };
     }
     try {
-      const response = await fetch(GAS_URL, {
+      const response = await fetchWriteWithTimeoutNoRetry(activeUrl, {
         method: 'POST',
         mode: 'cors',
         redirect: 'follow',
@@ -578,7 +1172,7 @@ export const gasService = {
           'Content-Type': 'text/plain;charset=utf-8',
         },
         body: JSON.stringify({ action: 'setupSettingsSheet' }),
-      });
+      }, 25000);
       const text = await response.text();
       return safeParseGasResponse(text, response.ok);
     } catch (error: any) {
@@ -587,12 +1181,14 @@ export const gasService = {
     }
   },
 
+  // WRITE OPERATION: STRICTLY ZERO AUTOMATIC RETRIES
   async runSafeSchemaUpdate(): Promise<{ success: boolean; message?: string; addedColumns?: string[]; error?: string }> {
-    if (!GAS_URL || GAS_URL.includes('...')) {
+    const activeUrl = this.getGasUrl();
+    if (!activeUrl || activeUrl.includes('...')) {
       return { success: true, message: 'كافة الأعمدة المحاسبية المطلوبة مفعلة ومحدثة بنجاح' };
     }
     try {
-      const response = await fetch(GAS_URL, {
+      const response = await fetchWriteWithTimeoutNoRetry(activeUrl, {
         method: 'POST',
         mode: 'cors',
         redirect: 'follow',
@@ -600,7 +1196,7 @@ export const gasService = {
           'Content-Type': 'text/plain;charset=utf-8',
         },
         body: JSON.stringify({ action: 'safeSchemaUpdate' }),
-      });
+      }, 25000);
       const text = await response.text();
       return safeParseGasResponse(text, response.ok);
     } catch (error: any) {
@@ -617,55 +1213,14 @@ export const gasService = {
     return await apiService.deleteSettingItem(type, id, forceSoftDelete);
   },
 
-  async addUser(email: string, password: string, displayName: string, role: string = 'admin'): Promise<{ success: boolean; error?: string }> {
-    if (!GAS_URL || GAS_URL.includes('...')) return { success: false, error: 'رابط Google Apps Script غير مهيأ بشكل صحيح' };
-    try {
-      const response = await fetch(GAS_URL, {
-        method: 'POST',
-        mode: 'cors',
-        redirect: 'follow',
-        headers: {
-          'Content-Type': 'text/plain;charset=utf-8',
-        },
-        body: JSON.stringify({ action: 'addUser', email, password, displayName, role }),
-      });
-      const text = await response.text();
-      return safeParseGasResponse(text, response.ok);
-    } catch (error) {
-      console.warn('Could not add user to GAS:', error);
-      return { success: false, error: 'خطأ في الاتصال بالسيرفر' };
-    }
-  },
-
-  async checkLogin(email: string, password: string): Promise<{ success: boolean; displayName?: string; error?: string }> {
-    if (!GAS_URL || GAS_URL.includes('...')) return { success: false, error: 'رابط Google Apps Script غير مهيأ بشكل صحيح' };
-    try {
-      const response = await fetch(GAS_URL, {
-        method: 'POST',
-        mode: 'cors',
-        redirect: 'follow',
-        headers: {
-          'Content-Type': 'text/plain;charset=utf-8',
-        },
-        body: JSON.stringify({ action: 'login', email, password }),
-      });
-      const text = await response.text();
-      if (!text || text.trim() === '') {
-        return { success: false, error: 'لم يتم تفعيل دالة تسجيل الدخول في سكريبت جوجل شيت بعد' };
-      }
-      return safeParseGasResponse(text, response.ok);
-    } catch (error) {
-      console.warn('GAS login connection warning:', error);
-      return { success: false, error: 'خطأ في الاتصال بالسيرفر' };
-    }
-  },
-
+  // WRITE OPERATION: STRICTLY ZERO AUTOMATIC RETRIES
   async archiveFiscalYear(year: string, onlyCompleted: boolean = true): Promise<{ success: boolean; movedCount?: number; archiveSheetName?: string; message?: string; error?: string }> {
-    if (!GAS_URL || GAS_URL.includes('...')) {
+    const activeUrl = this.getGasUrl();
+    if (!activeUrl || activeUrl.includes('...')) {
       return { success: false, error: 'رابط Google Apps Script غير مهيأ بشكل صحيح' };
     }
     try {
-      const response = await fetch(GAS_URL, {
+      const response = await fetchWriteWithTimeoutNoRetry(activeUrl, {
         method: 'POST',
         mode: 'cors',
         redirect: 'follow',
@@ -673,7 +1228,7 @@ export const gasService = {
           'Content-Type': 'text/plain;charset=utf-8',
         },
         body: JSON.stringify({ action: 'archiveFiscalYear', year, onlyCompleted }),
-      });
+      }, 30000);
       const text = await response.text();
       this.clearCache();
       const parsed = safeParseGasResponse(text, response.ok);
@@ -688,22 +1243,24 @@ export const gasService = {
       return { success: false, error: parsed.error || 'فشلت أرشفة السنة المالية' };
     } catch (error: any) {
       console.warn('Fiscal year archiving connection warning:', error);
-      return { success: false, error: 'خطأ أثناء الاتصال بسيرفر الأرشفة' };
+      return { success: false, error: error?.message || 'خطأ أثناء الاتصال بسيرفر الأرشفة' };
     }
   },
 
+  // WRITE OPERATION: STRICTLY ZERO AUTOMATIC RETRIES
   async saveProfitLoss(data: any): Promise<{ success: boolean; id?: string; error?: string }> {
-    if (!GAS_URL || GAS_URL.includes('...')) {
+    const activeUrl = this.getGasUrl();
+    if (!activeUrl || activeUrl.includes('...')) {
       return { success: true };
     }
     try {
-      const response = await fetch(GAS_URL, {
+      const response = await fetchWriteWithTimeoutNoRetry(activeUrl, {
         method: 'POST',
         mode: 'cors',
         redirect: 'follow',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
         body: JSON.stringify({ action: 'saveProfitLoss', data }),
-      });
+      }, 20000);
       const text = await response.text();
       return safeParseGasResponse(text, response.ok);
     } catch (error: any) {
@@ -713,42 +1270,52 @@ export const gasService = {
   },
 
   async getProfitLoss(): Promise<{ success: boolean; records?: any[]; data?: any[]; error?: string }> {
-    if (!GAS_URL || GAS_URL.includes('...')) {
+    const activeUrl = this.getGasUrl();
+    if (!activeUrl || activeUrl.includes('...')) {
       return { success: true, records: [] };
     }
-    try {
-      const response = await fetch(GAS_URL, {
-        method: 'POST',
-        mode: 'cors',
-        redirect: 'follow',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ action: 'getProfitLoss' }),
-      });
-      const text = await response.text();
-      const parsed = safeParseGasResponse(text, response.ok);
-      return {
-        success: parsed.success !== false,
-        records: parsed.records || parsed.data || [],
-        data: parsed.data || parsed.records || []
-      };
-    } catch (error: any) {
-      console.warn('getProfitLoss warning:', error);
-      return { success: false, records: [], error: error.message };
-    }
+    return dedupeRead(`read:pnl:${activeUrl}`, async () => {
+      try {
+        const response = await fetchReadWithTimeoutAndRetry(
+          activeUrl,
+          {
+            method: 'POST',
+            mode: 'cors',
+            redirect: 'follow',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body: JSON.stringify({ action: 'getProfitLoss' }),
+          },
+          { timeoutMs: 15000, maxRetries: 1 }
+        );
+        const text = await response.text();
+        const parsed = safeParseGasResponse(text, response.ok);
+        return {
+          success: parsed.success !== false,
+          records: parsed.records || parsed.data || [],
+          data: parsed.data || parsed.records || [],
+          error: parsed.success === false ? parsed.error : undefined
+        };
+      } catch (error: any) {
+        console.warn('getProfitLoss warning:', error);
+        return { success: false, records: [], error: error.message };
+      }
+    });
   },
 
+  // WRITE OPERATION: STRICTLY ZERO AUTOMATIC RETRIES
   async saveOrder(order: any): Promise<{ success: boolean; id?: string; error?: string }> {
-    if (!GAS_URL || GAS_URL.includes('...')) {
+    const activeUrl = this.getGasUrl();
+    if (!activeUrl || activeUrl.includes('...')) {
       return { success: true };
     }
     try {
-      const response = await fetch(GAS_URL, {
+      const response = await fetchWriteWithTimeoutNoRetry(activeUrl, {
         method: 'POST',
         mode: 'cors',
         redirect: 'follow',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
         body: JSON.stringify({ action: 'saveOrder', data: order }),
-      });
+      }, 20000);
       const text = await response.text();
       return safeParseGasResponse(text, response.ok);
     } catch (error: any) {
@@ -758,41 +1325,51 @@ export const gasService = {
   },
 
   async getOrders(): Promise<{ success: boolean; orders?: any[]; error?: string }> {
-    if (!GAS_URL || GAS_URL.includes('...')) {
+    const activeUrl = this.getGasUrl();
+    if (!activeUrl || activeUrl.includes('...')) {
       return { success: true, orders: [] };
     }
-    try {
-      const response = await fetch(GAS_URL, {
-        method: 'POST',
-        mode: 'cors',
-        redirect: 'follow',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ action: 'getOrders' }),
-      });
-      const text = await response.text();
-      const parsed = safeParseGasResponse(text, response.ok);
-      return {
-        success: parsed.success !== false,
-        orders: parsed.orders || []
-      };
-    } catch (error: any) {
-      console.warn('getOrders warning:', error);
-      return { success: false, orders: [], error: error.message };
-    }
+    return dedupeRead(`read:orders:${activeUrl}`, async () => {
+      try {
+        const response = await fetchReadWithTimeoutAndRetry(
+          activeUrl,
+          {
+            method: 'POST',
+            mode: 'cors',
+            redirect: 'follow',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body: JSON.stringify({ action: 'getOrders' }),
+          },
+          { timeoutMs: 15000, maxRetries: 1 }
+        );
+        const text = await response.text();
+        const parsed = safeParseGasResponse(text, response.ok);
+        return {
+          success: parsed.success !== false,
+          orders: parsed.orders || [],
+          error: parsed.success === false ? parsed.error : undefined
+        };
+      } catch (error: any) {
+        console.warn('getOrders warning:', error);
+        return { success: false, orders: [], error: error.message };
+      }
+    });
   },
 
+  // WRITE OPERATION: STRICTLY ZERO AUTOMATIC RETRIES
   async saveBudgets(budgets: any): Promise<{ success: boolean; count?: number; error?: string }> {
-    if (!GAS_URL || GAS_URL.includes('...')) {
+    const activeUrl = this.getGasUrl();
+    if (!activeUrl || activeUrl.includes('...')) {
       return { success: true };
     }
     try {
-      const response = await fetch(GAS_URL, {
+      const response = await fetchWriteWithTimeoutNoRetry(activeUrl, {
         method: 'POST',
         mode: 'cors',
         redirect: 'follow',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
         body: JSON.stringify({ action: 'saveBudgets', data: budgets }),
-      });
+      }, 20000);
       const text = await response.text();
       return safeParseGasResponse(text, response.ok);
     } catch (error: any) {
@@ -802,41 +1379,51 @@ export const gasService = {
   },
 
   async getBudgets(): Promise<{ success: boolean; budgets?: any[]; error?: string }> {
-    if (!GAS_URL || GAS_URL.includes('...')) {
+    const activeUrl = this.getGasUrl();
+    if (!activeUrl || activeUrl.includes('...')) {
       return { success: true, budgets: [] };
     }
-    try {
-      const response = await fetch(GAS_URL, {
-        method: 'POST',
-        mode: 'cors',
-        redirect: 'follow',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ action: 'getBudgets' }),
-      });
-      const text = await response.text();
-      const parsed = safeParseGasResponse(text, response.ok);
-      return {
-        success: parsed.success !== false,
-        budgets: parsed.budgets || []
-      };
-    } catch (error: any) {
-      console.warn('getBudgets warning:', error);
-      return { success: false, budgets: [], error: error.message };
-    }
+    return dedupeRead(`read:budgets:${activeUrl}`, async () => {
+      try {
+        const response = await fetchReadWithTimeoutAndRetry(
+          activeUrl,
+          {
+            method: 'POST',
+            mode: 'cors',
+            redirect: 'follow',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body: JSON.stringify({ action: 'getBudgets' }),
+          },
+          { timeoutMs: 15000, maxRetries: 1 }
+        );
+        const text = await response.text();
+        const parsed = safeParseGasResponse(text, response.ok);
+        return {
+          success: parsed.success !== false,
+          budgets: parsed.budgets || [],
+          error: parsed.success === false ? parsed.error : undefined
+        };
+      } catch (error: any) {
+        console.warn('getBudgets warning:', error);
+        return { success: false, budgets: [], error: error.message };
+      }
+    });
   },
 
+  // WRITE OPERATION: STRICTLY ZERO AUTOMATIC RETRIES
   async setupAllEnterpriseSheets(): Promise<{ success: boolean; message?: string; error?: string }> {
-    if (!GAS_URL || GAS_URL.includes('...')) {
+    const activeUrl = this.getGasUrl();
+    if (!activeUrl || activeUrl.includes('...')) {
       return { success: true, message: 'Google Apps Script غير مهيأ' };
     }
     try {
-      const response = await fetch(GAS_URL, {
+      const response = await fetchWriteWithTimeoutNoRetry(activeUrl, {
         method: 'POST',
         mode: 'cors',
         redirect: 'follow',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
         body: JSON.stringify({ action: 'setupAllEnterpriseSheets' }),
-      });
+      }, 30000);
       const text = await response.text();
       return safeParseGasResponse(text, response.ok);
     } catch (error: any) {
@@ -845,3 +1432,4 @@ export const gasService = {
     }
   }
 };
+

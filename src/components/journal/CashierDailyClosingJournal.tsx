@@ -15,8 +15,9 @@ import {
   AlertTriangle,
   Scale
 } from 'lucide-react';
-import { NormalizedReportRow, formatKWD, matchBranch, isTransferType, isAccrualType, normalizeExcelDate } from '../../utils/format';
+import { NormalizedReportRow, formatKWD, matchBranch, isTransferType, isAccrualType, isSettlementTransactionType, isExcludedFromOperatingExpense, normalizeExcelDate, isArabicSearchMatch } from '../../utils/format';
 import { toFils, toKWD } from '../../utils/money';
+import { formatSafePercentage } from '../../utils/kuwaitTime';
 import { tafqeetKWD } from '../../utils/tafqeet';
 import { CompanyPrintProfile, PrintDisplayOptions } from '../../utils/printConfig';
 import PrintHeader from '../print/PrintHeader';
@@ -39,6 +40,7 @@ interface CashierDailyClosingJournalProps {
   selectedBranchFilter?: string;
   selectedEmployeeFilter?: string;
   openingBalanceOverride?: number;
+  loading?: boolean;
 }
 
 export interface CashierReceiptItem {
@@ -87,9 +89,11 @@ export default function CashierDailyClosingJournal({
   searchQuery = '',
   selectedBranchFilter = 'all',
   selectedEmployeeFilter = 'all',
-  openingBalanceOverride
+  openingBalanceOverride,
+  loading = false
 }: CashierDailyClosingJournalProps) {
   const [pdfLoading, setPdfLoading] = useState(false);
+  const [pdfError, setPdfError] = useState<string | null>(null);
   const [activeVoucher, setActiveVoucher] = useState<VoucherData | null>(null);
   const [isVoucherModalOpen, setIsVoucherModalOpen] = useState(false);
   const [showDenominationsDrawer, setShowDenominationsDrawer] = useState(false);
@@ -118,10 +122,26 @@ export default function CashierDailyClosingJournal({
     return toKWD(totalFils);
   }, [denominations]);
 
-  // 1. Separate transactions of the selected date into Receipts and Branch Expenses
-  const { receipts, expenses, openingBalanceCalculated } = useMemo(() => {
+  // 1. Separate transactions of the selected date into Operating Receipts, Operating Branch Expenses, Custody Transfers & Payable Settlements
+  const {
+    receipts,
+    expenses,
+    transfersInFils,
+    transfersOutFils,
+    settlementsFils,
+    transfersInCount,
+    transfersOutCount,
+    settlementsCount,
+    openingBalanceCalculated
+  } = useMemo(() => {
     const receiptsList: CashierReceiptItem[] = [];
     const expensesList: CashierExpenseItem[] = [];
+    let tInFils = 0;
+    let tOutFils = 0;
+    let settleFils = 0;
+    let tInCount = 0;
+    let tOutCount = 0;
+    let settleCount = 0;
 
     const normSelectedDate = normalizeExcelDate(selectedDate);
 
@@ -129,8 +149,8 @@ export default function CashierDailyClosingJournal({
     transactions.forEach(row => {
       const normRowDate = normalizeExcelDate(row.date);
 
-      // Check if matches the selected day
-      const isDateMatch = !normRowDate || !normSelectedDate || normRowDate === normSelectedDate;
+      // Strict match on the selected day (never leak rows with invalid/missing dates)
+      const isDateMatch = Boolean(normRowDate && normSelectedDate && normRowDate === normSelectedDate);
       if (!isDateMatch) return;
 
       // Check employee filter
@@ -143,59 +163,75 @@ export default function CashierDailyClosingJournal({
         return;
       }
 
-      // Check search query
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase();
-        const text = `${row.employee} ${row.category} ${row.description} ${row.branch}`.toLowerCase();
-        if (!text.includes(q)) return;
+      // Check search query using canonical Arabic-aware matching
+      if (searchQuery.trim() && !isArabicSearchMatch(searchQuery, row.employee, row.category, row.description, row.branch)) {
+        return;
       }
 
       const isTransfer = isTransferType(row.type, row.category, row.description);
-      const isAccrual = isAccrualType(row.type, row.category, row.description);
+      const isSettlement = isSettlementTransactionType(row.type, row.category, row.description);
+      const isAccrual = isSettlement ? false : isAccrualType(row.type, row.category, row.description);
+      const isExcluded = isExcludedFromOperatingExpense(row.type, row.category, row.description);
 
-      // Receipts side (مقبوضات / وارد)
+      // Cash Inflows: Operating receipts vs Custody-to-custody incoming transfers
       if (row.income > 0) {
-        receiptsList.push({
-          id: row.id || `rec_${receiptsList.length + 1}`,
-          date: row.date,
-          source: row.category || 'وارد نقدية / تحصيل',
-          payer: row.employee || 'الخزينة',
-          description: row.description || 'مقبوضات نقدية واردة',
-          branch: row.branch || 'المركز',
-          amount: row.income,
-          raw: row
-        });
+        if (isTransfer) {
+          tInFils += toFils(row.income);
+          tInCount += 1;
+        } else {
+          receiptsList.push({
+            id: row.id || `rec_${receiptsList.length + 1}`,
+            date: row.date,
+            source: row.category || 'وارد نقدية / تحصيل',
+            payer: row.employee || 'الخزينة',
+            description: row.description || 'مقبوضات نقدية واردة',
+            branch: row.branch || 'المركز',
+            amount: row.income,
+            raw: row
+          });
+        }
       }
 
-      // Disbursements / Branch Expenses side (يقابله: فرع كذا يوم كذا صرف كذا)
+      // Cash Outflows: Operating branch expenses vs Custody transfers & Payable settlements
       if (row.expense > 0 && !isAccrual) {
-        expensesList.push({
-          id: row.id || `exp_${expensesList.length + 1}`,
-          date: row.date,
-          branch: row.branch || 'عام / غير محدد',
-          category: row.category || 'مصروفات',
-          description: row.description || 'منصرف نقدي',
-          employee: row.employee || 'أمين العهدة',
-          amount: row.expense,
-          raw: row
-        });
+        if (isTransfer) {
+          tOutFils += toFils(row.expense);
+          tOutCount += 1;
+        } else if (isSettlement) {
+          settleFils += toFils(row.expense);
+          settleCount += 1;
+        } else if (!isExcluded) {
+          expensesList.push({
+            id: row.id || `exp_${expensesList.length + 1}`,
+            date: row.date,
+            branch: row.branch || 'عام / غير محدد',
+            category: row.category || 'مصروفات',
+            description: row.description || 'منصرف نقدي',
+            employee: row.employee || 'أمين العهدة',
+            amount: row.expense,
+            raw: row
+          });
+        }
       }
     });
 
-    // Compute opening balance before this date if possible
+    // Compute opening balance before this date honoring both employee & branch filters
     let opBalFils = 0;
     if (openingBalanceOverride !== undefined) {
       opBalFils = toFils(openingBalanceOverride);
     } else {
-      // Sum all income - expense strictly before selectedDate using exact integer fils
       transactions.forEach(row => {
         const normRowDate = normalizeExcelDate(row.date);
         if (normRowDate && normSelectedDate && normRowDate < normSelectedDate) {
-          if (selectedEmployeeFilter === 'all' || row.employee.trim().toLowerCase() === selectedEmployeeFilter.trim().toLowerCase()) {
-            opBalFils += toFils(row.income || 0);
-            if (!isAccrualType(row.type, row.category, row.description)) {
-              opBalFils -= toFils(row.expense || 0);
-            }
+          if (selectedEmployeeFilter !== 'all' && row.employee.trim().toLowerCase() !== selectedEmployeeFilter.trim().toLowerCase()) {
+            return;
+          }
+          if (selectedBranchFilter !== 'all' && !matchBranch(row.branch, selectedBranchFilter)) {
+            return;
+          }
+          opBalFils += toFils(row.income || 0);
+          if (!isAccrualType(row.type, row.category, row.description)) {
+            opBalFils -= toFils(row.expense || 0);
           }
         }
       });
@@ -204,6 +240,12 @@ export default function CashierDailyClosingJournal({
     return {
       receipts: receiptsList,
       expenses: expensesList,
+      transfersInFils: tInFils,
+      transfersOutFils: tOutFils,
+      settlementsFils: settleFils,
+      transfersInCount: tInCount,
+      transfersOutCount: tOutCount,
+      settlementsCount: settleCount,
       openingBalanceCalculated: toKWD(opBalFils)
     };
   }, [transactions, selectedDate, selectedBranchFilter, selectedEmployeeFilter, searchQuery, openingBalanceOverride]);
@@ -251,10 +293,10 @@ export default function CashierDailyClosingJournal({
       }))
       .sort((a, b) => b.total - a.total);
 
-    // Cash Closing Calculation:
-    // رصيد أول اليوم + إجمالي المقبوضات - إجمالي المنصرف = رصيد نهاية اليوم بالصندوق
+    // Cash Closing Calculation (physical cash drawer includes transfers & payable settlements):
+    // رصيد أول + المقبوضات + التحويلات الواردة - مصروفات الأفرع - سداد المستحقات - التحويلات الصادرة = رصيد نهاية اليوم
     const opBalFils = toFils(openingBalanceCalculated);
-    const netCashChangeFils = totalReceiptsFils - totalExpensesFils;
+    const netCashChangeFils = (totalReceiptsFils + transfersInFils) - (totalExpensesFils + transfersOutFils + settlementsFils);
     const closingBalanceFils = opBalFils + netCashChangeFils;
 
     // Discrepancy if actual drawer cash counted
@@ -265,6 +307,9 @@ export default function CashierDailyClosingJournal({
     return {
       totalReceipts: toKWD(totalReceiptsFils),
       totalExpenses: toKWD(totalExpensesFils),
+      totalTransfersIn: toKWD(transfersInFils),
+      totalTransfersOut: toKWD(transfersOutFils),
+      totalSettlements: toKWD(settlementsFils),
       netCashChange: toKWD(netCashChangeFils),
       openingBalance: openingBalanceCalculated,
       closingBalance: toKWD(closingBalanceFils),
@@ -273,7 +318,7 @@ export default function CashierDailyClosingJournal({
       actualDrawerCash,
       discrepancy: toKWD(discrepancyFils)
     };
-  }, [receipts, expenses, openingBalanceCalculated, actualDrawerCash]);
+  }, [receipts, expenses, transfersInFils, transfersOutFils, settlementsFils, openingBalanceCalculated, actualDrawerCash]);
 
   // Handle voucher modal opening
   const handleOpenVoucherFromItem = (item: CashierReceiptItem | CashierExpenseItem, type: 'Receipt' | 'Payment') => {
@@ -314,6 +359,7 @@ export default function CashierDailyClosingJournal({
     if (!el) return;
 
     setPdfLoading(true);
+    setPdfError(null);
     try {
       await exportElementToPDF(el, {
         filename: `محضر_تقفيل_الصندوق_واليومية_${selectedDate}.pdf`,
@@ -323,7 +369,7 @@ export default function CashierDailyClosingJournal({
       });
     } catch (err) {
       console.error('Error exporting PDF:', err);
-      alert('حدث خطأ أثناء إنشاء PDF.');
+      setPdfError('حدث خطأ أثناء إنشاء ملف PDF لتقفيل الصندوق.');
     } finally {
       setPdfLoading(false);
     }
@@ -378,7 +424,7 @@ export default function CashierDailyClosingJournal({
     const branchRows = totals.branchSummaryList.map(b => [
       b.branch,
       b.total,
-      totals.totalExpenses > 0 ? ((b.total / totals.totalExpenses) * 100).toFixed(1) + '%' : '0%',
+      formatSafePercentage(b.total, totals.totalExpenses),
       b.count
     ]);
 
@@ -386,11 +432,13 @@ export default function CashierDailyClosingJournal({
       fileName: `تقفيل_صندوق_كاشير_${selectedDate}`,
       sheetName: 'تقفيل الصندوق اليومي',
       reportTitle: `محضر تقفيل الصندوق اليومي وجدول المقبوضات ومنصرف الأفرع (نظام الكاشير)`,
-      subtitle: `تاريخ التقفيل: ${selectedDate} | رصيد أول: ${formatKWD(totals.openingBalance)} د.ك | مقبوضات: ${formatKWD(totals.totalReceipts)} د.ك | منصرف: ${formatKWD(totals.totalExpenses)} د.ك | رصيد الإغلاق: ${formatKWD(totals.closingBalance)} د.ك`,
+      subtitle: `تاريخ التقفيل: ${selectedDate} | رصيد أول: ${formatKWD(totals.openingBalance)} د.ك | مقبوضات: ${formatKWD(totals.totalReceipts)} د.ك | مصروفات أفرع: ${formatKWD(totals.totalExpenses)} د.ك | تحويلات عهد (وارد/صادر): ${formatKWD(totals.totalTransfersIn)} / ${formatKWD(totals.totalTransfersOut)} د.ك | سداد مستحقات: ${formatKWD(totals.totalSettlements)} د.ك | رصيد الإغلاق: ${formatKWD(totals.closingBalance)} د.ك`,
       summaryCards: [
         { label: 'رصيد أول الصندوق (الافتتاحي)', value: totals.openingBalance },
         { label: 'إجمالي المقبوضات (+)', value: totals.totalReceipts },
         { label: 'إجمالي منصرف الأفرع (-)', value: totals.totalExpenses },
+        { label: 'تحويلات عهد (وارد - صادر)', value: toKWD(transfersInFils - transfersOutFils) },
+        { label: 'سداد مستحقات آجلة (-)', value: totals.totalSettlements },
         { label: 'رصيد الإغلاق المتبقي بالصندوق', value: totals.closingBalance }
       ],
       headers,
@@ -404,7 +452,7 @@ export default function CashierDailyClosingJournal({
           totalsRow: [
             'إجمالي كل الأفرع',
             totals.totalExpenses,
-            '100%',
+            totals.totalExpenses > 0 ? '100%' : '—',
             expenses.length
           ]
         }
@@ -413,19 +461,19 @@ export default function CashierDailyClosingJournal({
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6 min-w-0">
       {/* Top Action & Cashier Toolbar (No Print) */}
       <div className="no-print flex flex-wrap items-center justify-between gap-4 bg-slate-50/90 p-4 rounded-2xl border border-slate-200">
-        <div className="flex items-center gap-3">
-          <div className="p-2.5 bg-emerald-600 text-white rounded-xl shadow-xs">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="p-2.5 bg-emerald-600 text-white rounded-xl shadow-xs shrink-0">
             <Scale size={22} />
           </div>
-          <div>
-            <div className="flex items-center gap-2">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-sm sm:text-base font-black text-slate-950">
                 اليومية العامة وتقفيل الصندوق (نظام الكاشير: مقبوضات يقابلها منصرف الأفرع)
               </h2>
-              <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800">
+              <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800 whitespace-nowrap">
                 مطابقة فورية
               </span>
             </div>
@@ -438,8 +486,10 @@ export default function CashierDailyClosingJournal({
         <div className="flex flex-wrap items-center gap-2">
           {/* Drawer Denomination Calculator Toggle */}
           <button
+            type="button"
             onClick={() => setShowDenominationsDrawer(!showDenominationsDrawer)}
-            className={`px-3 py-2 rounded-xl text-xs font-black transition-all flex items-center gap-1.5 cursor-pointer border ${
+            aria-label={showDenominationsDrawer ? 'إخفاء حاسبة الدرج' : 'جرد فئات النقدية بالدرج'}
+            className={`min-h-[40px] px-3 py-2 rounded-xl text-xs font-black transition-all flex items-center gap-1.5 cursor-pointer border whitespace-nowrap ${
               showDenominationsDrawer
                 ? 'bg-emerald-700 text-white border-emerald-700 shadow-xs'
                 : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
@@ -450,33 +500,52 @@ export default function CashierDailyClosingJournal({
           </button>
 
           <button
+            type="button"
             onClick={handleExportPDF}
-            disabled={pdfLoading || pairedRows.length === 0}
-            className="px-3.5 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-black flex items-center gap-1.5 shadow-xs transition-all cursor-pointer disabled:opacity-40"
+            disabled={loading || pdfLoading || pairedRows.length === 0}
+            aria-label="تصدير تقفيل الصندوق إلى PDF"
+            className="min-h-[40px] px-3.5 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-black flex items-center gap-1.5 shadow-xs transition-all cursor-pointer disabled:opacity-40 whitespace-nowrap"
           >
             <FileDown size={14} />
             <span>{pdfLoading ? 'جاري التصدير...' : 'تصدير PDF'}</span>
           </button>
 
           <button
+            type="button"
             onClick={handleExportExcel}
-            disabled={pairedRows.length === 0}
-            className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black flex items-center gap-1.5 shadow-xs transition-all cursor-pointer disabled:opacity-40"
+            disabled={loading || pairedRows.length === 0}
+            aria-label="تصدير تقفيل الصندوق إلى إكسيل"
+            className="min-h-[40px] px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black flex items-center gap-1.5 shadow-xs transition-all cursor-pointer disabled:opacity-40 whitespace-nowrap"
           >
             <FileSpreadsheet size={14} />
             <span>تصدير إكسيل</span>
           </button>
 
           <button
+            type="button"
             onClick={handlePrint}
-            disabled={pairedRows.length === 0}
-            className="px-4 py-2 bg-slate-950 hover:bg-black text-white rounded-xl text-xs font-black flex items-center gap-1.5 shadow-xs transition-all cursor-pointer disabled:opacity-40"
+            disabled={loading || pairedRows.length === 0}
+            aria-label="طباعة تقفيل الصندوق الرسمي"
+            className="min-h-[40px] px-4 py-2 bg-slate-950 hover:bg-black text-white rounded-xl text-xs font-black flex items-center gap-1.5 shadow-xs transition-all cursor-pointer disabled:opacity-40 whitespace-nowrap"
           >
             <Printer size={14} />
             <span>طباعة تقفيل الصندوق الرسمي</span>
           </button>
         </div>
       </div>
+
+      {pdfError && (
+        <div className="no-print p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs font-bold text-rose-800 flex items-center justify-between gap-2">
+          <span>{pdfError}</span>
+          <button
+            type="button"
+            onClick={() => setPdfError(null)}
+            className="px-2.5 py-1 bg-white border border-rose-200 rounded-lg text-rose-700 cursor-pointer"
+          >
+            إغلاق
+          </button>
+        </div>
+      )}
 
       {/* Cash Denomination Counting Drawer (Screen Only) */}
       {showDenominationsDrawer && (
@@ -777,16 +846,16 @@ export default function CashierDailyClosingJournal({
         </div>
 
         {/* 4 Summary Cards (زي نظام الكاشير) */}
-        <div className="p-6 bg-slate-50/70 border-b border-slate-200">
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="p-4 sm:p-6 bg-slate-50/70 border-b border-slate-200">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             {/* 1. Opening Cash */}
-            <div className="bg-white p-4 rounded-2xl border-2 border-slate-300 shadow-xs">
+            <div className="bg-white p-4 rounded-2xl border-2 border-slate-300 shadow-xs min-w-0">
               <div className="flex items-center justify-between text-slate-700 mb-1">
                 <span className="text-xs font-black uppercase">رصيد أول الصندوق (عهدة البداية)</span>
                 <Coins size={17} className="text-amber-500" />
               </div>
-              <p className="text-2xl font-black text-slate-900 font-mono">
-                {formatKWD(totals.openingBalance)} <span className="text-xs font-bold font-sans">د.ك</span>
+              <p className="fluid-kpi font-black text-slate-900 font-mono">
+                <span className="bidi-ltr">{formatKWD(totals.openingBalance)}</span> <span className="text-xs font-bold font-sans">د.ك</span>
               </p>
               <p className="text-[11px] text-slate-500 font-bold mt-1">
                 الرصيد المتاح عند فتح الصندوق
@@ -794,45 +863,45 @@ export default function CashierDailyClosingJournal({
             </div>
 
             {/* 2. Total Receipts (المقبوضات) */}
-            <div className="bg-white p-4 rounded-2xl border-2 border-emerald-300 shadow-xs">
+            <div className="bg-white p-4 rounded-2xl border-2 border-emerald-300 shadow-xs min-w-0">
               <div className="flex items-center justify-between text-emerald-700 mb-1">
                 <span className="text-xs font-black uppercase">إجمالي المقبوضات (الوارد +)</span>
                 <TrendingUp size={17} />
               </div>
-              <p className="text-2xl font-black text-emerald-800 font-mono">
-                +{formatKWD(totals.totalReceipts)} <span className="text-xs font-bold font-sans">د.ك</span>
+              <p className="fluid-kpi font-black text-emerald-800 font-mono">
+                <span className="bidi-ltr">+{formatKWD(totals.totalReceipts)}</span> <span className="text-xs font-bold font-sans">د.ك</span>
               </p>
               <p className="text-[11px] text-slate-500 font-bold mt-1">
-                {receipts.length} حركة قبض وتوريد نقدية
+                <span className="bidi-ltr">{receipts.length}</span> حركة قبض وتوريد نقدية
               </p>
             </div>
 
             {/* 3. Total Branch Expenses (المنصرف بالأفرع) */}
-            <div className="bg-white p-4 rounded-2xl border-2 border-rose-200 shadow-xs">
+            <div className="bg-white p-4 rounded-2xl border-2 border-rose-200 shadow-xs min-w-0">
               <div className="flex items-center justify-between text-rose-600 mb-1">
                 <span className="text-xs font-black uppercase">إجمالي منصرف الأفرع (-)</span>
                 <TrendingDown size={17} />
               </div>
-              <p className="text-2xl font-black text-rose-700 font-mono">
-                -{formatKWD(totals.totalExpenses)} <span className="text-xs font-bold font-sans">د.ك</span>
+              <p className="fluid-kpi font-black text-rose-700 font-mono">
+                <span className="bidi-ltr">-{formatKWD(totals.totalExpenses)}</span> <span className="text-xs font-bold font-sans">د.ك</span>
               </p>
               <p className="text-[11px] text-slate-500 font-bold mt-1">
-                {expenses.length} حركة صرف موزعة على {totals.branchSummaryList.length} أفرع
+                <span className="bidi-ltr">{expenses.length}</span> حركة صرف موزعة على <span className="bidi-ltr">{totals.branchSummaryList.length}</span> أفرع
               </p>
             </div>
 
             {/* 4. Final Closing Cash in Box (الرصيد المتبقي بالصندوق) */}
-            <div className={`p-4 rounded-2xl border-2 shadow-xs ${
+            <div className={`p-4 rounded-2xl border-2 shadow-xs min-w-0 ${
               totals.closingBalance >= 0 ? 'bg-emerald-950 text-white border-emerald-900' : 'bg-rose-950 text-white border-rose-900'
             }`}>
               <div className="flex items-center justify-between mb-1 opacity-90">
                 <span className="text-xs font-black uppercase">الرصيد المتبقي بالصندوق (نهاية اليوم)</span>
                 <CheckCircle2 size={17} className={totals.closingBalance >= 0 ? 'text-emerald-400' : 'text-rose-400'} />
               </div>
-              <p className={`text-2xl font-black font-mono ${
+              <p className={`fluid-kpi font-black font-mono ${
                 totals.closingBalance >= 0 ? 'text-emerald-300' : 'text-rose-300'
               }`}>
-                {formatKWD(totals.closingBalance)} <span className="text-xs font-bold font-sans">د.ك</span>
+                <span className="bidi-ltr">{formatKWD(totals.closingBalance)}</span> <span className="text-xs font-bold font-sans">د.ك</span>
               </p>
               <p className="text-[11px] opacity-80 font-bold mt-1">
                 {totals.closingBalance >= 0 ? 'صافي النقدية المفترض وجودها بالدرج' : 'عجز في رصيد الصندوق'}
@@ -844,8 +913,8 @@ export default function CashierDailyClosingJournal({
         {/* CORE DUAL TABLE: 
             [عمود مقبوضات] يقابله [عمود فرع كذا يوم كذا صرف كذا] 
         */}
-        <div className="p-6">
-          <div className="flex items-center justify-between mb-3">
+        <div className="p-4 sm:p-6">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
             <div className="flex items-center gap-2">
               <Scale size={18} className="text-emerald-700" />
               <h3 className="text-sm font-black text-slate-950">
@@ -853,18 +922,27 @@ export default function CashierDailyClosingJournal({
               </h3>
             </div>
             <span className="text-xs font-bold text-slate-500">
-              تاريخ الحركة: {selectedDate}
+              تاريخ الحركة: <span className="bidi-ltr">{selectedDate}</span>
             </span>
           </div>
 
-          {pairedRows.length === 0 || (receipts.length === 0 && expenses.length === 0) ? (
+          {loading && transactions.length === 0 ? (
+            <div className="space-y-3 py-6">
+              {[1, 2, 3, 4].map((s) => (
+                <div key={s} className="h-12 bg-slate-100 rounded-xl animate-pulse" />
+              ))}
+              <p className="text-center text-xs font-bold text-slate-500 pt-1">
+                جاري تحميل حركات تقفيل الصندوق اليومي...
+              </p>
+            </div>
+          ) : pairedRows.length === 0 || (receipts.length === 0 && expenses.length === 0) ? (
             <div className="py-16 text-center text-slate-400 bg-slate-50/50 rounded-2xl border border-dashed border-slate-300">
-              <p className="text-sm font-bold text-slate-700">لا توجد مقبوضات أو مصروفات مسجلة لتاريخ {selectedDate}.</p>
+              <p className="text-sm font-bold text-slate-700">لا توجد مقبوضات أو مصروفات مسجلة لتاريخ <span className="bidi-ltr">{selectedDate}</span>.</p>
               <p className="text-xs text-slate-400 mt-1">اختر تاريخاً آخر من شريط الفلاتر بأعلى الصفحة.</p>
             </div>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs text-right border-collapse">
+            <div className="overflow-x-auto max-h-[65vh] rounded-xl border border-slate-200">
+              <table className="w-full text-xs text-right border-collapse sticky-table">
                 {/* Two-Tier Main Header */}
                 <thead>
                   {/* Tier 1 Header: Clear Dual Separation */}
@@ -1085,20 +1163,20 @@ export default function CashierDailyClosingJournal({
                     </thead>
                     <tbody className="divide-y divide-slate-100">
                       {totals.branchSummaryList.map((b, idx) => {
-                        const pct = totals.totalExpenses > 0 ? ((b.total / totals.totalExpenses) * 100).toFixed(1) : '0.0';
+                        const pct = formatSafePercentage(b.total, totals.totalExpenses);
                         return (
                           <tr key={idx} className="hover:bg-slate-50">
                             <td className="py-1.5 px-2.5 font-black text-slate-900 flex items-center gap-1.5">
                               <span className="w-1.5 h-1.5 rounded-full bg-rose-500"></span>
                               <span>{b.branch}</span>
                             </td>
-                            <td className="py-1.5 px-3 font-mono font-black text-rose-700 text-left">
+                            <td className="py-1.5 px-3 font-mono font-black text-rose-700 text-left bidi-ltr">
                               {formatKWD(b.total)} د.ك
                             </td>
-                            <td className="py-1.5 px-2.5 text-center font-mono text-slate-600 font-bold">
-                              {pct}%
+                            <td className="py-1.5 px-2.5 text-center font-mono text-slate-600 font-bold bidi-ltr">
+                              {pct}
                             </td>
-                            <td className="py-1.5 px-2 text-center font-mono text-slate-600">
+                            <td className="py-1.5 px-2 text-center font-mono text-slate-600 bidi-ltr">
                               {b.count}
                             </td>
                           </tr>
@@ -1108,11 +1186,11 @@ export default function CashierDailyClosingJournal({
                     <tfoot>
                       <tr className="bg-slate-100 font-black border-t border-slate-300">
                         <td className="py-2 px-2.5 text-slate-900">إجمالي مصروفات كل الأفرع</td>
-                        <td className="py-2 px-3 font-mono text-rose-800 text-left text-xs sm:text-sm">
+                        <td className="py-2 px-3 font-mono text-rose-800 text-left text-xs sm:text-sm bidi-ltr">
                           {formatKWD(totals.totalExpenses)} د.ك
                         </td>
-                        <td className="py-2 px-2.5 text-center font-mono">100%</td>
-                        <td className="py-2 px-2 text-center font-mono">{expenses.length}</td>
+                        <td className="py-2 px-2.5 text-center font-mono bidi-ltr">{totals.totalExpenses > 0 ? '100%' : '—'}</td>
+                        <td className="py-2 px-2 text-center font-mono bidi-ltr">{expenses.length}</td>
                       </tr>
                     </tfoot>
                   </table>
@@ -1137,31 +1215,58 @@ export default function CashierDailyClosingJournal({
                   {/* Line 1: Opening Balance */}
                   <div className="flex items-center justify-between py-1 border-b border-slate-100">
                     <span className="font-bold text-slate-600">رصيد أول اليوم (العهدة الافتتاحية):</span>
-                    <span className="font-mono font-black text-slate-900">
-                      +{formatKWD(totals.openingBalance)} د.ك
+                    <span className="font-mono font-black text-slate-900 bidi-ltr">
+                      {totals.openingBalance >= 0 ? '+' : ''}{formatKWD(totals.openingBalance)} د.ك
                     </span>
                   </div>
 
                   {/* Line 2: Total Receipts (+) */}
                   <div className="flex items-center justify-between py-1 border-b border-slate-100 text-emerald-800">
-                    <span className="font-bold">يُضاف: إجمالي المقبوضات (الوارد):</span>
-                    <span className="font-mono font-black">
+                    <span className="font-bold">يُضاف: إجمالي المقبوضات التشغيلية:</span>
+                    <span className="font-mono font-black bidi-ltr">
                       +{formatKWD(totals.totalReceipts)} د.ك
                     </span>
                   </div>
 
+                  {transfersInCount > 0 && (
+                    <div className="flex items-center justify-between py-1 border-b border-slate-100 text-indigo-800">
+                      <span className="font-bold">يُضاف: تحويلات عهد واردة (<span className="bidi-ltr">{transfersInCount}</span>):</span>
+                      <span className="font-mono font-black bidi-ltr">
+                        +{formatKWD(totals.totalTransfersIn)} د.ك
+                      </span>
+                    </div>
+                  )}
+
                   {/* Line 3: Total Expenses (-) */}
                   <div className="flex items-center justify-between py-1 border-b border-slate-100 text-rose-700">
-                    <span className="font-bold">يُطرح: إجمالي المنصرف (كافة الأفرع):</span>
-                    <span className="font-mono font-black">
+                    <span className="font-bold">يُطرح: مصروفات الأفرع التشغيلية:</span>
+                    <span className="font-mono font-black bidi-ltr">
                       -{formatKWD(totals.totalExpenses)} د.ك
                     </span>
                   </div>
 
+                  {settlementsCount > 0 && (
+                    <div className="flex items-center justify-between py-1 border-b border-slate-100 text-amber-800">
+                      <span className="font-bold">يُطرح: سداد مستحقات آجلة (<span className="bidi-ltr">{settlementsCount}</span>):</span>
+                      <span className="font-mono font-black bidi-ltr">
+                        -{formatKWD(totals.totalSettlements)} د.ك
+                      </span>
+                    </div>
+                  )}
+
+                  {transfersOutCount > 0 && (
+                    <div className="flex items-center justify-between py-1 border-b border-slate-100 text-slate-700">
+                      <span className="font-bold">يُطرح: تحويلات عهد صادرة (<span className="bidi-ltr">{transfersOutCount}</span>):</span>
+                      <span className="font-mono font-black bidi-ltr">
+                        -{formatKWD(totals.totalTransfersOut)} د.ك
+                      </span>
+                    </div>
+                  )}
+
                   {/* Line 4: Net Day Change */}
                   <div className="flex items-center justify-between py-1 border-b border-slate-200 text-slate-700">
                     <span className="font-bold">صافي حركة النقدية لليوم:</span>
-                    <span className={`font-mono font-black ${totals.netCashChange >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
+                    <span className={`font-mono font-black bidi-ltr ${totals.netCashChange >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
                       {totals.netCashChange >= 0 ? '+' : ''}{formatKWD(totals.netCashChange)} د.ك
                     </span>
                   </div>

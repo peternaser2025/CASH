@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { 
   Edit2, 
   Trash2, 
@@ -8,15 +8,11 @@ import {
   LayoutGrid,
   List,
   SlidersHorizontal,
-  CreditCard,
-  Building,
   User,
   Calendar,
-  Tag,
-  ArrowDownRight,
-  ArrowUpRight,
-  CheckCircle2,
-  AlertCircle
+  AlertCircle,
+  ChevronRight,
+  ChevronLeft
 } from 'lucide-react';
 import { formatKWD, isIncomeType, isTransferType } from '../../utils/format';
 import { ReportColumnId } from '../ReportViewer';
@@ -52,6 +48,8 @@ interface ReportTableProps {
   searchKeyword?: string;
   onSearchChange?: (val: string) => void;
   totalUnfilteredCount?: number;
+  isSearchActive?: boolean;
+  onResetAllFilters?: () => void;
   onPrintVoucher: (row: ComputedReportRow, rowIndexInSheet: number) => void;
   onEditTransaction: (row: ComputedReportRow, rowIndexInSheet: number) => void;
   onDeleteTransaction: (row: ComputedReportRow, rowIndexInSheet: number) => void;
@@ -103,6 +101,8 @@ export default function ReportTable({
   searchKeyword,
   onSearchChange,
   totalUnfilteredCount,
+  isSearchActive = false,
+  onResetAllFilters,
   onPrintVoucher,
   onEditTransaction,
   onDeleteTransaction,
@@ -110,6 +110,26 @@ export default function ReportTable({
 }: ReportTableProps) {
   // Density & presentation mode (Comfortable, Compact, Smart Cards)
   const [densityMode, setDensityMode] = useState<TableDensityMode>('comfortable');
+  const [pageSize, setPageSize] = useState<number | 'all'>(50);
+  const [currentPage, setCurrentPage] = useState<number>(1);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [computedRows.length, searchKeyword, pageSize]);
+
+  const totalPages = useMemo(() => {
+    if (pageSize === 'all' || computedRows.length === 0) return 1;
+    return Math.max(1, Math.ceil(computedRows.length / pageSize));
+  }, [computedRows.length, pageSize]);
+
+  const { pageStartIdx, pageEndIdx } = useMemo(() => {
+    if (pageSize === 'all') {
+      return { pageStartIdx: 0, pageEndIdx: computedRows.length };
+    }
+    const safePage = Math.min(currentPage, totalPages);
+    const start = (safePage - 1) * pageSize;
+    return { pageStartIdx: start, pageEndIdx: start + pageSize };
+  }, [currentPage, totalPages, pageSize, computedRows.length]);
 
   let leadingColSpanScreen = 2; // For the right-hand Edit/Actions column + Serial number 'م' column
   if (visibleColumns.date) leadingColSpanScreen++;
@@ -133,7 +153,7 @@ export default function ReportTable({
   const totalCols = leadingColSpan + (visibleColumns.income ? 1 : 0) + (visibleColumns.expense ? 1 : 0) + trailingColSpan;
 
   return (
-    <div className="p-4 sm:p-6 overflow-x-auto print:overflow-visible print:p-0 space-y-4">
+    <div className="p-4 sm:p-6 min-w-0 max-w-full print:overflow-visible print:p-0 space-y-4">
       {/* Top Controls Bar: Search, View Mode Switcher, and Columns */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 no-print bg-slate-50/80 p-3 sm:p-4 rounded-2xl border border-slate-200/90 shadow-2xs">
         {/* Search Input */}
@@ -174,23 +194,23 @@ export default function ReportTable({
           <span className="px-3 py-1.5 bg-white text-slate-800 text-xs font-black rounded-xl border border-slate-200 shadow-2xs">
             {searchKeyword ? (
               <span>
-                مطابقة <strong className="text-emerald-600 font-mono text-sm">{computedRows.length}</strong> من <strong className="text-slate-900 font-mono">{totalUnfilteredCount || computedRows.length}</strong> حركة (دون حذف)
+                مطابقة <strong className="bidi-ltr text-emerald-600 font-mono text-sm">{computedRows.length}</strong> من <strong className="bidi-ltr text-slate-900 font-mono">{totalUnfilteredCount || computedRows.length}</strong> حركة (دون حذف)
               </span>
             ) : (
               <span>
-                إجمالي <strong className="text-blue-700 font-mono text-sm">{computedRows.length}</strong> حركة مسجلة كاملة
+                إجمالي <strong className="bidi-ltr text-blue-700 font-mono text-sm">{computedRows.length}</strong> حركة مسجلة كاملة
               </span>
             )}
           </span>
 
           {/* Mode Switcher */}
-          <div className="inline-flex p-1 bg-slate-200/90 rounded-xl border border-slate-300/70 shadow-inner">
+          <div className="inline-flex flex-wrap p-1 bg-slate-200/90 rounded-xl border border-slate-300/70 shadow-inner">
             <button
               type="button"
               onClick={() => setDensityMode('comfortable')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-black flex items-center gap-1.5 transition-all cursor-pointer ${
+              className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-black flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap ${
                 densityMode === 'comfortable'
-                  ? 'bg-white text-blue-900 shadow-xs scale-102'
+                  ? 'bg-white text-blue-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
               title="عرض مريح: تباعد متوازن ووضوح عالي"
@@ -202,9 +222,9 @@ export default function ReportTable({
             <button
               type="button"
               onClick={() => setDensityMode('compact')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-black flex items-center gap-1.5 transition-all cursor-pointer ${
+              className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-black flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap ${
                 densityMode === 'compact'
-                  ? 'bg-white text-blue-900 shadow-xs scale-102'
+                  ? 'bg-white text-blue-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
               title="عرض مدمج: يعرض عدداً كبيراً من الحركات بسطور مدمجة"
@@ -216,9 +236,9 @@ export default function ReportTable({
             <button
               type="button"
               onClick={() => setDensityMode('cards')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-black flex items-center gap-1.5 transition-all cursor-pointer ${
+              className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-black flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap ${
                 densityMode === 'cards'
-                  ? 'bg-blue-600 text-white shadow-xs scale-102'
+                  ? 'bg-blue-600 text-white shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
               title="بطاقات ذكية: بطاقة واضحة لكل حركة مع زر تعديل كبير وبدون أي ازدحام"
@@ -232,7 +252,8 @@ export default function ReportTable({
             <button
               type="button"
               onClick={onOpenColumnCustomization}
-              className="p-2 bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 rounded-xl transition-colors cursor-pointer"
+              aria-label="تخصيص الأعمدة المعروضة"
+              className="min-h-[40px] min-w-[40px] p-2 bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 rounded-xl transition-colors cursor-pointer flex items-center justify-center"
               title="تخصيص الأعمدة المعروضة"
             >
               <SlidersHorizontal size={15} />
@@ -258,15 +279,36 @@ export default function ReportTable({
         </div>
       </div>
 
+      {/* Running-Balance-Under-Filter Notice */}
+      {isSearchActive && (
+        <div className="px-4 py-3 bg-amber-50 border border-amber-300 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs font-bold text-amber-950 no-print">
+          <div className="flex items-center gap-2">
+            <AlertCircle size={16} className="text-amber-700 shrink-0" />
+            <span>
+              ملاحظة تدقيقية: عمود &quot;الرصيد التراكمي&quot; الظاهر بجانب كل حركة يعكس التسلسل التاريخي الكامل قبل تطبيق فلاتر التصفية/البحث الحالية، حتى يظل السجل مطابقاً لكشف الحساب الأساسي.
+            </span>
+          </div>
+          {onResetAllFilters && (
+            <button
+              type="button"
+              onClick={onResetAllFilters}
+              className="min-h-[40px] px-3 py-1.5 bg-white hover:bg-amber-100 text-amber-900 border border-amber-300 rounded-lg text-xs font-black cursor-pointer whitespace-nowrap"
+            >
+              إلغاء جميع الفلاتر
+            </button>
+          )}
+        </div>
+      )}
+
       {/* ========================================================================= */}
       {/* MODE 1 & 2: TABLE VIEW (COMFORTABLE & COMPACT)                           */}
       {/* ========================================================================= */}
-      <div className={`${densityMode === 'cards' ? 'hidden print:block' : 'block'} overflow-x-auto rounded-xl border border-slate-200 shadow-xs bg-white print:border-none print:shadow-none`}>
-        <table className="w-full text-right border-collapse">
+      <div className={`${densityMode === 'cards' ? 'hidden print:block' : 'block'} overflow-x-auto max-h-[72vh] print:max-h-none print:overflow-visible rounded-xl border border-slate-200 shadow-xs bg-white print:border-none print:shadow-none`}>
+        <table className="w-full text-right border-collapse sticky-table">
           <thead>
             <tr className="bg-slate-900 text-slate-100 text-xs">
               {/* 1. Primary Action & Edit Column on the RIGHT in RTL - NEVER SCROLLED OFF */}
-              <th className="px-3.5 py-3.5 font-black text-center sticky right-0 z-20 bg-slate-900 border-l border-slate-800 min-w-[130px] shadow-[4px_0_12px_rgba(0,0,0,0.25)] no-print">
+              <th className="sticky-th px-3.5 py-3.5 font-black text-center sticky right-0 z-30 bg-slate-900 border-l border-slate-800 min-w-[136px] shadow-[4px_0_12px_rgba(0,0,0,0.25)] no-print">
                 <span className="flex items-center justify-center gap-1.5 text-blue-300">
                   <Edit2 size={13} className="text-blue-400 stroke-[2.5]" />
                   <span>تعديل وإجراءات</span>
@@ -274,22 +316,22 @@ export default function ReportTable({
               </th>
 
               {/* Serial Index Column */}
-              <th className="px-2.5 py-3.5 font-bold border-b border-slate-800 text-center w-12 whitespace-nowrap text-slate-300">
+              <th className="sticky-th px-2.5 py-3.5 font-bold border-b border-slate-800 text-center w-12 whitespace-nowrap text-slate-300 bg-slate-900">
                 م
               </th>
 
-              {visibleColumns.date && <th className="px-3.5 py-3.5 font-bold border-b border-slate-800 whitespace-nowrap">التاريخ</th>}
-              {visibleColumns.branch && <th className="px-3.5 py-3.5 font-bold border-b border-slate-800">الفرع</th>}
-              {visibleColumns.opType && <th className="px-3.5 py-3.5 font-bold border-b border-slate-800 text-center whitespace-nowrap">نوع العملية</th>}
-              {visibleColumns.category && <th className="px-3.5 py-3.5 font-bold border-b border-slate-800">التصنيف / الموظف</th>}
+              {visibleColumns.date && <th className="sticky-th px-3.5 py-3.5 font-bold border-b border-slate-800 whitespace-nowrap bg-slate-900">التاريخ</th>}
+              {visibleColumns.branch && <th className="sticky-th px-3.5 py-3.5 font-bold border-b border-slate-800 bg-slate-900">الفرع</th>}
+              {visibleColumns.opType && <th className="sticky-th px-3.5 py-3.5 font-bold border-b border-slate-800 text-center whitespace-nowrap bg-slate-900">نوع العملية</th>}
+              {visibleColumns.category && <th className="sticky-th px-3.5 py-3.5 font-bold border-b border-slate-800 bg-slate-900">التصنيف / الموظف</th>}
               {visibleColumns.description && (
-                <th className="col-description px-4 py-3.5 font-black border-b border-slate-800 text-right min-w-[280px] sm:min-w-[360px] text-white">
+                <th className="sticky-th col-description px-4 py-3.5 font-black border-b border-slate-800 text-right min-w-[260px] sm:min-w-[340px] text-white bg-slate-900">
                   البيان والتفاصيل المحاسبية
                 </th>
               )}
-              {visibleColumns.income && <th className="px-3.5 py-3.5 font-bold border-b border-slate-800 text-emerald-400 text-left whitespace-nowrap">وارد / مدين (+)</th>}
-              {visibleColumns.expense && <th className="px-3.5 py-3.5 font-bold border-b border-slate-800 text-rose-400 text-left whitespace-nowrap">صادر / دائن (-)</th>}
-              {visibleColumns.balance && <th className="px-3.5 py-3.5 font-bold border-b border-slate-800 text-left whitespace-nowrap">الرصيد التراكمي (د.ك)</th>}
+              {visibleColumns.income && <th className="sticky-th px-3.5 py-3.5 font-bold border-b border-slate-800 text-emerald-400 text-left whitespace-nowrap bg-slate-900">وارد / مدين (+)</th>}
+              {visibleColumns.expense && <th className="sticky-th px-3.5 py-3.5 font-bold border-b border-slate-800 text-rose-400 text-left whitespace-nowrap bg-slate-900">صادر / دائن (-)</th>}
+              {visibleColumns.balance && <th className="sticky-th px-3.5 py-3.5 font-bold border-b border-slate-800 text-left whitespace-nowrap bg-slate-900">الرصيد التراكمي (د.ك)</th>}
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-200/90 bg-white">
@@ -352,12 +394,13 @@ export default function ReportTable({
                 const opType = row.opType;
 
                 const pyClass = densityMode === 'compact' ? 'py-1.5' : 'py-3';
+                const isInPage = i >= pageStartIdx && i < pageEndIdx;
 
                 return (
                   <tr 
                     key={i} 
                     onDoubleClick={() => onEditTransaction(row, rowIndexInSheet)}
-                    className="hover:bg-blue-50/40 transition-colors group cursor-pointer"
+                    className={`${isInPage ? 'hover:bg-blue-50/40' : 'hidden print:table-row'} transition-colors group cursor-pointer`}
                     title="انقر نقراً مزدوجاً لتعديل هذه الحركة المالية فوراً"
                   >
                     {/* 1. PRIMARY RIGHT-HAND ACTIONS & EDIT COLUMN - ULTRA VISIBLE */}
@@ -567,20 +610,20 @@ export default function ReportTable({
                 )}
                 {visibleColumns.income && (
                   <td className="px-3.5 py-3.5 font-mono text-emerald-400 font-black text-sm text-left whitespace-nowrap">
-                    +{formatKWD(totalIncome)}
+                    <span className="bidi-ltr">+{formatKWD(totalIncome)}</span>
                   </td>
                 )}
                 {visibleColumns.expense && (
                   <td className="px-3.5 py-3.5 font-mono text-rose-400 font-black text-sm text-left whitespace-nowrap">
-                    <div>-{formatKWD(totalCashExpense !== undefined ? totalCashExpense : totalExpense)}</div>
+                    <div className="bidi-ltr">-{formatKWD(totalCashExpense !== undefined ? totalCashExpense : totalExpense)}</div>
                     {totalAccrual && totalAccrual > 0 ? (
-                      <div className="text-[9px] text-amber-300 font-normal">(+{formatKWD(totalAccrual)} آجل)</div>
+                      <div className="text-[9px] text-amber-300 font-normal bidi-ltr">(+{formatKWD(totalAccrual)} آجل)</div>
                     ) : null}
                   </td>
                 )}
                 {trailingColSpan > 0 && (
                   <td colSpan={trailingColSpan} className="px-3.5 py-3.5 font-mono text-white font-black text-sm text-left whitespace-nowrap">
-                    الرصيد: {formatKWD(finalBalance)}
+                    الرصيد: <span className="bidi-ltr">{formatKWD(finalBalance)}</span>
                   </td>
                 )}
               </tr>
@@ -588,14 +631,70 @@ export default function ReportTable({
           </table>
         </div>
 
+      {/* Pagination Bar (Screen Only — Print natively prints every row) */}
+      {computedRows.length > 0 && (
+        <div className="no-print flex flex-wrap items-center justify-between gap-3 bg-slate-50 px-4 py-3 rounded-xl border border-slate-200 text-xs font-bold text-slate-700">
+          <div className="flex flex-wrap items-center gap-2">
+            <span>عرض الصفحة:</span>
+            <span className="bidi-ltr font-mono font-black text-slate-900">
+              {pageStartIdx + 1}–{Math.min(pageEndIdx, computedRows.length)}
+            </span>
+            <span>من أصل</span>
+            <span className="bidi-ltr font-mono font-black text-blue-700">{computedRows.length}</span>
+            <span>حركة</span>
+            <select
+              aria-label="عدد الصفوف في الصفحة"
+              value={String(pageSize)}
+              onChange={(e) => {
+                const v = e.target.value;
+                setPageSize(v === 'all' ? 'all' : Number(v));
+              }}
+              className="min-h-[40px] px-2.5 py-1 bg-white border border-slate-300 rounded-lg text-xs font-black text-slate-900 cursor-pointer"
+            >
+              <option value="50">50 سطر / صفحة</option>
+              <option value="100">100 سطر / صفحة</option>
+              <option value="all">عرض جميع السطور ({computedRows.length})</option>
+            </select>
+          </div>
+
+          {pageSize !== 'all' && totalPages > 1 && (
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={currentPage <= 1}
+                onClick={() => setCurrentPage(p => Math.max(1, p - 1))}
+                aria-label="الصفحة السابقة"
+                className="min-h-[40px] px-3 py-1.5 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg text-xs font-black flex items-center gap-1 cursor-pointer disabled:opacity-40"
+              >
+                <ChevronRight size={14} />
+                <span>السابق</span>
+              </button>
+              <span className="px-2.5 py-1 bg-white border border-slate-200 rounded-lg font-mono text-xs bidi-ltr">
+                {currentPage} / {totalPages}
+              </span>
+              <button
+                type="button"
+                disabled={currentPage >= totalPages}
+                onClick={() => setCurrentPage(p => Math.min(totalPages, p + 1))}
+                aria-label="الصفحة التالية"
+                className="min-h-[40px] px-3 py-1.5 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg text-xs font-black flex items-center gap-1 cursor-pointer disabled:opacity-40"
+              >
+                <span>التالي</span>
+                <ChevronLeft size={14} />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* ========================================================================= */}
       {/* MODE 3: SMART CARDS VIEW (NO HORIZONTAL SCROLL, ZERO CROWDEDNESS)        */}
       {/* ========================================================================= */}
       {densityMode === 'cards' && (
         <div className="space-y-4 no-print">
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-            {computedRows.map((row, i) => {
-              const rowIndexInSheet = (typeof row.raw === 'object' && row.raw?.rowIndex) ? row.raw.rowIndex : (i + 2);
+            {computedRows.slice(pageStartIdx, pageEndIdx).map((row, i) => {
+              const rowIndexInSheet = (typeof row.raw === 'object' && row.raw?.rowIndex) ? row.raw.rowIndex : (pageStartIdx + i + 2);
               const isIncome = isIncomeType(row.type) || (row.income > 0 && !isTransferType(row.type));
               const isTransfer = isTransferType(row.type);
               const isTransactionAccrued = row.isAccrued;

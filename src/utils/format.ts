@@ -3,32 +3,16 @@
  */
 
 import { toFils, toKWD } from './money';
+import { getKuwaitTodayISO, isPlausibleFiscalDate } from './kuwaitTime';
 
-/**
- * Unifies, sanitizes, and standardizes any date value coming from Excel (.xlsx, .xls),
- * Google Sheets (GAS API, getValues), or CSV imports into the standard ISO format: YYYY-MM-DD
- * 
- * Handles:
- * - Excel Serial Days (e.g. 45532, "45532", 45532.5) using standard 1899-12-30 epoch
- * - JavaScript Date objects (from XLSX cellDates or Google Apps Script getValues())
- * - Arabic / Eastern-Indic digits (e.g. ٢٠٢٤/٠٩/٢٥ or ٢٥-٠٩-٢٠٢٤ -> 2024-09-25)
- * - Gulf / Middle East / British notation: DD/MM/YYYY, DD-MM-YYYY, DD.MM.YYYY, D/M/YYYY
- * - US notation: MM/DD/YYYY (when month <= 12 and day > 12)
- * - ISO notation: YYYY-MM-DD, YYYY/MM/DD, YYYY.MM.DD
- * - Short 2-digit years: DD/MM/YY or YY-MM-DD (e.g. 24 -> 2024)
- * - Datetimes with timestamps: "2024-09-25 14:30:00", "2024-09-25T14:30:00.000Z"
- * - Epoch timestamps in milliseconds or seconds
- */
 export const normalizeExcelDate = (val: any): string => {
   if (val === undefined || val === null) return '';
 
   // 1. If it's already a Date object
   if (val instanceof Date) {
     if (isNaN(val.getTime())) return '';
-    const y = val.getFullYear();
-    const m = String(val.getMonth() + 1).padStart(2, '0');
-    const d = String(val.getDate()).padStart(2, '0');
-    return `${y}-${m}-${d}`;
+    const iso = getKuwaitTodayISO(val);
+    return isPlausibleFiscalDate(iso) ? iso : '';
   }
 
   // 2. If it's a Number
@@ -38,26 +22,28 @@ export const normalizeExcelDate = (val: any): string => {
     if (val > 100000000000) {
       const d = new Date(val);
       if (!isNaN(d.getTime())) {
-        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+        const iso = getKuwaitTodayISO(d);
+        return isPlausibleFiscalDate(iso) ? iso : '';
       }
     }
     // Epoch timestamp in seconds (e.g. 1712345678)
     if (val > 1000000000) {
       const d = new Date(val * 1000);
       if (!isNaN(d.getTime())) {
-        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+        const iso = getKuwaitTodayISO(d);
+        return isPlausibleFiscalDate(iso) ? iso : '';
       }
     }
-    // Excel serial number (typically between 1000 and 100000, e.g. 45532 = 2024-08-28)
-    if (val >= 1000 && val <= 100000) {
+    // Excel serial number (valid fiscal years >= 2000 start at serial >= 36526)
+    if (val >= 36526 && val <= 100000) {
       const wholeDays = Math.floor(val);
-      // Base epoch for Excel: 1899-12-30 UTC
       const epochMs = Date.UTC(1899, 11, 30);
       const targetDate = new Date(epochMs + wholeDays * 86400000);
       const y = targetDate.getUTCFullYear();
       const m = String(targetDate.getUTCMonth() + 1).padStart(2, '0');
       const d = String(targetDate.getUTCDate()).padStart(2, '0');
-      return `${y}-${m}-${d}`;
+      const iso = `${y}-${m}-${d}`;
+      return isPlausibleFiscalDate(iso) ? iso : '';
     }
     return '';
   }
@@ -73,33 +59,35 @@ export const normalizeExcelDate = (val: any): string => {
     str = str.replace(new RegExp(persianDigits[i], 'g'), String(i));
   }
 
-  // Strip leading/trailing quotes
   str = str.replace(/^["']+|["']+$/g, '').trim();
 
-  // 4. If string is a numeric string (e.g. "45532" or "45532.5")
+  // 4. Pure numeric Excel serial string
   if (/^\d{4,6}(\.\d+)?$/.test(str)) {
     const num = parseFloat(str);
-    if (!isNaN(num) && num >= 1000 && num <= 100000) {
+    if (!isNaN(num) && num >= 36526 && num <= 100000) {
       const wholeDays = Math.floor(num);
       const epochMs = Date.UTC(1899, 11, 30);
       const targetDate = new Date(epochMs + wholeDays * 86400000);
       const y = targetDate.getUTCFullYear();
       const m = String(targetDate.getUTCMonth() + 1).padStart(2, '0');
       const d = String(targetDate.getUTCDate()).padStart(2, '0');
-      return `${y}-${m}-${d}`;
+      const iso = `${y}-${m}-${d}`;
+      return isPlausibleFiscalDate(iso) ? iso : '';
     }
+    return '';
   }
 
-  // 5. Check ISO format: YYYY-MM-DD or YYYY/MM/DD or YYYY.MM.DD
+  // 5. ISO format: YYYY-MM-DD
   const isoMatch = str.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/);
   if (isoMatch) {
     const y = isoMatch[1];
     const m = isoMatch[2].padStart(2, '0');
     const d = isoMatch[3].padStart(2, '0');
-    return `${y}-${m}-${d}`;
+    const iso = `${y}-${m}-${d}`;
+    return isPlausibleFiscalDate(iso) ? iso : '';
   }
 
-  // 6. Check Middle East / British format: DD/MM/YYYY or DD-MM-YYYY or DD.MM.YYYY
+  // 6. Middle East / British format: DD/MM/YYYY
   const dmyMatch = str.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})/);
   if (dmyMatch) {
     const p1 = parseInt(dmyMatch[1], 10);
@@ -107,15 +95,15 @@ export const normalizeExcelDate = (val: any): string => {
     const y = dmyMatch[3];
     let d = p1;
     let m = p2;
-    // If first number is <= 12 and second number is > 12, it's MM/DD/YYYY
     if (p1 <= 12 && p2 > 12) {
       m = p1;
       d = p2;
     }
-    return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    const iso = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    return isPlausibleFiscalDate(iso) ? iso : '';
   }
 
-  // 7. Check 2-digit year format: DD/MM/YY or YY-MM-DD
+  // 7. Short 2-digit year format: DD/MM/YY
   const dmyShortMatch = str.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2})$/);
   if (dmyShortMatch) {
     const p1 = parseInt(dmyShortMatch[1], 10);
@@ -128,28 +116,24 @@ export const normalizeExcelDate = (val: any): string => {
       m = p1;
       d = p2;
     }
-    return `${yr}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    const iso = `${yr}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    return isPlausibleFiscalDate(iso) ? iso : '';
   }
 
-  // 8. General Date parsing fallback (e.g. "Wed Sep 25 2024", "25 Sep 2024", "September 25, 2024")
+  // 8. General Date parsing fallback anchored to Asia/Kuwait
   const parsed = Date.parse(str);
   if (!isNaN(parsed)) {
-    const d = new Date(parsed);
-    const y = d.getFullYear();
-    if (y >= 1990 && y <= 2100) {
-      const m = String(d.getMonth() + 1).padStart(2, '0');
-      const day = String(d.getDate()).padStart(2, '0');
-      return `${y}-${m}-${day}`;
-    }
+    const iso = getKuwaitTodayISO(new Date(parsed));
+    return isPlausibleFiscalDate(iso) ? iso : '';
   }
 
-  // 9. Fallback: split by 'T' or space if it matches standard date
+  // 9. Fallback split
   const cleanPart = str.split(/[ T]/)[0];
-  if (/^\d{4}-\d{2}-\d{2}$/.test(cleanPart)) {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(cleanPart) && isPlausibleFiscalDate(cleanPart)) {
     return cleanPart;
   }
 
-  return cleanPart || '';
+  return '';
 };
 
 /**
@@ -374,6 +358,35 @@ export const isAccrualType = (type?: string, category?: string, description?: st
  * - تحويل مالي
  * - إغلاق وتصفية صندوق
  */
+export const isSettlementTransactionType = (
+  type?: string,
+  category: string = '',
+  description: string = ''
+): boolean => {
+  const typeStr = String(type || '').trim();
+  if (/^settlement$/i.test(typeStr)) return true;
+  const combined = `${typeStr} ${category || ''} ${description || ''}`;
+  if (/ACCRUAL_REF:/i.test(description)) return true;
+  if (/سداد.*(مستحق|آجل|اجل|دين|دائن|مورد|التزام)|سداد مشتريات|تسوية التزامات|سداد آجل|سداد مستحقات/i.test(combined)) {
+    return true;
+  }
+  return false;
+};
+
+export const isExcludedFromOperatingExpense = (
+  type?: string,
+  category: string = '',
+  description: string = ''
+): boolean => {
+  if (isTransferType(type || '', category, description)) return true;
+  if (isSettlementTransactionType(type, category, description)) return true;
+  const combined = `${type || ''} ${category || ''} ${description || ''}`;
+  if (combined.includes('إغلاق صندوق') || combined.includes('تصفية صندوق') || combined.includes('تسوية رصيد') || combined.includes('إغلاق عهدة')) {
+    return true;
+  }
+  return false;
+};
+
 export const getAccountingOperationType = (
   type: string, 
   category: string = '', 
@@ -395,11 +408,7 @@ export const getAccountingOperationType = (
     return 'مبيعات';
   }
 
-  const isSettlement = /سداد.*(مستحق|آجل|اجل|دين|دائن|مورد|التزام)|سداد مشتريات|تسوية التزامات/i.test(combined) ||
-                      description.includes('سداد مستحقات') || 
-                      description.includes('سداد آجل') ||
-                      category.includes('سداد مشتريات');
-  if (isSettlement) {
+  if (isSettlementTransactionType(type, category, description)) {
     return 'سداد مستحقات';
   }
 
@@ -516,26 +525,26 @@ export const calculateRowCashFlow = (row: {
 };
 
 /**
- * Accurately extracts From/To party names for cash transfers & feedings
+ * Accurately extracts From/To party names for custody-to-custody transfers without fabricating bank/sales receipts.
  */
 export const extractTransferParties = (
-  description: string, 
-  category: string, 
-  currentEmployee: string, 
+  description: string,
+  category: string,
+  currentEmployee: string,
   isIncoming: boolean
 ): { fromWhom: string; toWhom: string } => {
   const desc = (description || '').trim();
   const cat = (category || '').trim();
+  const emp = (currentEmployee || '').trim();
 
-  let fromWhom = isIncoming ? 'الخزينة العامة / الإدارة المالية' : currentEmployee;
-  let toWhom = isIncoming ? currentEmployee : 'موظف / فرع آخر';
+  let fromWhom = isIncoming ? 'عهدة مُحوِّلة (غير محددة)' : (emp || 'عهدة مُحوِّلة');
+  let toWhom = isIncoming ? (emp || 'عهدة مستلِمة') : 'عهدة مستلِمة (غير محددة)';
 
   if (!desc && !cat) {
     return { fromWhom, toWhom };
   }
 
   // Check for 'من ... إلى ...' pattern
-  // Example: 'تحويل عهدة نقدية من محمد الأحمد إلى خالد الدوسري'
   const fromToMatch = desc.match(/من\s+([^إالي,،–\-]+?)(?:\s+(?:إلى|الي|لـ|لصالح)\s+([^,،–\-\n]+))?$/i) ||
                       desc.match(/من\s+([^\s,،]+(?:\s+[^\s,،]+)?)\s+(?:إلى|الي|لـ|لصالح)\s+([^\s,،]+(?:\s+[^\s,،]+)?)/i);
 
@@ -549,6 +558,18 @@ export const extractTransferParties = (
       if (cleanReceiver) toWhom = cleanReceiver;
     }
     return { fromWhom, toWhom };
+  }
+
+  // Check category patterns like 'صادر إلى X' or 'وارد من Y'
+  const catToMatch = cat.match(/صادر\s*(?:إلى|الي)\s+([^)]+)/i);
+  if (catToMatch && catToMatch[1]) {
+    const clean = catToMatch[1].replace(/عهدة|حساب|الموظف/g, '').trim();
+    if (clean) toWhom = clean;
+  }
+  const catFromMatch = cat.match(/وارد\s*من\s+([^)]+)/i);
+  if (catFromMatch && catFromMatch[1]) {
+    const clean = catFromMatch[1].replace(/عهدة|حساب|الموظف/g, '').trim();
+    if (clean) fromWhom = clean;
   }
 
   // Check for individual 'من' match
@@ -569,13 +590,8 @@ export const extractTransferParties = (
     }
   }
 
-  // Check specialized keywords
   if (desc.includes('رصيد افتتاحي') || desc.includes('رصيد سابق') || cat.includes('رصيد افتتاحي')) {
     fromWhom = 'رصيد افتتاحي مدور';
-  } else if (desc.includes('توريد للخزينة') || desc.includes('إيداع بنكي') || desc.includes('توريد بنك')) {
-    toWhom = 'الخزينة العامة / البنك';
-  } else if (desc.includes('مبيعات') || cat.includes('مبيعات') || cat.includes('إيراد')) {
-    fromWhom = 'إيرادات ومبيعات نقدية';
   }
 
   return { fromWhom, toWhom };

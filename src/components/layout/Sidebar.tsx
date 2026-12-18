@@ -75,26 +75,27 @@ export default function Sidebar({
 
       {/* Sidebar Container - Facebook & eBay Clean Modern Light Theme */}
       <aside className={`
-        fixed md:static inset-y-0 right-0 z-50 w-72 lg:w-80 bg-white text-slate-800 flex flex-col shrink-0 border-l border-[#E4E6EB] shadow-xs no-print transition-transform duration-300 ease-in-out
+        fixed md:static inset-y-0 right-0 z-50 w-[85vw] max-w-[290px] md:w-64 lg:w-72 bg-white text-slate-800 flex flex-col shrink-0 border-l border-[#E4E6EB] shadow-xs no-print transition-transform duration-300 ease-in-out
         ${mobileMenuOpen ? 'translate-x-0' : 'translate-x-full md:translate-x-0'}
       `}>
         {/* Brand Header */}
-        <div className="p-5 lg:p-6 flex items-center justify-between border-b border-[#E4E6EB]">
-          <div className="flex items-center gap-3">
-            <div className="p-2.5 bg-[#1877F2] text-white rounded-2xl shadow-sm shadow-[#1877F2]/20">
+        <div className="p-4 lg:p-5 flex items-center justify-between gap-2 border-b border-[#E4E6EB]">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="p-2.5 bg-[#1877F2] text-white rounded-2xl shadow-sm shadow-[#1877F2]/20 shrink-0">
               <Wallet size={22} className="text-white" />
             </div>
-            <div>
-              <span className="font-black text-lg tracking-tight text-[#050505]">KWD Finance</span>
+            <div className="min-w-0">
+              <span className="font-black text-base lg:text-lg tracking-tight text-[#050505] block">KWD Finance</span>
               <div className="flex items-center gap-1.5 mt-0.5">
-                <span className="h-2 w-2 rounded-full bg-[#00875A]"></span>
-                <p className="text-[10px] font-bold text-[#65676B]">منظومة الإدارة المالية الذكية</p>
+                <span className="h-2 w-2 rounded-full bg-[#00875A] shrink-0"></span>
+                <p className="text-[10px] font-bold text-[#65676B] leading-snug">منظومة الإدارة المالية الذكية</p>
               </div>
             </div>
           </div>
           <button 
             onClick={onCloseMobileMenu}
-            className="md:hidden p-2 text-slate-500 hover:text-slate-900 rounded-xl hover:bg-[#F0F2F5] cursor-pointer"
+            aria-label="إغلاق القائمة"
+            className="md:hidden min-w-[40px] min-h-[40px] flex items-center justify-center p-2 text-slate-500 hover:text-slate-900 rounded-xl hover:bg-[#F0F2F5] cursor-pointer shrink-0"
           >
             <X size={20} />
           </button>
@@ -249,14 +250,14 @@ export default function Sidebar({
               className="w-9 h-9 rounded-full bg-white border border-[#E4E6EB] shrink-0" 
               alt="User" 
             />
-            <div className="overflow-hidden min-w-0 flex-1">
-              <p className="text-xs font-black text-[#050505] truncate">{user?.displayName || 'المدير العام'}</p>
-              <p className="text-[10px] text-[#65676B] font-bold truncate mt-0.5">{user?.email}</p>
+            <div className="min-w-0 flex-1">
+              <p className="text-xs font-black text-[#050505] break-words leading-snug">{user?.displayName || 'المدير العام'}</p>
+              <p className="text-[10px] text-[#65676B] font-bold break-all mt-0.5 bidi-ltr text-right">{user?.email}</p>
             </div>
           </div>
           <button 
             onClick={onLogout}
-            className="w-full flex items-center justify-center gap-2 px-3 py-2 text-xs text-[#65676B] hover:text-[#E41E3F] hover:bg-[#FEE2E2]/60 rounded-xl border border-[#E4E6EB] hover:border-[#FECACA] transition-all font-bold cursor-pointer"
+            className="w-full min-h-[42px] flex items-center justify-center gap-2 px-3 py-2 text-xs text-[#65676B] hover:text-[#E41E3F] hover:bg-[#FEE2E2]/60 rounded-xl border border-[#E4E6EB] hover:border-[#FECACA] transition-all font-bold cursor-pointer whitespace-nowrap"
           >
             <LogOut size={14} />
             <span>تسجيل الخروج</span>
@@ -287,22 +288,22 @@ export function SidebarItem({
   return (
     <button
       onClick={onClick}
-      className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-bold transition-all duration-150 cursor-pointer group relative ${
+      className={`w-full min-h-[42px] flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs font-bold transition-all duration-150 cursor-pointer group relative ${
         active 
           ? 'bg-[#E7F3FF] text-[#1877F2] font-black' 
           : 'text-[#050505] hover:bg-[#F0F2F5] hover:text-[#1877F2]'
       }`}
     >
-      <div className="flex items-center gap-3 min-w-0">
+      <div className="flex items-center gap-2.5 min-w-0 flex-1">
         <span className={`transition-colors shrink-0 ${active ? 'text-[#1877F2]' : 'text-[#65676B] group-hover:text-[#1877F2]'}`}>
           {icon}
         </span>
-        <span className="truncate">{label}</span>
+        <span className="text-right leading-snug whitespace-normal break-words min-w-0">{label}</span>
       </div>
       
       <div className="flex items-center gap-1.5 shrink-0">
         {badge && (
-          <span className={`px-2 py-0.5 rounded-full text-[10px] font-black tracking-wide ${
+          <span className={`px-2 py-0.5 rounded-full text-[10px] font-black tracking-wide whitespace-nowrap shrink-0 ${
             badgeType === 'warning'
               ? 'bg-[#FEE2E2] text-[#DC2626] border border-[#FECACA]'
               : badgeType === 'success'
@@ -317,7 +318,7 @@ export function SidebarItem({
           </span>
         )}
         {!active && (
-          <ChevronLeft size={14} className="text-[#8A8D91] group-hover:text-[#1877F2] group-hover:-translate-x-0.5 transition-all" />
+          <ChevronLeft size={14} className="text-[#8A8D91] group-hover:text-[#1877F2] group-hover:-translate-x-0.5 transition-all shrink-0" />
         )}
       </div>
 

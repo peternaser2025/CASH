@@ -21,11 +21,20 @@ import {
   Kanban,
   DollarSign,
   Loader2,
-  RefreshCw
+  RefreshCw,
+  AlertCircle
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { Order, OrderItem, OrderPriority, OrderStatus, OrderType, PaymentStatus } from '../types';
 import { formatKWD, normalizeArabicSearch } from '../utils/format';
+import {
+  getKuwaitTodayISO,
+  getKuwaitYear,
+  hasMaxThreeDecimals,
+  dedupeStringList
+} from '../utils/kuwaitTime';
+import { toFils, toKWD, mulMoney } from '../utils/money';
+import { getCompanyProfile } from '../utils/printConfig';
 import { exportElementToPDF } from '../utils/pdfExport';
 import { apiService } from '../services/apiService';
 import { gasService } from '../services/gasService';
@@ -41,151 +50,42 @@ interface OrdersManagerProps {
 
 const STORAGE_KEY = 'kwd_orders_schedule_v1';
 
-// Initial realistic seed orders if none in localStorage
-const INITIAL_ORDERS: Order[] = [
-  {
-    id: 'ord-101',
-    orderNumber: 'ORD-2026-001',
-    title: 'توريد كراتين وتغليف فاخر لشهر أغسطس',
-    type: 'purchase',
-    supplierOrCustomer: 'شركة الكويت للتغليف والكرتون',
-    branch: 'تعبئة وتغليف',
-    orderDate: '2026-08-10',
-    deliveryDueDate: '2026-08-18',
-    amount: 850.000,
-    paidAmount: 300.000,
-    status: 'in_progress',
-    priority: 'urgent',
-    paymentStatus: 'partial',
-    assignedEmployee: 'بيتر ناصر',
-    contactPhone: '+965 99887766',
-    notes: 'التسليم مباشرة لمستودع التعبئة والتغليف مع فحص الجودة قبل الاستلام',
-    items: [
-      { id: 'it-1', name: 'كراتين شحن مقاس كبير (A3)', quantity: 2000, unit: 'حبة', unitPrice: 0.250, totalPrice: 500.000 },
-      { id: 'it-2', name: 'رولات تغليف فقاعي هوائي 100م', quantity: 50, unit: 'رول', unitPrice: 5.000, totalPrice: 250.000 },
-      { id: 'it-3', name: 'أشرطة لاصقة مطبوعة بالشعار', quantity: 100, unit: 'حبة', unitPrice: 1.000, totalPrice: 100.000 }
-    ],
-    createdAt: '2026-08-10T09:00:00.000Z',
-    updatedAt: '2026-08-15T10:30:00.000Z'
-  },
-  {
-    id: 'ord-102',
-    orderNumber: 'ORD-2026-002',
-    title: 'توريد ورد طبيعي هولندي واكوادوري',
-    type: 'supply',
-    supplierOrCustomer: 'مؤسسة الزهور العالمية للتجارة',
-    branch: 'الورده الانيقة',
-    orderDate: '2026-08-14',
-    deliveryDueDate: '2026-08-17',
-    amount: 1250.000,
-    paidAmount: 1250.000,
-    status: 'shipped',
-    priority: 'high',
-    paymentStatus: 'paid',
-    assignedEmployee: 'محمد جابر',
-    contactPhone: '+965 66554433',
-    notes: 'شحنة مبردة جوية، موعد الاستلام في صالة الفرع الساعة 4 عصراً',
-    items: [
-      { id: 'it-4', name: 'جوري أحمر اكوادوري فاخر', quantity: 500, unit: 'غصن', unitPrice: 1.200, totalPrice: 600.000 },
-      { id: 'it-5', name: 'بيبي روز هولندي ألوان مشكلة', quantity: 400, unit: 'غصن', unitPrice: 0.900, totalPrice: 360.000 },
-      { id: 'it-6', name: 'توليب أبيض وهيدرانجيا', quantity: 200, unit: 'غصن', unitPrice: 1.450, totalPrice: 290.000 }
-    ],
-    createdAt: '2026-08-14T08:00:00.000Z',
-    updatedAt: '2026-08-16T14:00:00.000Z'
-  },
-  {
-    id: 'ord-103',
-    orderNumber: 'ORD-2026-003',
-    title: 'تجهيز وتوريد ضيافة حفل تخرج لعميل VIP',
-    type: 'customer',
-    supplierOrCustomer: 'السيد/ خالد العتيبي',
-    branch: 'رونزا',
-    orderDate: '2026-08-12',
-    deliveryDueDate: '2026-08-20',
-    amount: 680.000,
-    paidAmount: 340.000,
-    status: 'in_progress',
-    priority: 'high',
-    paymentStatus: 'partial',
-    assignedEmployee: 'أحمد علي',
-    contactPhone: '+965 99112233',
-    notes: 'التوصيل لقاعة الاحتفالات بمنطقة حطين الساعة 6 مساءً',
-    items: [
-      { id: 'it-7', name: 'ستاندات زهور طبيعية وتنسيق ملكي', quantity: 4, unit: 'طقم', unitPrice: 120.000, totalPrice: 480.000 },
-      { id: 'it-8', name: 'صواني شوكولاتة وضيافة خاصة', quantity: 5, unit: 'صينية', unitPrice: 40.000, totalPrice: 200.000 }
-    ],
-    createdAt: '2026-08-12T11:00:00.000Z',
-    updatedAt: '2026-08-15T09:00:00.000Z'
-  },
-  {
-    id: 'ord-104',
-    orderNumber: 'ORD-2026-004',
-    title: 'صيانة وتوريد قطع أجهزة التكييف المركزي',
-    type: 'purchase',
-    supplierOrCustomer: 'شركة البرد للتكييف والصيانة',
-    branch: 'سيتي',
-    orderDate: '2026-08-08',
-    deliveryDueDate: '2026-08-14',
-    actualDeliveryDate: '2026-08-14',
-    amount: 420.000,
-    paidAmount: 420.000,
-    status: 'delivered',
-    priority: 'normal',
-    paymentStatus: 'paid',
-    assignedEmployee: 'محمود حسن',
-    contactPhone: '+965 55443322',
-    notes: 'تم استلام القطع واختبار عمل الوحدات والتوقيع على محضر الفحص الفني',
-    items: [
-      { id: 'it-9', name: 'كمبروسر تكييف 4 طن', quantity: 1, unit: 'قطعة', unitPrice: 280.000, totalPrice: 280.000 },
-      { id: 'it-10', name: 'غاز فريون أمريكي R410', quantity: 2, unit: 'اسطوانة', unitPrice: 70.000, totalPrice: 140.000 }
-    ],
-    createdAt: '2026-08-08T12:00:00.000Z',
-    updatedAt: '2026-08-14T17:00:00.000Z'
-  },
-  {
-    id: 'ord-105',
-    orderNumber: 'ORD-2026-005',
-    title: 'توريد شحنة مواد خام وأكياس مطبوعة',
-    type: 'purchase',
-    supplierOrCustomer: 'مصنع الشرق للبلاستيك',
-    branch: ' دار السلام',
-    orderDate: '2026-08-05',
-    deliveryDueDate: '2026-08-15',
-    amount: 980.000,
-    paidAmount: 0,
-    status: 'delayed',
-    priority: 'urgent',
-    paymentStatus: 'unpaid',
-    assignedEmployee: 'بيتر ناصر',
-    contactPhone: '+965 97766554',
-    notes: 'متأخرة عن موعدها! تم التواصل مع المورد ووعد بالتسليم غداً صباحاً',
-    items: [
-      { id: 'it-11', name: 'أكياس تسوق مطبوعة قياس وسط', quantity: 10000, unit: 'كيس', unitPrice: 0.050, totalPrice: 500.000 },
-      { id: 'it-12', name: 'أكياس تسوق قماشية فاخرة', quantity: 1600, unit: 'كيس', unitPrice: 0.300, totalPrice: 480.000 }
-    ],
-    createdAt: '2026-08-05T10:00:00.000Z',
-    updatedAt: '2026-08-16T11:00:00.000Z'
-  }
-];
+function addDaysToKuwaitISO(baseIso: string, days: number): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(baseIso);
+  if (!m) return baseIso;
+  const ts = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + days);
+  const d = new Date(ts);
+  const y = d.getUTCFullYear();
+  const mo = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${y}-${mo}-${day}`;
+}
 
 export default function OrdersManager({
   branches,
   employees,
   onRefresh
 }: OrdersManagerProps) {
-  // Main state
+  const uniqueBranches = useMemo(() => dedupeStringList(branches), [branches]);
+  const uniqueEmployees = useMemo(() => dedupeStringList(employees), [employees]);
+  const companyProfile = useMemo(() => getCompanyProfile(), []);
+
+  // Main state (empty clean state until real orders are synced or added — no demo seed records)
   const [orders, setOrders] = useState<Order[]>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (Array.isArray(parsed)) return parsed;
       }
     } catch (e) {
       console.warn('Could not read orders from storage', e);
     }
-    return INITIAL_ORDERS;
+    return [];
   });
+  const [loadingOrders, setLoadingOrders] = useState<boolean>(true);
+  const [fetchError, setFetchError] = useState<string | null>(null);
+  const [uiNotice, setUiNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   // Views & Filters
   const [viewMode, setViewMode] = useState<'table' | 'kanban' | 'timeline'>('table');
@@ -198,26 +98,30 @@ export default function OrdersManager({
 
   // Modals
   const [isFormModalOpen, setIsFormModalOpen] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
   const [editingOrder, setEditingOrder] = useState<Order | null>(null);
   const [selectedOrderDetails, setSelectedOrderDetails] = useState<Order | null>(null);
   const [printingOrder, setPrintingOrder] = useState<Order | null>(null);
+  const [pendingDeleteOrder, setPendingDeleteOrder] = useState<{ id: string; title: string } | null>(null);
   const [pdfLoading, setPdfLoading] = useState(false);
 
-  // Form State for Create/Edit
+  const kwToday = getKuwaitTodayISO();
+
+  // Form State for Create/Edit (no forced preselected branch or employee)
   const [formData, setFormData] = useState<Partial<Order>>({
     orderNumber: '',
     title: '',
     type: 'purchase',
     supplierOrCustomer: '',
-    branch: branches[0] || 'الرئيسي',
-    orderDate: new Date().toISOString().split('T')[0],
-    deliveryDueDate: new Date(Date.now() + 3 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
+    branch: '',
+    orderDate: kwToday,
+    deliveryDueDate: addDaysToKuwaitISO(kwToday, 3),
     amount: 0,
     paidAmount: 0,
     status: 'in_progress',
     priority: 'normal',
     paymentStatus: 'unpaid',
-    assignedEmployee: employees[0] || '',
+    assignedEmployee: '',
     contactPhone: '',
     notes: '',
     items: [
@@ -234,10 +138,12 @@ export default function OrdersManager({
     }
   }, [orders]);
 
-  // Initial continuous sync with backend server /api/orders
-  useEffect(() => {
-    apiService.getOrders().then(backendOrders => {
-      if (backendOrders && backendOrders.length > 0) {
+  const syncOrders = async () => {
+    setLoadingOrders(true);
+    setFetchError(null);
+    try {
+      const backendOrders = await apiService.getOrders();
+      if (Array.isArray(backendOrders) && backendOrders.length > 0) {
         setOrders(prev => {
           const map = new Map<string, Order>();
           backendOrders.forEach(o => map.set(o.id, o));
@@ -247,10 +153,19 @@ export default function OrdersManager({
           return Array.from(map.values());
         });
       }
-    }).catch(() => {});
+    } catch (err: any) {
+      setFetchError(err?.message || 'تعذر مزامنة الطلبيات من الخادم، يتم عرض السجلات المحفوظة محلياً');
+    } finally {
+      setLoadingOrders(false);
+    }
+  };
+
+  // Initial continuous sync with backend server /api/orders
+  useEffect(() => {
+    syncOrders();
   }, []);
 
-  // Real-time calculation of days remaining / overdue status
+  // Real-time calculation of days remaining / overdue status (Kuwait date UTC anchored)
   const getDeliveryStatus = (dueDateStr: string, status: OrderStatus) => {
     if (status === 'delivered') {
       return { label: 'تم التسليم بنجاح', tone: 'delivered', daysDiff: 0 };
@@ -259,13 +174,18 @@ export default function OrdersManager({
       return { label: 'ملغاة', tone: 'cancelled', daysDiff: 0 };
     }
 
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const due = new Date(dueDateStr);
-    due.setHours(0, 0, 0, 0);
+    const todayStr = getKuwaitTodayISO();
+    const todayMatch = /^(\d{4})-(\d{2})-(\d{2})/.exec(todayStr);
+    const dueMatch = /^(\d{4})-(\d{2})-(\d{2})/.exec(dueDateStr || '');
+    if (!todayMatch || !dueMatch) {
+      return { label: 'غير محدد', tone: 'normal', daysDiff: 0 };
+    }
 
-    const diffTime = due.getTime() - today.getTime();
-    const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+    const todayTs = Date.UTC(Number(todayMatch[1]), Number(todayMatch[2]) - 1, Number(todayMatch[3]));
+    const dueTs = Date.UTC(Number(dueMatch[1]), Number(dueMatch[2]) - 1, Number(dueMatch[3]));
+
+    const diffTime = dueTs - todayTs;
+    const diffDays = Math.round(diffTime / (1000 * 60 * 60 * 24));
 
     if (diffDays < 0) {
       return { label: `متأخرة بـ ${Math.abs(diffDays)} يوم`, tone: 'delayed', daysDiff: diffDays };
@@ -280,10 +200,9 @@ export default function OrdersManager({
 
   // Filtered Orders
   const filteredOrders = useMemo(() => {
-    const todayStr = new Date().toISOString().split('T')[0];
+    const todayStr = getKuwaitTodayISO();
 
     return orders.filter(order => {
-      // Search
       if (searchQuery.trim()) {
         const queryNorm = normalizeArabicSearch(searchQuery);
         const matchTitle = normalizeArabicSearch(order.title).includes(queryNorm);
@@ -297,7 +216,6 @@ export default function OrdersManager({
         }
       }
 
-      // Status
       if (statusFilter !== 'all') {
         if (statusFilter === 'delayed') {
           const isOverdue = order.deliveryDueDate < todayStr && order.status !== 'delivered' && order.status !== 'cancelled';
@@ -307,22 +225,18 @@ export default function OrdersManager({
         }
       }
 
-      // Branch
       if (branchFilter !== 'all' && order.branch !== branchFilter) {
         return false;
       }
 
-      // Type
       if (typeFilter !== 'all' && order.type !== typeFilter) {
         return false;
       }
 
-      // Priority
       if (priorityFilter !== 'all' && order.priority !== priorityFilter) {
         return false;
       }
 
-      // Time filter
       if (timeFilter === 'delayed') {
         const isOverdue = order.deliveryDueDate < todayStr && order.status !== 'delivered' && order.status !== 'cancelled';
         if (!isOverdue && order.status !== 'delayed') return false;
@@ -336,17 +250,37 @@ export default function OrdersManager({
     });
   }, [orders, searchQuery, statusFilter, branchFilter, typeFilter, priorityFilter, timeFilter]);
 
-  // Executive KPI stats
+  const hasActiveFilters = Boolean(
+    searchQuery.trim() ||
+    statusFilter !== 'all' ||
+    branchFilter !== 'all' ||
+    typeFilter !== 'all' ||
+    priorityFilter !== 'all' ||
+    timeFilter !== 'all'
+  );
+
+  const resetAllFilters = () => {
+    setSearchQuery('');
+    setStatusFilter('all');
+    setBranchFilter('all');
+    setTypeFilter('all');
+    setPriorityFilter('all');
+    setTimeFilter('all');
+  };
+
+  // Executive KPI stats in exact integer Fils (includes totalAmount & unpaidAmount)
   const stats = useMemo(() => {
-    const todayStr = new Date().toISOString().split('T')[0];
-    let totalCount = orders.length;
+    const todayStr = getKuwaitTodayISO();
+    const totalCount = orders.length;
     let inProgressCount = 0;
     let shippedCount = 0;
     let deliveredCount = 0;
     let delayedCount = 0;
     let dueTodayCount = 0;
-    let totalOpenValue = 0;
-    let totalPaidValue = 0;
+    let totalOpenFils = 0;
+    let totalPaidFils = 0;
+    let totalAmountFils = 0;
+    let unpaidFils = 0;
 
     orders.forEach(o => {
       if (o.status === 'in_progress') inProgressCount++;
@@ -362,10 +296,16 @@ export default function OrdersManager({
         dueTodayCount++;
       }
 
+      const amtFils = toFils(o.amount || 0);
+      const paidFils = toFils(o.paidAmount || 0);
+
+      totalAmountFils += amtFils;
+      totalPaidFils += paidFils;
+      unpaidFils += Math.max(0, amtFils - paidFils);
+
       if (o.status !== 'delivered' && o.status !== 'cancelled') {
-        totalOpenValue += (o.amount || 0);
+        totalOpenFils += amtFils;
       }
-      totalPaidValue += (o.paidAmount || 0);
     });
 
     const completionRate = totalCount > 0 ? Math.round((deliveredCount / totalCount) * 100) : 0;
@@ -376,29 +316,34 @@ export default function OrdersManager({
       deliveredCount,
       delayedCount,
       dueTodayCount,
-      totalOpenValue,
-      totalPaidValue,
+      totalAmount: toKWD(totalAmountFils),
+      unpaidAmount: toKWD(unpaidFils),
+      totalOpenValue: toKWD(totalOpenFils),
+      totalPaidValue: toKWD(totalPaidFils),
       completionRate
     };
   }, [orders]);
 
   // Open Form for creating new order
   const handleOpenCreateModal = () => {
-    const nextNum = `ORD-2026-${String(orders.length + 1).padStart(3, '0')}`;
+    const kwTodayStr = getKuwaitTodayISO();
+    const yr = getKuwaitYear();
+    const nextNum = `ORD-${yr}-${String(orders.length + 1).padStart(3, '0')}`;
+    setFormError(null);
     setFormData({
       orderNumber: nextNum,
       title: '',
       type: 'purchase',
       supplierOrCustomer: '',
-      branch: branches[0] || 'الرئيسي',
-      orderDate: new Date().toISOString().split('T')[0],
-      deliveryDueDate: new Date(Date.now() + 3 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
+      branch: '',
+      orderDate: kwTodayStr,
+      deliveryDueDate: addDaysToKuwaitISO(kwTodayStr, 3),
       amount: 0,
       paidAmount: 0,
       status: 'in_progress',
       priority: 'normal',
       paymentStatus: 'unpaid',
-      assignedEmployee: employees[0] || '',
+      assignedEmployee: '',
       contactPhone: '',
       notes: '',
       items: [
@@ -411,6 +356,7 @@ export default function OrdersManager({
 
   // Open Form for editing existing order
   const handleOpenEditModal = (order: Order) => {
+    setFormError(null);
     setFormData({ ...order, items: order.items && order.items.length > 0 ? [...order.items] : [{ id: '1', name: '', quantity: 1, unit: 'حبة', unitPrice: 0, totalPrice: 0 }] });
     setEditingOrder(order);
     setIsFormModalOpen(true);
@@ -433,13 +379,12 @@ export default function OrdersManager({
     const currentItems = [...(formData.items || [])];
     if (currentItems.length <= 1) return;
     currentItems.splice(index, 1);
-    
-    // Recalculate total amount
-    const total = currentItems.reduce((sum, it) => sum + (it.totalPrice || 0), 0);
+
+    const totalFils = currentItems.reduce((sum, it) => sum + toFils(it.totalPrice || 0), 0);
     setFormData({
       ...formData,
       items: currentItems,
-      amount: total
+      amount: toKWD(totalFils)
     });
   };
 
@@ -451,27 +396,51 @@ export default function OrdersManager({
     if (field === 'quantity' || field === 'unitPrice') {
       const q = field === 'quantity' ? parseFloat(value) || 0 : currentItems[index].quantity;
       const p = field === 'unitPrice' ? parseFloat(value) || 0 : currentItems[index].unitPrice;
-      item.totalPrice = Number((q * p).toFixed(3));
+      item.totalPrice = mulMoney(p, q);
     }
 
     currentItems[index] = item;
-    const total = currentItems.reduce((sum, it) => sum + (it.totalPrice || 0), 0);
+    const totalFils = currentItems.reduce((sum, it) => sum + toFils(it.totalPrice || 0), 0);
 
     setFormData({
       ...formData,
       items: currentItems,
-      amount: total
+      amount: toKWD(totalFils)
     });
   };
 
-  // Save Order
+  // Save Order with comprehensive validation
   const handleSaveOrder = (e: React.FormEvent) => {
     e.preventDefault();
+    setFormError(null);
+
     if (!formData.title?.trim() || !formData.supplierOrCustomer?.trim()) {
-      alert('يرجى كتابة عنوان الطلبية واسم المورد/العميل');
+      setFormError('يرجى كتابة عنوان الطلبية واسم المورد أو العميل');
       return;
     }
 
+    if (!formData.branch?.trim()) {
+      setFormError('يرجى اختيار الفرع المعني بالطلبية');
+      return;
+    }
+
+    const amt = Number(formData.amount || 0);
+    const paid = Number(formData.paidAmount || 0);
+
+    if (amt < 0 || paid < 0) {
+      setFormError('المبالغ المالية لا يمكن أن تكون قيماً سالبة');
+      return;
+    }
+    if (!hasMaxThreeDecimals(amt) || !hasMaxThreeDecimals(paid)) {
+      setFormError('يجب أن لا تتجاوز المبالغ 3 خانات عشرية (فلس كويتي)');
+      return;
+    }
+    if (toFils(paid) > toFils(amt)) {
+      setFormError('المبلغ المدفوع لا يمكن أن يتجاوز إجمالي قيمة الطلبية');
+      return;
+    }
+
+    const kwTodayStr = getKuwaitTodayISO();
     const cleanItems = (formData.items || []).filter(it => it.name.trim() !== '');
 
     const orderToSave: Order = {
@@ -480,12 +449,12 @@ export default function OrdersManager({
       title: formData.title.trim(),
       type: formData.type || 'purchase',
       supplierOrCustomer: formData.supplierOrCustomer.trim(),
-      branch: formData.branch || branches[0] || 'الرئيسي',
-      orderDate: formData.orderDate || new Date().toISOString().split('T')[0],
-      deliveryDueDate: formData.deliveryDueDate || new Date().toISOString().split('T')[0],
+      branch: formData.branch.trim(),
+      orderDate: formData.orderDate || kwTodayStr,
+      deliveryDueDate: formData.deliveryDueDate || kwTodayStr,
       actualDeliveryDate: formData.actualDeliveryDate,
-      amount: Number((formData.amount || 0).toFixed(3)),
-      paidAmount: Number((formData.paidAmount || 0).toFixed(3)),
+      amount: toKWD(toFils(amt)),
+      paidAmount: toKWD(toFils(paid)),
       status: formData.status || 'in_progress',
       priority: formData.priority || 'normal',
       paymentStatus: formData.paymentStatus || 'unpaid',
@@ -493,7 +462,7 @@ export default function OrdersManager({
       contactPhone: formData.contactPhone || '',
       notes: formData.notes || '',
       items: cleanItems.length > 0 ? cleanItems : [
-        { id: '1', name: formData.title, quantity: 1, unit: 'إجمالي', unitPrice: formData.amount || 0, totalPrice: formData.amount || 0 }
+        { id: '1', name: formData.title.trim(), quantity: 1, unit: 'إجمالي', unitPrice: toKWD(toFils(amt)), totalPrice: toKWD(toFils(amt)) }
       ],
       createdAt: editingOrder ? editingOrder.createdAt : new Date().toISOString(),
       updatedAt: new Date().toISOString()
@@ -505,40 +474,46 @@ export default function OrdersManager({
       setOrders(prev => [orderToSave, ...prev]);
     }
 
-    // Persist to backend server asynchronously
     apiService.saveOrder(orderToSave).catch(err => {
       console.warn('Background server save failed for order, saved locally:', err);
     });
-    // Persist to Google Sheets Orders sheet
     gasService.saveOrder(orderToSave).catch(err => {
       console.warn('Background Google Sheets save failed for order:', err);
     });
 
+    setUiNotice({
+      type: 'success',
+      text: editingOrder ? `تم تحديث بيانات الطلبية (${orderToSave.orderNumber}) بنجاح.` : `تمت إضافة الطلبية (${orderToSave.orderNumber}) وحفظها في الجدول.`
+    });
     setIsFormModalOpen(false);
     setEditingOrder(null);
+    setFormError(null);
   };
 
-  // Delete Order
-  const handleDeleteOrder = (id: string, title: string) => {
-    if (window.confirm(`هل أنت متأكد من حذف الطلبية: "${title}" نهائياً؟`)) {
-      setOrders(prev => prev.filter(o => o.id !== id));
-      apiService.deleteOrder(id).catch(err => {
-        console.warn('Background server delete failed for order:', err);
-      });
-      if (selectedOrderDetails?.id === id) {
-        setSelectedOrderDetails(null);
-      }
+  // Guarded Delete Order Confirmation
+  const confirmDeleteOrder = () => {
+    if (!pendingDeleteOrder) return;
+    const { id, title } = pendingDeleteOrder;
+    setOrders(prev => prev.filter(o => o.id !== id));
+    apiService.deleteOrder(id).catch(err => {
+      console.warn('Background server delete failed for order:', err);
+    });
+    if (selectedOrderDetails?.id === id) {
+      setSelectedOrderDetails(null);
     }
+    setPendingDeleteOrder(null);
+    setUiNotice({ type: 'success', text: `تم حذف الطلبية "${title}" من السجل.` });
   };
 
   // Quick Status Transition
   const handleQuickStatusChange = (orderId: string, newStatus: OrderStatus) => {
     let updatedOrderObj: Order | undefined;
+    const todayStr = getKuwaitTodayISO();
     setOrders(prev => prev.map(o => {
       if (o.id === orderId) {
         const update: Partial<Order> = { status: newStatus, updatedAt: new Date().toISOString() };
         if (newStatus === 'delivered' && !o.actualDeliveryDate) {
-          update.actualDeliveryDate = new Date().toISOString().split('T')[0];
+          update.actualDeliveryDate = todayStr;
         }
         updatedOrderObj = { ...o, ...update };
         return updatedOrderObj;
@@ -559,34 +534,37 @@ export default function OrdersManager({
   // Export to Excel
   const handleExportExcel = () => {
     try {
-      const dataToExport = filteredOrders.map(o => ({
-        'رقم الطلبية': o.orderNumber,
-        'عنوان الطلبية': o.title,
-        'النوع': getTypeText(o.type),
-        'المورد / العميل': o.supplierOrCustomer,
-        'الفرع': o.branch,
-        'الموظف المسؤول': o.assignedEmployee || 'غير محدد',
-        'تاريخ الطلب': o.orderDate,
-        'تاريخ الاستحقاق والتسليم': o.deliveryDueDate,
-        'تاريخ الاستلام الفعلي': o.actualDeliveryDate || '—',
-        'المبلغ الإجمالي (د.ك)': o.amount.toFixed(3),
-        'المبلغ المدفوع (د.ك)': o.paidAmount.toFixed(3),
-        'المتبقي (د.ك)': (o.amount - o.paidAmount).toFixed(3),
-        'الحالة': getStatusText(o.status),
-        'الأولوية': getPriorityText(o.priority),
-        'حالة الدفع': getPaymentStatusText(o.paymentStatus),
-        'عدد البنود': o.items?.length || 0,
-        'هاتف التواصل': o.contactPhone || '—',
-        'الملاحظات': o.notes || '—'
-      }));
+      const dataToExport = filteredOrders.map(o => {
+        const rem = toKWD(Math.max(0, toFils(o.amount) - toFils(o.paidAmount)));
+        return {
+          'رقم الطلبية': o.orderNumber,
+          'عنوان الطلبية': o.title,
+          'النوع': getTypeText(o.type),
+          'المورد / العميل': o.supplierOrCustomer,
+          'الفرع': o.branch,
+          'الموظف المسؤول': o.assignedEmployee || 'غير محدد',
+          'تاريخ الطلب': o.orderDate,
+          'تاريخ الاستحقاق والتسليم': o.deliveryDueDate,
+          'تاريخ الاستلام الفعلي': o.actualDeliveryDate || '—',
+          'المبلغ الإجمالي (د.ك)': o.amount.toFixed(3),
+          'المبلغ المدفوع (د.ك)': o.paidAmount.toFixed(3),
+          'المتبقي (د.ك)': rem.toFixed(3),
+          'الحالة': getStatusText(o.status),
+          'الأولوية': getPriorityText(o.priority),
+          'حالة الدفع': getPaymentStatusText(o.paymentStatus),
+          'عدد البنود': o.items?.length || 0,
+          'هاتف التواصل': o.contactPhone || '—',
+          'الملاحظات': o.notes || '—'
+        };
+      });
 
       const ws = XLSX.utils.json_to_sheet(dataToExport);
       const wb = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(wb, ws, 'جدول متابعة الطلبيات');
-      XLSX.writeFile(wb, `كشف_متابعة_الطلبيات_والمواعيد_${new Date().toISOString().split('T')[0]}.xlsx`);
+      XLSX.writeFile(wb, `كشف_متابعة_الطلبيات_والمواعيد_${getKuwaitTodayISO()}.xlsx`);
     } catch (err) {
       console.error('Error exporting Excel', err);
-      alert('حدث خطأ أثناء تصدير ملف Excel');
+      setUiNotice({ type: 'error', text: 'حدث خطأ أثناء تصدير ملف Excel.' });
     }
   };
 
@@ -594,23 +572,21 @@ export default function OrdersManager({
   const handleExportPDF = async () => {
     const el = document.getElementById('printable-orders-schedule');
     if (!el) {
-      alert('لم يتم العثور على جدول الطلبيات للتحميل');
+      setUiNotice({ type: 'error', text: 'يرجى التبديل إلى عرض "جدول مفصل" قبل تصدير PDF.' });
       return;
     }
 
     setPdfLoading(true);
     try {
       await exportElementToPDF(el, {
-        filename: `كشف_الطلبيات_ومواعيد_التسليم_${new Date().toISOString().split('T')[0]}.pdf`,
+        filename: `كشف_الطلبيات_ومواعيد_التسليم_${getKuwaitTodayISO()}.pdf`,
         orientation: 'landscape',
         margins: 'narrow',
         scale: 100
       });
     } catch (err) {
       console.error('Error generating PDF:', err);
-      if (window.confirm('تعذر التحميل المباشر لملف PDF. هل تود فتح نافذة الطباعة للحفظ بصيغة PDF فوراً؟')) {
-        window.print();
-      }
+      setUiNotice({ type: 'error', text: 'تعذر التحميل المباشر لملف PDF؛ يمكنك استخدام زر "طباعة" ثم اختيار الحفظ كـ PDF.' });
     } finally {
       setPdfLoading(false);
     }
@@ -684,76 +660,121 @@ export default function OrdersManager({
   };
 
   return (
-    <div className="space-y-6 pb-12" dir="rtl">
-      
+    <div className="min-w-0 max-w-full overflow-x-hidden space-y-6 pb-12" dir="rtl">
+
+      {/* Inline UI Notice */}
+      {uiNotice && (
+        <div className={`no-print flex items-center justify-between gap-3 p-4 rounded-2xl border text-xs font-bold ${
+          uiNotice.type === 'success'
+            ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+            : 'bg-rose-50 border-rose-200 text-rose-900'
+        }`}>
+          <div className="flex items-center gap-2 min-w-0">
+            {uiNotice.type === 'success' ? <CheckCircle2 size={16} className="text-emerald-600 shrink-0" /> : <AlertCircle size={16} className="text-rose-600 shrink-0" />}
+            <span className="break-words">{uiNotice.text}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setUiNotice(null)}
+            aria-label="إغلاق التنبيه"
+            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl hover:bg-black/5 cursor-pointer shrink-0"
+          >
+            <X size={16} />
+          </button>
+        </div>
+      )}
+
+      {/* Fetch / Sync Error Banner */}
+      {fetchError && (
+        <div className="no-print flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-2xl border bg-amber-50 border-amber-200 text-amber-950 text-xs font-bold">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle size={16} className="text-amber-600 shrink-0" />
+            <span className="break-words">{fetchError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={syncOrders}
+            className="min-h-[40px] px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl font-black text-xs cursor-pointer shrink-0 flex items-center justify-center gap-1.5"
+          >
+            <RefreshCw size={14} className={loadingOrders ? 'animate-spin' : ''} />
+            <span>إعادة المحاولة</span>
+          </button>
+        </div>
+      )}
+
       {/* Top Header & Quick Action Buttons */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-white p-6 rounded-3xl border border-slate-200 shadow-sm no-print">
-        <div className="flex items-center gap-3.5">
-          <div className="p-3.5 bg-emerald-600 text-white rounded-2xl shadow-md shadow-emerald-600/20">
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-white p-4 sm:p-6 rounded-3xl border border-slate-200 shadow-sm no-print">
+        <div className="flex items-center gap-3.5 min-w-0">
+          <div className="p-3.5 bg-emerald-600 text-white rounded-2xl shadow-md shadow-emerald-600/20 shrink-0">
             <Truck size={26} />
           </div>
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="text-xl lg:text-2xl font-black text-slate-900 tracking-tight">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="text-[clamp(1.1rem,2vw,1.5rem)] font-black text-slate-900 tracking-tight break-words">
                 متابعة الطلبيات ومواعيد الاستحقاق
               </h1>
               <span className="px-2.5 py-0.5 bg-emerald-50 text-emerald-700 text-xs font-black rounded-full border border-emerald-200">
-                {orders.length} طلبية
+                <span className="bidi-ltr">{orders.length}</span> طلبية
               </span>
             </div>
-            <p className="text-xs text-slate-500 font-bold mt-1">
+            <p className="text-xs text-slate-500 font-bold mt-1 break-words">
               جدولة ومتابعة طلبيات التوريد، المشتريات، والعملاء وتتبع مواعيد التسليم الفعلي والتأخيرات
             </p>
           </div>
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
-          {/* Refresh Button */}
-          {onRefresh && (
-            <button
-              onClick={onRefresh}
-              className="flex items-center gap-2 px-3.5 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 text-xs font-black rounded-xl transition-all cursor-pointer"
-              title="تحديث ومزامنة البيانات"
-            >
-              <RefreshCw size={15} />
-              <span className="hidden sm:inline">تحديث</span>
-            </button>
-          )}
-
-          {/* Add New Order Button */}
           <button
+            type="button"
+            onClick={() => {
+              syncOrders();
+              onRefresh?.();
+            }}
+            disabled={loadingOrders}
+            className="min-h-[40px] flex items-center gap-2 px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 text-xs font-black rounded-xl transition-all cursor-pointer disabled:opacity-60 whitespace-nowrap"
+            title="تحديث ومزامنة البيانات"
+            aria-label="تحديث ومزامنة الطلبيات"
+          >
+            <RefreshCw size={15} className={loadingOrders ? 'animate-spin' : ''} />
+            <span>تحديث</span>
+          </button>
+
+          <button
+            type="button"
             onClick={handleOpenCreateModal}
-            className="flex items-center gap-2 px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white text-xs font-black rounded-xl shadow-lg shadow-emerald-600/20 transition-all cursor-pointer"
+            className="min-h-[40px] flex items-center gap-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white text-xs font-black rounded-xl shadow-lg shadow-emerald-600/20 transition-all cursor-pointer whitespace-nowrap"
           >
             <Plus size={16} />
             <span>إضافة طلبية جديدة</span>
           </button>
 
-          {/* Export Excel */}
           <button
+            type="button"
             onClick={handleExportExcel}
-            className="flex items-center gap-2 px-3.5 py-2.5 bg-slate-100 hover:bg-emerald-50 hover:text-emerald-700 text-slate-700 border border-slate-200 text-xs font-black rounded-xl transition-all cursor-pointer"
+            disabled={loadingOrders && orders.length === 0}
+            className="min-h-[40px] flex items-center gap-2 px-3.5 py-2 bg-slate-100 hover:bg-emerald-50 hover:text-emerald-700 text-slate-700 border border-slate-200 text-xs font-black rounded-xl transition-all cursor-pointer disabled:opacity-60 whitespace-nowrap"
             title="تصدير جدول الطلبيات إلى Excel"
           >
             <FileSpreadsheet size={15} />
-            <span className="hidden sm:inline">تصدير Excel</span>
+            <span>تصدير Excel</span>
           </button>
 
-          {/* Export PDF */}
           <button
+            type="button"
             onClick={handleExportPDF}
-            disabled={pdfLoading}
-            className="flex items-center gap-2 px-3.5 py-2.5 bg-slate-100 hover:bg-rose-50 hover:text-rose-700 text-slate-700 border border-slate-200 text-xs font-black rounded-xl transition-all cursor-pointer disabled:opacity-60"
+            disabled={pdfLoading || (loadingOrders && orders.length === 0)}
+            className="min-h-[40px] flex items-center gap-2 px-3.5 py-2 bg-slate-100 hover:bg-rose-50 hover:text-rose-700 text-slate-700 border border-slate-200 text-xs font-black rounded-xl transition-all cursor-pointer disabled:opacity-60 whitespace-nowrap"
             title="تصدير كشف المواعيد بصيغة PDF"
           >
             {pdfLoading ? <Loader2 size={15} className="animate-spin text-rose-600" /> : <FileDown size={15} />}
-            <span className="hidden sm:inline">تصدير PDF</span>
+            <span>تصدير PDF</span>
           </button>
 
-          {/* Quick Print */}
           <button
+            type="button"
             onClick={() => window.print()}
-            className="flex items-center gap-2 px-3.5 py-2.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-black rounded-xl transition-all cursor-pointer shadow-sm"
+            disabled={loadingOrders && orders.length === 0}
+            className="min-h-[40px] flex items-center gap-2 px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-black rounded-xl transition-all cursor-pointer shadow-sm disabled:opacity-60 whitespace-nowrap"
             title="طباعة كشف الطلبيات"
           >
             <Printer size={15} />
@@ -761,6 +782,14 @@ export default function OrdersManager({
           </button>
         </div>
       </div>
+
+      {/* Loading Skeleton Banner (prevents presenting empty/0 as final facts while syncing) */}
+      {loadingOrders && orders.length === 0 && (
+        <div className="no-print bg-white p-6 rounded-3xl border border-slate-200 shadow-xs flex items-center justify-center gap-3 text-slate-600 text-xs font-bold">
+          <Loader2 size={18} className="animate-spin text-emerald-600" />
+          <span>جاري تحميل ومزامنة الطلبيات...</span>
+        </div>
+      )}
 
       {/* Urgent Schedule Countdown & Alerts Bar */}
       {(stats.delayedCount > 0 || stats.dueTodayCount > 0) && (
@@ -789,22 +818,24 @@ export default function OrdersManager({
             </div>
           </div>
 
-          <div className="flex items-center gap-2 self-end sm:self-center">
+          <div className="flex items-center gap-2 self-end sm:self-center flex-wrap">
             <button
+              type="button"
               onClick={() => {
                 setStatusFilter('delayed');
                 setTimeFilter('delayed');
               }}
-              className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white text-xs font-black rounded-xl transition-all shadow-xs cursor-pointer"
+              className="min-h-[40px] px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white text-xs font-black rounded-xl transition-all shadow-xs cursor-pointer"
             >
               عرض المتأخرة فوراً
             </button>
             <button
+              type="button"
               onClick={() => {
                 setStatusFilter('all');
                 setTimeFilter('today');
               }}
-              className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white text-xs font-black rounded-xl transition-all shadow-xs cursor-pointer"
+              className="min-h-[40px] px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white text-xs font-black rounded-xl transition-all shadow-xs cursor-pointer"
             >
               طلبيات اليوم
             </button>
@@ -815,67 +846,67 @@ export default function OrdersManager({
       {/* Executive KPI Summary Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 no-print">
         {/* Total Active Orders */}
-        <div className="bg-white p-5 rounded-3xl border border-slate-200 shadow-sm flex items-center justify-between">
-          <div>
+        <div className="bg-white p-5 rounded-3xl border border-slate-200 shadow-sm flex items-center justify-between min-w-0">
+          <div className="min-w-0">
             <span className="text-[11px] font-black text-slate-500 uppercase tracking-wider">طلبيات نشطة (قيد التنفيذ)</span>
             <div className="flex items-baseline gap-2 mt-1.5">
-              <span className="text-2xl font-black font-mono text-slate-900">{stats.activeCount}</span>
-              <span className="text-xs text-slate-400 font-bold">من أصل {stats.totalCount}</span>
+              <span className="text-[clamp(1.25rem,2vw,1.5rem)] font-black font-mono text-slate-900 bidi-ltr">{stats.activeCount}</span>
+              <span className="text-xs text-slate-400 font-bold">من أصل <span className="bidi-ltr">{stats.totalCount}</span></span>
             </div>
             <div className="flex items-center gap-1.5 mt-2 text-[11px] font-black text-blue-600">
               <Package size={13} />
               <span>مفتوحة وقيد التوصيل</span>
             </div>
           </div>
-          <div className="p-3.5 bg-blue-50 text-blue-600 rounded-2xl border border-blue-100">
+          <div className="p-3.5 bg-blue-50 text-blue-600 rounded-2xl border border-blue-100 shrink-0">
             <Package size={24} />
           </div>
         </div>
 
         {/* Delayed & Due Today */}
-        <div className={`p-5 rounded-3xl border shadow-sm flex items-center justify-between transition-all ${
+        <div className={`p-5 rounded-3xl border shadow-sm flex items-center justify-between transition-all min-w-0 ${
           stats.delayedCount > 0 ? 'bg-rose-50/50 border-rose-200 text-rose-950' : 'bg-white border-slate-200'
         }`}>
-          <div>
+          <div className="min-w-0">
             <span className="text-[11px] font-black text-slate-500 uppercase tracking-wider">طلبيات متأخرة أو تستحق اليوم</span>
             <div className="flex items-baseline gap-2 mt-1.5">
-              <span className="text-2xl font-black font-mono text-rose-600">{stats.delayedCount + stats.dueTodayCount}</span>
+              <span className="text-[clamp(1.25rem,2vw,1.5rem)] font-black font-mono text-rose-600 bidi-ltr">{stats.delayedCount + stats.dueTodayCount}</span>
               <span className="text-xs text-slate-400 font-bold">طلبية حرجة</span>
             </div>
             <div className="flex items-center gap-1.5 mt-2 text-[11px] font-black text-rose-600">
               <AlertTriangle size={13} />
-              <span>{stats.delayedCount} متأخرة • {stats.dueTodayCount} اليوم</span>
+              <span><span className="bidi-ltr">{stats.delayedCount}</span> متأخرة • <span className="bidi-ltr">{stats.dueTodayCount}</span> اليوم</span>
             </div>
           </div>
-          <div className="p-3.5 bg-rose-100 text-rose-600 rounded-2xl border border-rose-200">
+          <div className="p-3.5 bg-rose-100 text-rose-600 rounded-2xl border border-rose-200 shrink-0">
             <CalendarClock size={24} />
           </div>
         </div>
 
         {/* Open Value in KWD */}
-        <div className="bg-white p-5 rounded-3xl border border-slate-200 shadow-sm flex items-center justify-between">
-          <div>
+        <div className="bg-white p-5 rounded-3xl border border-slate-200 shadow-sm flex items-center justify-between min-w-0">
+          <div className="min-w-0">
             <span className="text-[11px] font-black text-slate-500 uppercase tracking-wider">قيمة الطلبيات المفتوحة</span>
             <div className="flex items-baseline gap-1 mt-1.5">
-              <span className="text-2xl font-black font-mono text-emerald-700">{formatKWD(stats.totalOpenValue)}</span>
+              <span className="text-[clamp(1.25rem,2vw,1.5rem)] font-black font-mono text-emerald-700 bidi-ltr">{formatKWD(stats.totalOpenValue)} د.ك</span>
             </div>
             <div className="flex items-center gap-1.5 mt-2 text-[11px] font-black text-emerald-600">
               <DollarSign size={13} />
-              <span>تم سداد: {formatKWD(stats.totalPaidValue)}</span>
+              <span>تم سداد: <span className="bidi-ltr">{formatKWD(stats.totalPaidValue)} د.ك</span></span>
             </div>
           </div>
-          <div className="p-3.5 bg-emerald-50 text-emerald-600 rounded-2xl border border-emerald-100">
+          <div className="p-3.5 bg-emerald-50 text-emerald-600 rounded-2xl border border-emerald-100 shrink-0">
             <DollarSign size={24} />
           </div>
         </div>
 
         {/* Delivery Completion Rate */}
-        <div className="bg-white p-5 rounded-3xl border border-slate-200 shadow-sm flex items-center justify-between">
-          <div>
+        <div className="bg-white p-5 rounded-3xl border border-slate-200 shadow-sm flex items-center justify-between min-w-0">
+          <div className="min-w-0">
             <span className="text-[11px] font-black text-slate-500 uppercase tracking-wider">نسبة الاستلام والتسليم</span>
             <div className="flex items-baseline gap-2 mt-1.5">
-              <span className="text-2xl font-black font-mono text-slate-900">{stats.completionRate}%</span>
-              <span className="text-xs text-emerald-600 font-bold">{stats.deliveredCount} مستلمة</span>
+              <span className="text-[clamp(1.25rem,2vw,1.5rem)] font-black font-mono text-slate-900 bidi-ltr">{stats.completionRate}%</span>
+              <span className="text-xs text-emerald-600 font-bold"><span className="bidi-ltr">{stats.deliveredCount}</span> مستلمة</span>
             </div>
             <div className="w-28 h-2 bg-slate-100 rounded-full mt-2 overflow-hidden">
               <div
@@ -884,29 +915,31 @@ export default function OrdersManager({
               />
             </div>
           </div>
-          <div className="p-3.5 bg-emerald-50 text-emerald-600 rounded-2xl border border-emerald-100">
+          <div className="p-3.5 bg-emerald-50 text-emerald-600 rounded-2xl border border-emerald-100 shrink-0">
             <CheckCircle2 size={24} />
           </div>
         </div>
       </div>
 
       {/* Filter and View Toolbar */}
-      <div className="bg-white p-5 rounded-3xl border border-slate-200 shadow-sm space-y-4 no-print">
+      <div className="bg-white p-4 sm:p-5 rounded-3xl border border-slate-200 shadow-sm space-y-4 no-print">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           {/* Live Search Input */}
-          <div className="relative flex-1">
+          <div className="relative flex-1 min-w-0">
             <Search className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400" size={18} />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="البحث برقم الطلبية، اسم المورد/العميل، الفرع، أو البند..."
-              className="w-full pl-4 pr-11 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs font-bold text-slate-900 focus:outline-hidden focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-600 transition-all placeholder:text-slate-400"
+              className="min-h-[40px] w-full pl-10 pr-11 py-2 bg-slate-50 border border-slate-200 rounded-2xl text-xs font-bold text-slate-900 focus:outline-hidden focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-600 transition-all placeholder:text-slate-400"
             />
             {searchQuery && (
               <button
+                type="button"
                 onClick={() => setSearchQuery('')}
-                className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                aria-label="مسح البحث"
+                className="absolute left-2 top-1/2 -translate-y-1/2 min-h-[32px] min-w-[32px] flex items-center justify-center text-slate-400 hover:text-slate-600 cursor-pointer"
               >
                 <X size={14} />
               </button>
@@ -914,10 +947,11 @@ export default function OrdersManager({
           </div>
 
           {/* View Mode Switcher */}
-          <div className="flex items-center gap-1 bg-slate-100 p-1.5 rounded-2xl border border-slate-200 self-start lg:self-auto">
+          <div className="flex flex-wrap items-center gap-1 bg-slate-100 p-1.5 rounded-2xl border border-slate-200 self-start lg:self-auto">
             <button
+              type="button"
               onClick={() => setViewMode('table')}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-black transition-all cursor-pointer ${
+              className={`min-h-[40px] flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-black transition-all cursor-pointer whitespace-nowrap ${
                 viewMode === 'table' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
@@ -926,8 +960,9 @@ export default function OrdersManager({
             </button>
 
             <button
+              type="button"
               onClick={() => setViewMode('kanban')}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-black transition-all cursor-pointer ${
+              className={`min-h-[40px] flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-black transition-all cursor-pointer whitespace-nowrap ${
                 viewMode === 'kanban' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
@@ -936,8 +971,9 @@ export default function OrdersManager({
             </button>
 
             <button
+              type="button"
               onClick={() => setViewMode('timeline')}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-black transition-all cursor-pointer ${
+              className={`min-h-[40px] flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-black transition-all cursor-pointer whitespace-nowrap ${
                 viewMode === 'timeline' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
@@ -948,14 +984,14 @@ export default function OrdersManager({
         </div>
 
         {/* Dropdown Filters */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 pt-3 border-t border-slate-100 text-xs">
+        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3 pt-3 border-t border-slate-100 text-xs">
           {/* Status Filter */}
-          <div>
+          <div className="min-w-0">
             <label className="block text-[10px] font-black text-slate-500 mb-1">حالة الطلبية:</label>
             <select
               value={statusFilter}
               onChange={(e) => setStatusFilter(e.target.value)}
-              className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl font-bold text-slate-800 focus:outline-hidden focus:border-emerald-600"
+              className="min-h-[40px] w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl font-bold text-slate-800 focus:outline-hidden focus:border-emerald-600"
             >
               <option value="all">كل الحالات ({orders.length})</option>
               <option value="in_progress">قيد التجهيز</option>
@@ -968,27 +1004,27 @@ export default function OrdersManager({
           </div>
 
           {/* Branch Filter */}
-          <div>
+          <div className="min-w-0">
             <label className="block text-[10px] font-black text-slate-500 mb-1">الفرع المستهدف:</label>
             <select
               value={branchFilter}
               onChange={(e) => setBranchFilter(e.target.value)}
-              className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl font-bold text-slate-800 focus:outline-hidden focus:border-emerald-600"
+              className="min-h-[40px] w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl font-bold text-slate-800 focus:outline-hidden focus:border-emerald-600"
             >
               <option value="all">كافة الفروع</option>
-              {branches.map(b => (
+              {uniqueBranches.map(b => (
                 <option key={b} value={b}>{b}</option>
               ))}
             </select>
           </div>
 
           {/* Type Filter */}
-          <div>
+          <div className="min-w-0">
             <label className="block text-[10px] font-black text-slate-500 mb-1">نوع الطلبية:</label>
             <select
               value={typeFilter}
               onChange={(e) => setTypeFilter(e.target.value)}
-              className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl font-bold text-slate-800 focus:outline-hidden focus:border-emerald-600"
+              className="min-h-[40px] w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl font-bold text-slate-800 focus:outline-hidden focus:border-emerald-600"
             >
               <option value="all">كافة الأنواع</option>
               <option value="purchase">مشتريات وتوريد</option>
@@ -999,12 +1035,12 @@ export default function OrdersManager({
           </div>
 
           {/* Priority Filter */}
-          <div>
+          <div className="min-w-0">
             <label className="block text-[10px] font-black text-slate-500 mb-1">الأولوية:</label>
             <select
               value={priorityFilter}
               onChange={(e) => setPriorityFilter(e.target.value)}
-              className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl font-bold text-slate-800 focus:outline-hidden focus:border-emerald-600"
+              className="min-h-[40px] w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl font-bold text-slate-800 focus:outline-hidden focus:border-emerald-600"
             >
               <option value="all">كل الأولويات</option>
               <option value="urgent">عاجل جداً 🔥</option>
@@ -1015,12 +1051,12 @@ export default function OrdersManager({
           </div>
 
           {/* Schedule Window Filter */}
-          <div>
+          <div className="min-w-0">
             <label className="block text-[10px] font-black text-slate-500 mb-1">نافذة الموعد:</label>
             <select
               value={timeFilter}
               onChange={(e) => setTimeFilter(e.target.value as any)}
-              className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl font-bold text-slate-800 focus:outline-hidden focus:border-emerald-600"
+              className="min-h-[40px] w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl font-bold text-slate-800 focus:outline-hidden focus:border-emerald-600"
             >
               <option value="all">كافة المواعيد</option>
               <option value="today">تستحق اليوم</option>
@@ -1029,6 +1065,22 @@ export default function OrdersManager({
             </select>
           </div>
         </div>
+
+        {/* Active Filter Indicator & Quick Reset */}
+        {hasActiveFilters && (
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100 text-xs">
+            <span className="font-bold text-amber-800 bg-amber-50 px-3 py-1 rounded-xl border border-amber-200">
+              عرض <span className="bidi-ltr font-black">{filteredOrders.length}</span> من أصل <span className="bidi-ltr font-black">{orders.length}</span> طلبية (تصفية نشطة)
+            </span>
+            <button
+              type="button"
+              onClick={resetAllFilters}
+              className="min-h-[40px] px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-black cursor-pointer"
+            >
+              إعادة ضبط الفلاتر
+            </button>
+          </div>
+        )}
       </div>
 
       {/* ========================================================================= */}
@@ -1039,9 +1091,11 @@ export default function OrdersManager({
           {/* Printable Header (Visible on print) */}
           <div className="hidden print:block mb-4">
             <PrintHeader
+              profile={companyProfile}
               documentTitleAr="جدول أوامر الشراء ومواعيد استحقاق التوريد"
               documentTitleEn="PURCHASE & SUPPLY ORDERS SCHEDULE"
-              date={new Date().toISOString().split('T')[0]}
+              date={getKuwaitTodayISO()}
+              approvalStatus="draft"
               extraMeta={[
                 { label: 'إجمالي الطلبيات', value: `${filteredOrders.length} طلبية` },
                 { label: 'إجمالي القيمة', value: `${formatKWD(stats.totalAmount)} د.ك` },
@@ -1054,16 +1108,16 @@ export default function OrdersManager({
           <div className="overflow-x-auto">
             <table className="w-full text-right text-xs">
               <thead>
-                <tr className="bg-slate-900 text-white font-black text-[11px] border-b border-slate-800">
-                  <th className="py-4 px-4">رقم الطلبية</th>
+                <tr className="bg-slate-900 text-white font-black text-[11px] border-b border-slate-800 sticky top-0">
+                  <th className="py-4 px-4 whitespace-nowrap">رقم الطلبية</th>
                   <th className="py-4 px-4">عنوان وبيان الطلبية</th>
                   <th className="py-4 px-4">المورد / العميل</th>
                   <th className="py-4 px-4">الفرع والمسؤول</th>
-                  <th className="py-4 px-4 text-center">تاريخ الطلب</th>
-                  <th className="py-4 px-4 text-center">موعد الاستحقاق</th>
-                  <th className="py-4 px-4 text-left">المبلغ (د.ك)</th>
-                  <th className="py-4 px-4 text-center">حالة التسليم</th>
-                  <th className="py-4 px-4 text-center no-print">الإجراءات</th>
+                  <th className="py-4 px-4 text-center whitespace-nowrap">تاريخ الطلب</th>
+                  <th className="py-4 px-4 text-center whitespace-nowrap">موعد الاستحقاق</th>
+                  <th className="py-4 px-4 text-left whitespace-nowrap">المبلغ (د.ك)</th>
+                  <th className="py-4 px-4 text-center whitespace-nowrap">حالة التسليم</th>
+                  <th className="py-4 px-4 text-center no-print whitespace-nowrap">الإجراءات</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -1071,7 +1125,30 @@ export default function OrdersManager({
                   <tr>
                     <td colSpan={9} className="py-12 text-center text-slate-400">
                       <Package size={36} className="mx-auto mb-2 opacity-40" />
-                      <p className="font-bold text-sm">لا توجد طلبيات مطابقة لمعايير البحث والتصفية</p>
+                      {orders.length === 0 ? (
+                        <div className="space-y-3">
+                          <p className="font-bold text-sm text-slate-600">لا توجد طلبيات مسجلة في النظام بعد</p>
+                          <button
+                            type="button"
+                            onClick={handleOpenCreateModal}
+                            className="min-h-[40px] px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black cursor-pointer inline-flex items-center gap-1.5"
+                          >
+                            <Plus size={15} />
+                            <span>إضافة أول طلبية</span>
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                          <p className="font-bold text-sm text-slate-600">لا توجد طلبيات مطابقة لمعايير البحث والتصفية</p>
+                          <button
+                            type="button"
+                            onClick={resetAllFilters}
+                            className="min-h-[40px] px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-black cursor-pointer"
+                          >
+                            إعادة ضبط الفلاتر
+                          </button>
+                        </div>
+                      )}
                     </td>
                   </tr>
                 ) : (
@@ -1125,12 +1202,12 @@ export default function OrdersManager({
 
                         {/* Order Date */}
                         <td className="py-3.5 px-4 text-center font-mono text-slate-600">
-                          {order.orderDate}
+                          <span className="bidi-ltr">{order.orderDate}</span>
                         </td>
 
                         {/* Delivery Due Date & Countdown Badge */}
                         <td className="py-3.5 px-4 text-center">
-                          <span className="font-mono font-black text-slate-900 block">{order.deliveryDueDate}</span>
+                          <span className="font-mono font-black text-slate-900 block bidi-ltr">{order.deliveryDueDate}</span>
                           <span className={`inline-block mt-1 px-2 py-0.5 rounded-md text-[10px] font-black ${
                             dueInfo.tone === 'delayed'
                               ? 'bg-rose-100 text-rose-800 font-black'
@@ -1148,7 +1225,7 @@ export default function OrdersManager({
 
                         {/* Amount & Paid Status */}
                         <td className="py-3.5 px-4 text-left font-mono">
-                          <span className="font-black text-slate-900 text-sm">{formatKWD(order.amount)}</span>
+                          <span className="font-black text-slate-900 text-sm bidi-ltr">{formatKWD(order.amount)}</span>
                           <span className={`block text-[10px] font-bold mt-0.5 ${
                             order.paymentStatus === 'paid' ? 'text-emerald-600' : order.paymentStatus === 'partial' ? 'text-amber-600' : 'text-slate-400'
                           }`}>
@@ -1163,38 +1240,42 @@ export default function OrdersManager({
 
                         {/* Action Buttons */}
                         <td className="py-3.5 px-4 text-center no-print">
-                          <div className="flex items-center justify-center gap-1.5">
-                            {/* Print Order Voucher */}
+                          <div className="flex items-center justify-center gap-1">
                             <button
+                              type="button"
                               onClick={() => setPrintingOrder(order)}
-                              className="p-1.5 text-emerald-600 hover:text-emerald-800 hover:bg-emerald-50 rounded-lg transition-colors cursor-pointer"
-                              title="طباعة أمر الشراء / فاتورة الاستلام المعتمدة"
+                              aria-label={`طباعة أمر الشراء ${order.orderNumber}`}
+                              className="min-h-[40px] min-w-[40px] flex items-center justify-center text-emerald-600 hover:text-emerald-800 hover:bg-emerald-50 rounded-lg transition-colors cursor-pointer"
+                              title="طباعة أمر الشراء / فاتورة الاستلام"
                             >
                               <Printer size={15} />
                             </button>
 
-                            {/* View Details */}
                             <button
+                              type="button"
                               onClick={() => setSelectedOrderDetails(order)}
-                              className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
+                              aria-label={`عرض تفاصيل الطلبية ${order.orderNumber}`}
+                              className="min-h-[40px] min-w-[40px] flex items-center justify-center text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
                               title="عرض التفاصيل والأصناف"
                             >
                               <Eye size={15} />
                             </button>
 
-                            {/* Edit */}
                             <button
+                              type="button"
                               onClick={() => handleOpenEditModal(order)}
-                              className="p-1.5 text-blue-600 hover:text-blue-800 hover:bg-blue-50 rounded-lg transition-colors cursor-pointer"
+                              aria-label={`تعديل الطلبية ${order.orderNumber}`}
+                              className="min-h-[40px] min-w-[40px] flex items-center justify-center text-blue-600 hover:text-blue-800 hover:bg-blue-50 rounded-lg transition-colors cursor-pointer"
                               title="تعديل بيانات الطلبية"
                             >
                               <Edit size={15} />
                             </button>
 
-                            {/* Delete */}
                             <button
-                              onClick={() => handleDeleteOrder(order.id, order.title)}
-                              className="p-1.5 text-rose-500 hover:text-rose-700 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
+                              type="button"
+                              onClick={() => setPendingDeleteOrder({ id: order.id, title: order.title })}
+                              aria-label={`حذف الطلبية ${order.orderNumber}`}
+                              className="min-h-[40px] min-w-[40px] flex items-center justify-center text-rose-500 hover:text-rose-700 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
                               title="حذف الطلبية"
                             >
                               <Trash2 size={15} />
@@ -1209,13 +1290,13 @@ export default function OrdersManager({
               <tfoot className="bg-slate-900 text-white font-black text-xs">
                 <tr>
                   <td colSpan={6} className="py-3 px-4 text-left font-sans">
-                    إجمالي جدول التوريدات المعتمد ({filteredOrders.length} طلبية):
+                    إجمالي جدول التوريدات ({filteredOrders.length} طلبية):
                   </td>
                   <td className="py-3 px-4 text-left font-mono text-emerald-400 font-black text-sm">
-                    {formatKWD(filteredOrders.reduce((sum, o) => sum + (o.amount || 0), 0))} د.ك
+                    <span className="bidi-ltr">{formatKWD(toKWD(filteredOrders.reduce((sum, o) => sum + toFils(o.amount || 0), 0)))} د.ك</span>
                   </td>
                   <td colSpan={2} className="py-3 px-4 text-center font-mono">
-                    المسدد: {formatKWD(filteredOrders.reduce((sum, o) => sum + (o.paidAmount || 0), 0))} د.ك
+                    المسدد: <span className="bidi-ltr">{formatKWD(toKWD(filteredOrders.reduce((sum, o) => sum + toFils(o.paidAmount || 0), 0)))} د.ك</span>
                   </td>
                 </tr>
               </tfoot>
@@ -1225,6 +1306,8 @@ export default function OrdersManager({
           {/* Printable Signatures */}
           <div className="hidden print:block p-4">
             <PrintSignatures
+              profile={companyProfile}
+              approvalStatus="draft"
               preparedBy="إدارة التوريدات والمشتريات"
               auditedBy="إدارة الرقابة المخزنية والتدقيق"
               approvedBy="اعتماد المدير المالي العام"
@@ -1241,7 +1324,7 @@ export default function OrdersManager({
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4 no-print">
           {(['pending', 'in_progress', 'shipped', 'delivered'] as OrderStatus[]).map((colStatus) => {
             const colOrders = filteredOrders.filter(o => o.status === colStatus);
-            const colTotal = colOrders.reduce((sum, o) => sum + (o.amount || 0), 0);
+            const colTotal = toKWD(colOrders.reduce((sum, o) => sum + toFils(o.amount || 0), 0));
 
             const colConfig = {
               pending: { title: 'قيد المراجعة والاعتماد', color: 'bg-slate-100 text-slate-800 border-slate-200' },
@@ -1252,12 +1335,12 @@ export default function OrdersManager({
             }[colStatus];
 
             return (
-              <div key={colStatus} className="bg-slate-50/70 p-4 rounded-3xl border border-slate-200 flex flex-col min-h-[500px]">
+              <div key={colStatus} className="bg-slate-50/70 p-4 rounded-3xl border border-slate-200 flex flex-col min-h-[500px] min-w-0">
                 {/* Column Header */}
                 <div className={`p-3.5 rounded-2xl border mb-3 flex items-center justify-between ${colConfig.color}`}>
                   <div>
                     <h3 className="text-xs font-black">{colConfig.title}</h3>
-                    <p className="text-[10px] opacity-80 mt-0.5 font-mono">{formatKWD(colTotal)}</p>
+                    <p className="text-[10px] opacity-80 mt-0.5 font-mono bidi-ltr">{formatKWD(colTotal)} د.ك</p>
                   </div>
                   <span className="px-2 py-0.5 bg-white rounded-full text-xs font-black shadow-2xs font-mono">
                     {colOrders.length}
@@ -1312,8 +1395,9 @@ export default function OrdersManager({
                           {/* Quick Stage Progression Buttons */}
                           <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-1 text-[11px]">
                             <button
+                              type="button"
                               onClick={() => setSelectedOrderDetails(order)}
-                              className="text-slate-600 hover:text-slate-900 font-black cursor-pointer"
+                              className="min-h-[40px] px-2 text-slate-600 hover:text-slate-900 font-black cursor-pointer"
                             >
                               التفاصيل
                             </button>
@@ -1321,24 +1405,27 @@ export default function OrdersManager({
                             <div className="flex items-center gap-1">
                               {colStatus === 'pending' && (
                                 <button
+                                  type="button"
                                   onClick={() => handleQuickStatusChange(order.id, 'in_progress')}
-                                  className="px-2 py-1 bg-blue-600 text-white rounded-lg text-[10px] font-black cursor-pointer hover:bg-blue-700"
+                                  className="min-h-[40px] px-2.5 py-1 bg-blue-600 text-white rounded-lg text-[10px] font-black cursor-pointer hover:bg-blue-700"
                                 >
                                   بدء التجهيز ←
                                 </button>
                               )}
                               {colStatus === 'in_progress' && (
                                 <button
+                                  type="button"
                                   onClick={() => handleQuickStatusChange(order.id, 'shipped')}
-                                  className="px-2 py-1 bg-amber-600 text-white rounded-lg text-[10px] font-black cursor-pointer hover:bg-amber-700"
+                                  className="min-h-[40px] px-2.5 py-1 bg-amber-600 text-white rounded-lg text-[10px] font-black cursor-pointer hover:bg-amber-700"
                                 >
                                   شحن / توصيل ←
                                 </button>
                               )}
                               {colStatus === 'shipped' && (
                                 <button
+                                  type="button"
                                   onClick={() => handleQuickStatusChange(order.id, 'delivered')}
-                                  className="px-2 py-1 bg-emerald-600 text-white rounded-lg text-[10px] font-black cursor-pointer hover:bg-emerald-700"
+                                  className="min-h-[40px] px-2.5 py-1 bg-emerald-600 text-white rounded-lg text-[10px] font-black cursor-pointer hover:bg-emerald-700"
                                 >
                                   تأكيد الاستلام ✅
                                 </button>
@@ -1361,19 +1448,19 @@ export default function OrdersManager({
       {/* ========================================================================= */}
       {viewMode === 'timeline' && (
         <div className="bg-white p-6 sm:p-8 rounded-3xl border border-slate-200 shadow-sm space-y-6 no-print">
-          <div className="flex items-center justify-between border-b border-slate-100 pb-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-4">
             <div>
               <h3 className="text-base font-black text-slate-900">الجدول الزمني للطلبيات حسب مواعيد الاستحقاق والتسليم</h3>
               <p className="text-xs text-slate-500 font-bold mt-0.5">مرتبة تسلسلياً من الأقرب استحقاقاً إلى الأبعد</p>
             </div>
             <span className="px-3 py-1 bg-slate-100 text-slate-700 rounded-xl text-xs font-black">
-              {filteredOrders.length} طلبية في الجدول
+              <span className="bidi-ltr">{filteredOrders.length}</span> طلبية في الجدول
             </span>
           </div>
 
           {/* Timeline Stream */}
           <div className="relative border-r-2 border-slate-200 pr-6 space-y-6 mr-3">
-            {filteredOrders
+            {[...filteredOrders]
               .sort((a, b) => a.deliveryDueDate.localeCompare(b.deliveryDueDate))
               .map((order) => {
                 const dueInfo = getDeliveryStatus(order.deliveryDueDate, order.status);
@@ -1461,6 +1548,13 @@ export default function OrdersManager({
 
             {/* Form Body */}
             <form onSubmit={handleSaveOrder} className="p-6 space-y-5 overflow-y-auto flex-1">
+              {formError && (
+                <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-2xl text-rose-900 text-xs font-bold flex items-center gap-2">
+                  <AlertCircle size={16} className="text-rose-600 shrink-0" />
+                  <span>{formError}</span>
+                </div>
+              )}
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 {/* Order Number */}
                 <div>
@@ -1468,9 +1562,10 @@ export default function OrdersManager({
                   <input
                     type="text"
                     required
+                    dir="ltr"
                     value={formData.orderNumber || ''}
                     onChange={(e) => setFormData({ ...formData, orderNumber: e.target.value })}
-                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-black text-slate-900 font-mono"
+                    className="min-h-[40px] w-full px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-black text-slate-900 font-mono text-left"
                   />
                 </div>
 
@@ -1480,7 +1575,7 @@ export default function OrdersManager({
                   <select
                     value={formData.type || 'purchase'}
                     onChange={(e) => setFormData({ ...formData, type: e.target.value as any })}
-                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-black text-slate-900"
+                    className="min-h-[40px] w-full px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-black text-slate-900"
                   >
                     <option value="purchase">مشتريات وتوريد بضاعة</option>
                     <option value="supply">خامات ومواد أولية</option>
@@ -1498,7 +1593,7 @@ export default function OrdersManager({
                     placeholder="مثال: توريد شحنة زهور هولندية، كراتين شحن مقاس A3..."
                     value={formData.title || ''}
                     onChange={(e) => setFormData({ ...formData, title: e.target.value })}
-                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-900 placeholder:text-slate-400"
+                    className="min-h-[40px] w-full px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-900 placeholder:text-slate-400"
                   />
                 </div>
 
@@ -1511,7 +1606,7 @@ export default function OrdersManager({
                     placeholder="اسم الشركة أو العميل..."
                     value={formData.supplierOrCustomer || ''}
                     onChange={(e) => setFormData({ ...formData, supplierOrCustomer: e.target.value })}
-                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-900"
+                    className="min-h-[40px] w-full px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-900"
                   />
                 </div>
 
@@ -1520,10 +1615,11 @@ export default function OrdersManager({
                   <label className="block text-xs font-black text-slate-700 mb-1">هاتف المندوب / للتواصل:</label>
                   <input
                     type="text"
+                    dir="ltr"
                     placeholder="+965 ..."
                     value={formData.contactPhone || ''}
                     onChange={(e) => setFormData({ ...formData, contactPhone: e.target.value })}
-                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-900 font-mono"
+                    className="min-h-[40px] w-full px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-900 font-mono text-left"
                   />
                 </div>
 
@@ -1531,11 +1627,13 @@ export default function OrdersManager({
                 <div>
                   <label className="block text-xs font-black text-slate-700 mb-1">الفرع المستلم / المعني:</label>
                   <select
-                    value={formData.branch || branches[0]}
+                    value={formData.branch || ''}
                     onChange={(e) => setFormData({ ...formData, branch: e.target.value })}
-                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-black text-slate-900"
+                    required
+                    className="min-h-[40px] w-full px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-black text-slate-900"
                   >
-                    {branches.map(b => (
+                    <option value="">-- اختر الفرع --</option>
+                    {uniqueBranches.map(b => (
                       <option key={b} value={b}>{b}</option>
                     ))}
                   </select>
@@ -1547,10 +1645,10 @@ export default function OrdersManager({
                   <select
                     value={formData.assignedEmployee || ''}
                     onChange={(e) => setFormData({ ...formData, assignedEmployee: e.target.value })}
-                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-black text-slate-900"
+                    className="min-h-[40px] w-full px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-black text-slate-900"
                   >
                     <option value="">-- اختياري --</option>
-                    {employees.map(emp => (
+                    {uniqueEmployees.map(emp => (
                       <option key={emp} value={emp}>{emp}</option>
                     ))}
                   </select>
@@ -1561,10 +1659,11 @@ export default function OrdersManager({
                   <label className="block text-xs font-black text-slate-700 mb-1">تاريخ الطلب / الإصدار:</label>
                   <input
                     type="date"
+                    dir="ltr"
                     required
                     value={formData.orderDate || ''}
                     onChange={(e) => setFormData({ ...formData, orderDate: e.target.value })}
-                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-black text-slate-900 font-mono"
+                    className="min-h-[40px] w-full px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-black text-slate-900 font-mono"
                   />
                 </div>
 
@@ -1573,10 +1672,11 @@ export default function OrdersManager({
                   <label className="block text-xs font-black text-slate-700 mb-1">موعد الاستحقاق والتسليم المتوقع 📅:</label>
                   <input
                     type="date"
+                    dir="ltr"
                     required
                     value={formData.deliveryDueDate || ''}
                     onChange={(e) => setFormData({ ...formData, deliveryDueDate: e.target.value })}
-                    className="w-full px-3.5 py-2.5 bg-emerald-50/50 border border-emerald-300 rounded-xl text-xs font-black text-emerald-950 font-mono"
+                    className="min-h-[40px] w-full px-3.5 py-2 bg-emerald-50/50 border border-emerald-300 rounded-xl text-xs font-black text-emerald-950 font-mono"
                   />
                 </div>
 
@@ -1586,7 +1686,7 @@ export default function OrdersManager({
                   <select
                     value={formData.priority || 'normal'}
                     onChange={(e) => setFormData({ ...formData, priority: e.target.value as any })}
-                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-black text-slate-900"
+                    className="min-h-[40px] w-full px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-black text-slate-900"
                   >
                     <option value="urgent">عاجل جداً 🔥</option>
                     <option value="high">مرتفع ⚡</option>
@@ -1601,7 +1701,7 @@ export default function OrdersManager({
                   <select
                     value={formData.status || 'in_progress'}
                     onChange={(e) => setFormData({ ...formData, status: e.target.value as any })}
-                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-black text-slate-900"
+                    className="min-h-[40px] w-full px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-black text-slate-900"
                   >
                     <option value="pending">قيد المراجعة والاعتماد</option>
                     <option value="in_progress">قيد التجهيز والتنفيذ</option>
@@ -1622,7 +1722,7 @@ export default function OrdersManager({
                   <button
                     type="button"
                     onClick={handleAddItemRow}
-                    className="px-2.5 py-1 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-lg text-xs font-black hover:bg-emerald-100 cursor-pointer"
+                    className="min-h-[40px] px-3 py-1 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-lg text-xs font-black hover:bg-emerald-100 cursor-pointer"
                   >
                     + إضافة صنف
                   </button>
@@ -1637,17 +1737,18 @@ export default function OrdersManager({
                           placeholder="اسم الصنف / البند..."
                           value={item.name}
                           onChange={(e) => handleItemChange(idx, 'name', e.target.value)}
-                          className="w-full px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-bold"
+                          className="min-h-[38px] w-full px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-bold"
                         />
                       </div>
                       <div className="col-span-2">
                         <input
                           type="number"
+                          dir="ltr"
                           placeholder="الكمية"
                           min="1"
                           value={item.quantity}
                           onChange={(e) => handleItemChange(idx, 'quantity', e.target.value)}
-                          className="w-full px-2 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-bold text-center font-mono"
+                          className="min-h-[38px] w-full px-2 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-bold text-center font-mono"
                         />
                       </div>
                       <div className="col-span-2">
@@ -1656,24 +1757,26 @@ export default function OrdersManager({
                           placeholder="الوحدة"
                           value={item.unit}
                           onChange={(e) => handleItemChange(idx, 'unit', e.target.value)}
-                          className="w-full px-2 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-bold text-center"
+                          className="min-h-[38px] w-full px-2 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-bold text-center"
                         />
                       </div>
                       <div className="col-span-2">
                         <input
                           type="number"
+                          dir="ltr"
                           step="0.001"
                           placeholder="السعر"
                           value={item.unitPrice || ''}
                           onChange={(e) => handleItemChange(idx, 'unitPrice', e.target.value)}
-                          className="w-full px-2 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-bold text-left font-mono"
+                          className="min-h-[38px] w-full px-2 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-bold text-left font-mono"
                         />
                       </div>
                       <div className="col-span-1 text-center">
                         <button
                           type="button"
                           onClick={() => handleRemoveItemRow(idx)}
-                          className="p-1 text-slate-400 hover:text-rose-600 rounded cursor-pointer"
+                          aria-label="حذف الصنف"
+                          className="min-h-[38px] min-w-[32px] flex items-center justify-center text-slate-400 hover:text-rose-600 rounded cursor-pointer"
                         >
                           <Trash2 size={13} />
                         </button>
@@ -1689,11 +1792,13 @@ export default function OrdersManager({
                   <label className="block text-[11px] font-black text-slate-700 mb-1">المبلغ الإجمالي (د.ك):</label>
                   <input
                     type="number"
+                    dir="ltr"
                     step="0.001"
+                    min="0"
                     required
                     value={formData.amount || ''}
                     onChange={(e) => setFormData({ ...formData, amount: parseFloat(e.target.value) || 0 })}
-                    className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-black font-mono text-emerald-800"
+                    className="min-h-[40px] w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-black font-mono text-emerald-800 text-left"
                   />
                 </div>
 
@@ -1701,10 +1806,12 @@ export default function OrdersManager({
                   <label className="block text-[11px] font-black text-slate-700 mb-1">المبلغ المدفوع (د.ك):</label>
                   <input
                     type="number"
+                    dir="ltr"
                     step="0.001"
+                    min="0"
                     value={formData.paidAmount || ''}
                     onChange={(e) => setFormData({ ...formData, paidAmount: parseFloat(e.target.value) || 0 })}
-                    className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-black font-mono text-blue-800"
+                    className="min-h-[40px] w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-black font-mono text-blue-800 text-left"
                   />
                 </div>
 
@@ -1713,7 +1820,7 @@ export default function OrdersManager({
                   <select
                     value={formData.paymentStatus || 'unpaid'}
                     onChange={(e) => setFormData({ ...formData, paymentStatus: e.target.value as any })}
-                    className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-black text-slate-800"
+                    className="min-h-[40px] w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-black text-slate-800"
                   >
                     <option value="unpaid">آجل / غير مدفوع</option>
                     <option value="partial">دفعة مقدمة / جزئي</option>
@@ -1739,13 +1846,13 @@ export default function OrdersManager({
                 <button
                   type="button"
                   onClick={() => setIsFormModalOpen(false)}
-                  className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-black cursor-pointer"
+                  className="min-h-[40px] px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-black cursor-pointer"
                 >
                   إلغاء
                 </button>
                 <button
                   type="submit"
-                  className="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black shadow-md shadow-emerald-600/20 cursor-pointer"
+                  className="min-h-[40px] px-6 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black shadow-md shadow-emerald-600/20 cursor-pointer"
                 >
                   {editingOrder ? 'حفظ التعديلات' : 'إضافة الطلبية'}
                 </button>
@@ -1760,33 +1867,36 @@ export default function OrdersManager({
       {/* ========================================================================= */}
       {selectedOrderDetails && (
         <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-sm z-50 flex items-center justify-center p-4 overflow-y-auto no-print">
-          <div className="bg-white max-w-2xl w-full rounded-3xl shadow-2xl border border-slate-200 overflow-hidden my-8">
-            <div className="p-6 bg-slate-900 text-white flex items-center justify-between">
-              <div>
-                <span className="text-[10px] font-mono font-black text-emerald-400 bg-emerald-950/80 px-2 py-0.5 rounded border border-emerald-800">
+          <div className="bg-white max-w-2xl w-full rounded-3xl shadow-2xl border border-slate-200 overflow-hidden my-8 max-h-[90vh] flex flex-col">
+            <div className="p-6 bg-slate-900 text-white flex items-center justify-between gap-3 shrink-0">
+              <div className="min-w-0">
+                <span className="text-[10px] font-mono font-black text-emerald-400 bg-emerald-950/80 px-2 py-0.5 rounded border border-emerald-800 bidi-ltr">
                   {selectedOrderDetails.orderNumber}
                 </span>
-                <h3 className="text-base font-black mt-1">{selectedOrderDetails.title}</h3>
+                <h3 className="text-base font-black mt-1 break-words">{selectedOrderDetails.title}</h3>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 shrink-0">
                 <button
+                  type="button"
                   onClick={() => setPrintingOrder(selectedOrderDetails)}
-                  className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-black transition-colors flex items-center gap-1.5 cursor-pointer shadow-xs"
+                  className="min-h-[40px] px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-black transition-colors flex items-center gap-1.5 cursor-pointer shadow-xs"
                   title="طباعة أمر الشراء / الاستلام"
                 >
                   <Printer size={14} />
                   <span>طباعة أمر الشراء</span>
                 </button>
                 <button
+                  type="button"
                   onClick={() => setSelectedOrderDetails(null)}
-                  className="p-2 text-slate-400 hover:text-white rounded-xl hover:bg-slate-800"
+                  aria-label="إغلاق تفاصيل الطلبية"
+                  className="min-h-[40px] min-w-[40px] flex items-center justify-center text-slate-400 hover:text-white rounded-xl hover:bg-slate-800 cursor-pointer"
                 >
                   <X size={20} />
                 </button>
               </div>
             </div>
 
-            <div className="p-6 space-y-5 text-xs">
+            <div className="p-6 space-y-5 text-xs overflow-y-auto flex-1">
               {/* Key Meta Details */}
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 bg-slate-50 p-4 rounded-2xl border border-slate-200">
                 <div>
@@ -1803,11 +1913,11 @@ export default function OrdersManager({
                 </div>
                 <div>
                   <span className="text-[10px] font-black text-slate-400">تاريخ الطلب:</span>
-                  <p className="font-mono font-bold text-slate-800 mt-0.5">{selectedOrderDetails.orderDate}</p>
+                  <p className="font-mono font-bold text-slate-800 mt-0.5 bidi-ltr">{selectedOrderDetails.orderDate}</p>
                 </div>
                 <div>
                   <span className="text-[10px] font-black text-slate-400">موعد الاستحقاق:</span>
-                  <p className="font-mono font-black text-rose-700 mt-0.5">{selectedOrderDetails.deliveryDueDate}</p>
+                  <p className="font-mono font-black text-rose-700 mt-0.5 bidi-ltr">{selectedOrderDetails.deliveryDueDate}</p>
                 </div>
                 <div>
                   <span className="text-[10px] font-black text-slate-400">الحالة الحالية:</span>
@@ -1818,7 +1928,7 @@ export default function OrdersManager({
               {/* Items List */}
               <div>
                 <h4 className="font-black text-slate-900 mb-2">قائمة البنود والأصناف:</h4>
-                <div className="border border-slate-200 rounded-2xl overflow-hidden">
+                <div className="border border-slate-200 rounded-2xl overflow-x-auto">
                   <table className="w-full text-right">
                     <thead className="bg-slate-100 text-[10px] font-black text-slate-600 border-b border-slate-200">
                       <tr>
@@ -1832,9 +1942,9 @@ export default function OrdersManager({
                       {(selectedOrderDetails.items || []).map((it, idx) => (
                         <tr key={idx} className="hover:bg-slate-50">
                           <td className="p-2.5 font-sans font-bold text-slate-800">{it.name}</td>
-                          <td className="p-2.5 text-center">{it.quantity} {it.unit}</td>
-                          <td className="p-2.5 text-left">{it.unitPrice.toFixed(3)}</td>
-                          <td className="p-2.5 text-left font-black text-slate-900">{it.totalPrice.toFixed(3)}</td>
+                          <td className="p-2.5 text-center"><span className="bidi-ltr">{it.quantity}</span> {it.unit}</td>
+                          <td className="p-2.5 text-left bidi-ltr">{formatKWD(it.unitPrice)}</td>
+                          <td className="p-2.5 text-left font-black text-slate-900 bidi-ltr">{formatKWD(it.totalPrice)}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -1843,19 +1953,19 @@ export default function OrdersManager({
               </div>
 
               {/* Financial Breakdown */}
-              <div className="flex items-center justify-between bg-emerald-50 p-4 rounded-2xl border border-emerald-200">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-emerald-50 p-4 rounded-2xl border border-emerald-200">
                 <div>
                   <span className="text-[10px] font-black text-emerald-800">إجمالي قيمة الطلبية:</span>
-                  <p className="text-base font-black font-mono text-emerald-950">{formatKWD(selectedOrderDetails.amount)}</p>
+                  <p className="text-base font-black font-mono text-emerald-950 bidi-ltr">{formatKWD(selectedOrderDetails.amount)} د.ك</p>
                 </div>
                 <div>
                   <span className="text-[10px] font-black text-emerald-800">المدفوع:</span>
-                  <p className="text-base font-black font-mono text-emerald-950">{formatKWD(selectedOrderDetails.paidAmount)}</p>
+                  <p className="text-base font-black font-mono text-emerald-950 bidi-ltr">{formatKWD(selectedOrderDetails.paidAmount)} د.ك</p>
                 </div>
                 <div>
                   <span className="text-[10px] font-black text-emerald-800">المتبقي:</span>
-                  <p className="text-base font-black font-mono text-rose-700">
-                    {formatKWD(selectedOrderDetails.amount - selectedOrderDetails.paidAmount)}
+                  <p className="text-base font-black font-mono text-rose-700 bidi-ltr">
+                    {formatKWD(toKWD(Math.max(0, toFils(selectedOrderDetails.amount) - toFils(selectedOrderDetails.paidAmount))))} د.ك
                   </p>
                 </div>
               </div>
@@ -1871,27 +1981,65 @@ export default function OrdersManager({
               {/* Quick Status Update Bar */}
               <div className="pt-3 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[11px] font-black text-slate-600">تحديث مرحلة الطلبية:</span>
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <button
+                    type="button"
                     onClick={() => handleQuickStatusChange(selectedOrderDetails.id, 'in_progress')}
-                    className="px-2.5 py-1.5 bg-blue-50 text-blue-700 hover:bg-blue-100 rounded-xl font-black transition-colors"
+                    className="min-h-[40px] px-3 py-1.5 bg-blue-50 text-blue-700 hover:bg-blue-100 rounded-xl font-black transition-colors cursor-pointer"
                   >
                     قيد التجهيز
                   </button>
                   <button
+                    type="button"
                     onClick={() => handleQuickStatusChange(selectedOrderDetails.id, 'shipped')}
-                    className="px-2.5 py-1.5 bg-amber-50 text-amber-700 hover:bg-amber-100 rounded-xl font-black transition-colors"
+                    className="min-h-[40px] px-3 py-1.5 bg-amber-50 text-amber-700 hover:bg-amber-100 rounded-xl font-black transition-colors cursor-pointer"
                   >
                     في الطريق
                   </button>
                   <button
+                    type="button"
                     onClick={() => handleQuickStatusChange(selectedOrderDetails.id, 'delivered')}
-                    className="px-3 py-1.5 bg-emerald-600 text-white hover:bg-emerald-700 rounded-xl font-black transition-colors shadow-xs"
+                    className="min-h-[40px] px-3 py-1.5 bg-emerald-600 text-white hover:bg-emerald-700 rounded-xl font-black transition-colors shadow-xs cursor-pointer"
                   >
                     تم الاستلام ✅
                   </button>
                 </div>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL 3: GUARDED DELETE CONFIRMATION MODAL */}
+      {pendingDeleteOrder && (
+        <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-sm z-50 flex items-center justify-center p-4 no-print">
+          <div className="bg-white max-w-md w-full rounded-3xl shadow-2xl border border-rose-200 p-6 space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="p-2.5 bg-rose-100 text-rose-700 rounded-xl shrink-0">
+                <Trash2 size={20} />
+              </div>
+              <div>
+                <h3 className="text-sm font-black text-slate-900">تأكيد حذف الطلبية</h3>
+                <p className="text-xs text-slate-600 font-bold mt-1">
+                  هل أنت متأكد من حذف الطلبية &quot;{pendingDeleteOrder.title}&quot; من السجل؟
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setPendingDeleteOrder(null)}
+                className="min-h-[40px] px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-black cursor-pointer"
+              >
+                إلغاء
+              </button>
+              <button
+                type="button"
+                onClick={confirmDeleteOrder}
+                className="min-h-[40px] px-5 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-black cursor-pointer"
+              >
+                تأكيد الحذف
+              </button>
             </div>
           </div>
         </div>

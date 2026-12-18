@@ -91,9 +91,11 @@ export class SafeStorage {
       return true;
     } catch (error) {
       console.error(`[DataIntegrity Error] فشل حفظ البيانات للمفتاح "${key}":`, error);
-      // في حالة امتلاء الذاكرة LocalStorage Quota Exceeded
       if (error instanceof DOMException && (error.code === 22 || error.name === 'QuotaExceededError')) {
-        alert('تنبيه: المساحة المتاحة للتخزين المحلي متخمة. يرجى تصدير نسخة احتياطية وتنظيف البيانات القديمة.');
+        console.warn('تنبيه: المساحة المتاحة للتخزين المحلي متخمة. يرجى تصدير نسخة احتياطية وتنظيف البيانات القديمة.');
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('kwd-storage-quota-warning'));
+        }
       }
       return false;
     }
@@ -275,30 +277,8 @@ export interface DoubleConfirmationOptions {
  * دالة إجراء تأكيد ثنائي لمنع الحذف النهائي العشوائي للبيانات والبنود
  */
 export async function confirmHardDelete(options: DoubleConfirmationOptions = {}): Promise<boolean> {
-  const {
-    title = 'تأكيد الحذف النهائي',
-    itemName = 'هذا العنصر',
-    requireTypedWord = false,
-    wordToType = 'حذف'
-  } = options;
-
-  // المرحلة الأولى من التأكيد
-  const step1 = window.confirm(`⚠️ ${title}\n\nهل أنت متأكد تماماً من رغبتك في حذف (${itemName}) نهائياً؟\nهذا الإجراء غير قابل للاسترداد!`);
-  if (!step1) return false;
-
-  // المرحلة الثانية من التأكيد
-  if (requireTypedWord) {
-    const userInput = window.prompt(`🔒 تأكيد ثنائي للأمان:\n\nيرجى كتابة كلمة "${wordToType}" في الصندوق أدناه لإتمام عملية الحذف النهائي:`);
-    if (userInput !== wordToType) {
-      alert('❌ تم إلغاء عملية الحذف: كلمة التأكيد غير مطابقة.');
-      return false;
-    }
-  } else {
-    const step2 = window.confirm(`🛑 تأكيد إضافي لأمان البيانات:\n\nتأكيد أخير: اضغط (موافق) للتأكيد النهائي أو (إلغاء) للتراجع.`);
-    if (!step2) return false;
-  }
-
-  return true;
+  console.warn('[confirmHardDelete] Direct browser prompt/confirm is disabled; handle confirmation in React modal state.', options);
+  return false;
 }
 
 // ==========================================

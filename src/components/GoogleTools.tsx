@@ -34,348 +34,10 @@ import { gasService } from '../services/gasService';
 import { EmployeeBalance } from '../types';
 import { parseReportRow } from '../utils/format';
 import { GOOGLE_APPS_SCRIPT_FULL_CODE } from '../utils/googleAppsScriptCode';
+import { formatKWD } from '../utils/format';
+import { getKuwaitTodayISO, getKuwaitYear, formatKuwaitDateTime } from '../utils/kuwaitTime';
 
 const SAFE_GAS_CODE = GOOGLE_APPS_SCRIPT_FULL_CODE;
-const OLD_UNUSED_CODE = `/**
- * ============================================================================
- * KWD FINANCE PRO - GOOGLE APPS SCRIPT (الكود المحدث والآمن 100%)
- * ============================================================================
- * تم تطوير هذا السكريبت ليعمل بأمان تام دون حذف البيانات المسجلة حالياً
- * ودون إتلاف أو تغيير أي صفوف أو أعمدة سابقة في ملف إكسيل / جوجل شيت.
- */
-
-function doGet(e) {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
-  var sheets = ss.getSheets();
-  var ignoreSheets = ['Balances', 'Settings', 'Sheet1', 'الرئيسية', 'عمليات', 'employee', 'البيانات', 'Dashboard', 'Sheet2', 'Sheet3', 'Users'];
-  
-  var balances = [];
-  
-  for (var i = 0; i < sheets.length; i++) {
-    var sheetName = sheets[i].getName().trim();
-    if (ignoreSheets.indexOf(sheetName) === -1) {
-      var lastRow = sheets[i].getLastRow();
-      var balance = 0;
-      if (lastRow > 1) {
-        var data = sheets[i].getRange(2, 1, lastRow - 1, Math.max(7, sheets[i].getLastColumn())).getValues();
-        var incomeSum = 0;
-        var expenseSum = 0;
-        for (var r = 0; r < data.length; r++) {
-          var type = String(data[r][1] || '').trim();
-          var amt = parseFloat(data[r][3]) || 0;
-          if (type === 'إيراد' || type === 'Income' || type === 'تغذية عهدة' || type === 'رصيد إفتتاحي') {
-            incomeSum += amt;
-          } else if (type === 'مصروف' || type === 'Expense' || type === 'صرف عهدة' || type === 'سداد مشتريات آجلة ومستحقات (تسوية التزامات)') {
-            expenseSum += amt;
-          }
-        }
-        balance = incomeSum - expenseSum;
-      }
-      balances.push([sheetName, balance]);
-    }
-  }
-  
-  return ContentService.createTextOutput(JSON.stringify(balances))
-    .setMimeType(ContentService.MimeType.JSON);
-}
-
-function doPost(e) {
-  var lock = LockService.getScriptLock();
-  try {
-    lock.waitLock(10000);
-  } catch (err) {
-    return respondJSON({ success: false, error: "السيرفر مشغول، يرجى إعادة المحاولة" });
-  }
-
-  try {
-    var requestData = JSON.parse(e.postData.contents);
-    var action = requestData.action || 'add';
-    var ss = SpreadsheetApp.getActiveSpreadsheet();
-    
-    // الحصول على الشيت الرئيسي بأمان دون حذف البيانات المسجلة
-    var mainSheet = ss.getSheetByName('البيانات') || ss.getSheetByName('Sheet1') || ss.getSheets()[0];
-    if (!mainSheet) {
-      mainSheet = ss.insertSheet('البيانات');
-      mainSheet.appendRow(['الرقم التعريفى', 'التاريخ', 'النوع', 'البند والتصنيف', 'الموظف / الصندوق', 'المبلغ (د.ك)', 'الملاحظات والبيان', 'الفرع']);
-    }
-
-    if (action === 'add') {
-      var item = requestData.data || {};
-      var id = item.id || Date.now();
-      var date = item.date || new Date().toISOString().split('T')[0];
-      var type = item.type === 'Income' ? 'إيراد' : 'مصروف';
-      var category = item.category || 'عام';
-      var employee = item.employee || 'إدارة';
-      var amount = parseFloat(item.amount) || 0;
-      var description = item.description || '';
-      var branch = item.branch || 'الفرع الرئيسي';
-
-      // إلحاق الحركة بالصف الأخير للشيت الرئيسي لحفظ البيانات المسجلة مسبقاً دون إتلاف
-      mainSheet.appendRow([id, date, type, category, employee, amount, description, branch]);
-
-      // إلحاق الحركة بشرائح الموظفين دون حذف البيانات الحالية
-      if (employee && employee !== 'إدارة') {
-        var empSheet = ss.getSheetByName(employee);
-        if (!empSheet) {
-          empSheet = ss.insertSheet(employee);
-          empSheet.appendRow(['التاريخ', 'النوع', 'البند والتصنيف', 'المبلغ (د.ك)', 'الفرع', 'الملاحظات والبيان', 'الرصيد التراكمي']);
-        }
-        
-        var lastEmpRow = empSheet.getLastRow();
-        var prevBalance = 0;
-        if (lastEmpRow > 1) {
-          var lastVal = empSheet.getRange(lastEmpRow, 7).getValue();
-          prevBalance = parseFloat(lastVal) || 0;
-        }
-        var newBalance = (type === 'إيراد' || type === 'Income') ? (prevBalance + amount) : (prevBalance - amount);
-        empSheet.appendRow([date, type, category, amount, branch, description, newBalance]);
-      }
-
-      return respondJSON({ success: true, id: id });
-    }
-    
-    else if (action === 'report') {
-      var filters = requestData.filters || {};
-      var lastRow = mainSheet.getLastRow();
-      var rows = [];
-      var totalIncome = 0;
-      var totalExpense = 0;
-
-      if (lastRow > 1) {
-        var values = mainSheet.getRange(2, 1, lastRow - 1, Math.max(8, mainSheet.getLastColumn())).getValues();
-        for (var i = 0; i < values.length; i++) {
-          var r = values[i];
-          var rId = r[0];
-          var rDate = '';
-          if (r[1] instanceof Date) {
-            rDate = Utilities.formatDate(r[1], Session.getScriptTimeZone() || 'GMT', 'yyyy-MM-dd');
-          } else if (typeof r[1] === 'number' && r[1] > 1000) {
-            var epoch = new Date(Date.UTC(1899, 11, 30) + Math.floor(r[1]) * 86400000);
-            rDate = Utilities.formatDate(epoch, 'GMT', 'yyyy-MM-dd');
-          } else {
-            rDate = String(r[1] || '').split('T')[0];
-          }
-          var rType = String(r[2] || '');
-          var rCat = String(r[3] || '');
-          var rEmp = String(r[4] || '');
-          var rAmt = parseFloat(r[5]) || 0;
-          var rDesc = String(r[6] || '');
-          var rBranch = String(r[7] || '');
-
-          if (filters.startDate && rDate < filters.startDate) continue;
-          if (filters.endDate && rDate > filters.endDate) continue;
-          if (filters.employee && rEmp !== filters.employee) continue;
-          if (filters.branch && rBranch !== filters.branch) continue;
-          if (filters.type && rType !== (filters.type === 'Income' ? 'إيراد' : 'مصروف')) continue;
-          if (filters.category && rCat !== filters.category) continue;
-          if (filters.search) {
-            var searchLower = String(filters.search).toLowerCase();
-            var rowText = (rDesc + ' ' + rCat + ' ' + rEmp + ' ' + rBranch).toLowerCase();
-            if (rowText.indexOf(searchLower) === -1) continue;
-          }
-
-          if (rType === 'إيراد' || rType === 'Income') {
-            totalIncome += rAmt;
-          } else {
-            totalExpense += rAmt;
-          }
-
-          rows.push({
-            id: rId,
-            date: rDate,
-            type: (rType === 'إيراد' || rType === 'Income') ? 'Income' : 'Expense',
-            category: rCat,
-            employee: rEmp,
-            amount: rAmt,
-            description: rDesc,
-            branch: rBranch,
-            rowIndex: i + 2
-          });
-        }
-      }
-
-      return respondJSON({
-        rows: rows,
-        summary: {
-          totalIncome: totalIncome,
-          totalExpense: totalExpense,
-          netProfit: totalIncome - totalExpense
-        }
-      });
-    }
-
-    else if (action === 'addEmployee') {
-      var empName = String(requestData.name || '').trim();
-      if (!empName) return respondJSON({ success: false, error: "اسم الموظف مطلوب" });
-      
-      var existingSheet = ss.getSheetByName(empName);
-      if (!existingSheet) {
-        var newSheet = ss.insertSheet(empName);
-        newSheet.appendRow(['التاريخ', 'النوع', 'البند والتصنيف', 'المبلغ (د.ك)', 'الفرع', 'الملاحظات والبيان', 'الرصيد التراكمي']);
-      }
-      return respondJSON({ success: true });
-    }
-
-    else if (action === 'update') {
-      var targetId = requestData.id || requestData.rowId || requestData.rowIndex || (requestData.data && (requestData.data.id || requestData.data.rowId || requestData.data.rowIndex));
-      var newData = requestData.data || {};
-      var lastRow = mainSheet.getLastRow();
-      
-      if (lastRow > 1) {
-        var values = mainSheet.getRange(2, 1, lastRow - 1, Math.max(8, mainSheet.getLastColumn())).getValues();
-        var found = false;
-
-        function updateRowAt(rIdx) {
-          var typeStr = (newData.type === 'Income' || newData.type === 'إيراد') ? 'إيراد' : 'مصروف';
-          if (newData.date) mainSheet.getRange(rIdx, 2).setValue(newData.date);
-          mainSheet.getRange(rIdx, 3).setValue(typeStr);
-          if (newData.category) mainSheet.getRange(rIdx, 4).setValue(newData.category);
-          if (newData.employee) mainSheet.getRange(rIdx, 5).setValue(newData.employee);
-          if (newData.amount !== undefined) mainSheet.getRange(rIdx, 6).setValue(parseFloat(newData.amount) || 0);
-          if (newData.description !== undefined) mainSheet.getRange(rIdx, 7).setValue(newData.description);
-          if (newData.branch) mainSheet.getRange(rIdx, 8).setValue(newData.branch);
-        }
-
-        // 1. Search by ID in Column 1
-        for (var i = 0; i < values.length; i++) {
-          var col1Val = String(values[i][0] || '').trim();
-          if (col1Val && col1Val === String(targetId).trim()) {
-            updateRowAt(i + 2);
-            found = true;
-            break;
-          }
-        }
-
-        // 2. Search by Row Index number
-        if (!found) {
-          var rowNum = parseInt(targetId);
-          if (!isNaN(rowNum) && rowNum >= 2 && rowNum <= lastRow) {
-            updateRowAt(rowNum);
-            found = true;
-          }
-        }
-
-        // 3. Search by content match (Date + Amount + Employee)
-        if (!found) {
-          for (var i = 0; i < values.length; i++) {
-            var rDate = String(values[i][1] || '').split('T')[0];
-            var rEmp = String(values[i][4] || '').trim();
-            var rAmt = parseFloat(values[i][5]) || 0;
-            if (rDate === String(newData.date || '') &&
-                (!newData.employee || rEmp === String(newData.employee).trim()) &&
-                Math.abs(rAmt - (parseFloat(newData.amount) || 0)) < 0.001) {
-              updateRowAt(i + 2);
-              found = true;
-              break;
-            }
-          }
-        }
-
-        if (found) {
-          return respondJSON({ success: true });
-        }
-      }
-      return respondJSON({ success: false, error: "لم يتم العثور على الحركة المالية للتعديل في الشيت" });
-    }
-
-    else if (action === 'delete') {
-      var targetId = requestData.id || requestData.rowId || requestData.rowIndex || (requestData.data && requestData.data.id);
-      var lastRow = mainSheet.getLastRow();
-      if (lastRow > 1) {
-        var values = mainSheet.getRange(2, 1, lastRow - 1, Math.max(8, mainSheet.getLastColumn())).getValues();
-        var deleted = false;
-        
-        for (var i = 0; i < values.length; i++) {
-          if (String(values[i][0] || '').trim() === String(targetId).trim()) {
-            mainSheet.deleteRow(i + 2);
-            deleted = true;
-            break;
-          }
-        }
-
-        if (!deleted) {
-          var rowNum = parseInt(targetId);
-          if (!isNaN(rowNum) && rowNum >= 2 && rowNum <= lastRow) {
-            mainSheet.deleteRow(rowNum);
-            deleted = true;
-          }
-        }
-      }
-      return respondJSON({ success: true });
-    }
-
-    else if (action === 'archiveFiscalYear') {
-      var yearStr = String(requestData.year || '').trim();
-      if (!yearStr) return respondJSON({ success: false, error: "يرجى تحديد السنة المالية للأرشفة" });
-
-      var archiveSheetName = 'أرشيف_' + yearStr;
-      var archiveSheet = ss.getSheetByName(archiveSheetName);
-      if (!archiveSheet) {
-        archiveSheet = ss.insertSheet(archiveSheetName);
-        archiveSheet.appendRow(['الرقم التعريفى', 'التاريخ', 'النوع', 'البند والتصنيف', 'الموظف / الصندوق', 'المبلغ (د.ك)', 'الملاحظات والبيان', 'الفرع']);
-        archiveSheet.getRange("A1:H1").setFontWeight("bold").setBackground("#D5E8D4");
-      }
-
-      var lastRow = mainSheet.getLastRow();
-      var movedCount = 0;
-
-      if (lastRow > 1) {
-        var values = mainSheet.getRange(2, 1, lastRow - 1, Math.max(8, mainSheet.getLastColumn())).getValues();
-        var rowsToKeep = [];
-
-        for (var i = 0; i < values.length; i++) {
-          var r = values[i];
-          var rDate = String(r[1] || '').split('T')[0];
-          var rowYear = rDate ? rDate.substring(0, 4) : '';
-          var rCat = String(r[3] || '');
-          var rDesc = String(r[6] || '');
-
-          var isTargetYear = (rowYear === yearStr);
-          var isSettled = /مسدد|سداد|خالص|مكتمل/i.test(rCat + ' ' + rDesc) || (!/مستحق|آجل|اجل|دين/i.test(rCat + ' ' + rDesc));
-
-          var shouldArchive = isTargetYear;
-          if (requestData.onlyCompleted) {
-            shouldArchive = isTargetYear && isSettled;
-          }
-
-          if (shouldArchive) {
-            archiveSheet.appendRow(r);
-            movedCount++;
-          } else {
-            rowsToKeep.push(r);
-          }
-        }
-
-        if (movedCount > 0) {
-          mainSheet.clearContents();
-          mainSheet.appendRow(['الرقم التعريفى', 'التاريخ', 'النوع', 'البند والتصنيف', 'الموظف / الصندوق', 'المبلغ (د.ك)', 'الملاحظات والبيان', 'الفرع']);
-          if (rowsToKeep.length > 0) {
-            mainSheet.getRange(2, 1, rowsToKeep.length, 8).setValues(rowsToKeep);
-          }
-        }
-      }
-
-      return respondJSON({
-        success: true,
-        movedCount: movedCount,
-        archiveSheetName: archiveSheetName,
-        message: "تم بنجاح أرشفة " + movedCount + " حركة مالية لسنة " + yearStr + " إلى جدول " + archiveSheetName
-      });
-    }
-
-    return respondJSON({ success: false, error: "إجراء غير معروف" });
-
-  } catch (err) {
-    return respondJSON({ success: false, error: err.toString() });
-  } finally {
-    lock.releaseLock();
-  }
-}
-
-function respondJSON(obj) {
-  return ContentService.createTextOutput(JSON.stringify(obj))
-    .setMimeType(ContentService.MimeType.JSON);
-}`;
 
 interface GoogleToolsProps {
   balances: EmployeeBalance[];
@@ -397,28 +59,34 @@ export default function GoogleTools({ balances, onRefresh }: GoogleToolsProps) {
   const [calendarFilterEmployee, setCalendarFilterEmployee] = useState<string>('All');
   const [syncedEventIds, setSyncedEventIds] = useState<string[]>([]);
 
-  // Fiscal Year Archiving states
-  const [archiveYear, setArchiveYear] = useState<string>((new Date().getFullYear() - 1).toString());
+  // Fiscal Year Archiving states (no hardcoded 2023/2024 demo rows)
+  const [archiveYear, setArchiveYear] = useState<string>(String(getKuwaitYear() - 1));
   const [onlyCompleted, setOnlyCompleted] = useState<boolean>(true);
   const [archiveLoading, setArchiveLoading] = useState<boolean>(false);
   const [archiveResult, setArchiveResult] = useState<{ success: boolean; message: string; movedCount?: number; archiveSheetName?: string } | null>(null);
-  const [archiveLogs, setArchiveLogs] = useState<Array<{ year: string; date: string; count: number; sheet: string; status: string }>>([
-    { year: '2023', date: '2024-01-02', count: 184, sheet: 'أرشيف_2023', status: 'مكتمل بنجاح' },
-    { year: '2024', date: '2025-01-03', count: 312, sheet: 'أرشيف_2024', status: 'مكتمل بنجاح' }
-  ]);
+  const [archiveLogs, setArchiveLogs] = useState<Array<{ year: string; date: string; count: number; sheet: string; status: string }>>([]);
+
+  // Reusable In-App Confirmation Modal state (replaces window.confirm)
+  const [confirmDialog, setConfirmDialog] = useState<{
+    title: string;
+    message: string;
+    confirmLabel: string;
+    danger?: boolean;
+    onConfirm: () => Promise<void> | void;
+  } | null>(null);
 
   // Google Sheets states
   const [spreadsheets, setSpreadsheets] = useState<any[]>([]);
   const [selectedSheetId, setSelectedSheetId] = useState<string>('');
   const [sheetLoading, setSheetLoading] = useState(false);
-  const [newSheetTitle, setNewSheetTitle] = useState('تقرير العهد والسيولة KWD - ' + new Date().toLocaleDateString('ar-KW'));
+  const [newSheetTitle, setNewSheetTitle] = useState(`تقرير العهد والسيولة KWD - ${getKuwaitTodayISO()}`);
 
   // Google Drive states
   const [driveFiles, setDriveFiles] = useState<any[]>([]);
   const [driveLoading, setDriveLoading] = useState(false);
 
   // Google Docs states
-  const [docTitle, setDocTitle] = useState('تقرير تصفية عهدة رسمي - ' + new Date().toLocaleDateString('ar-KW'));
+  const [docTitle, setDocTitle] = useState(`تقرير تصفية عهدة رسمي - ${getKuwaitTodayISO()}`);
   const [selectedEmployeeForDoc, setSelectedEmployeeForDoc] = useState<string>('');
   const [docText, setDocText] = useState('');
   const [docLoading, setDocLoading] = useState(false);
@@ -433,12 +101,9 @@ export default function GoogleTools({ balances, onRefresh }: GoogleToolsProps) {
   const [newTaskNotes, setNewTaskNotes] = useState('');
   const [newTaskDue, setNewTaskDue] = useState('');
 
-  // Google Chat states
-  const [chatSpaces, setChatSpaces] = useState<any[]>([]);
-  const [selectedSpace, setSelectedSpace] = useState<string>('');
+  // Google Chat Draft & Copy states (no simulated delivery)
   const [chatMessage, setChatMessage] = useState('');
-  const [chatLoading, setChatLoading] = useState(false);
-  const [chatSuccessMessage, setChatSuccessMessage] = useState('');
+  const [chatCopied, setChatCopied] = useState(false);
 
   // Set default employee for Doc Report
   useEffect(() => {
@@ -447,23 +112,22 @@ export default function GoogleTools({ balances, onRefresh }: GoogleToolsProps) {
     }
   }, [balances, selectedEmployeeForDoc]);
 
-  // Handle Fiscal Year Archiving
-  const handleArchiveFiscalYear = async () => {
-    if (!archiveYear) return;
-
-    const confirmMsg = `هل أنت متأكد من بدء أرشفة السنة المالية (${archiveYear})؟\n\n` +
-      `سيتم نقل ${onlyCompleted ? 'العمليات الخالصة والمنتهية' : 'جميع المعاملات'} لهذه السنة من جداول البيانات النشطة إلى شيت أرشيفي باسم [أرشيف_${archiveYear}] في Google Sheets لتسريع أداء التطبيق والاستعلامات.`;
-
-    if (!window.confirm(confirmMsg)) {
-      return;
+  const handleApiError = (err: any, fallbackMessage: string) => {
+    if (!workspaceService.hasActiveToken()) {
+      setIsConnected(false);
     }
+    setStatus({ type: 'error', message: err?.message || fallbackMessage });
+  };
 
+  // Handle Fiscal Year Archiving with React confirmation modal
+  const executeArchiveFiscalYear = async () => {
+    if (!archiveYear) return;
     setArchiveLoading(true);
     setArchiveResult(null);
 
     try {
       const res = await gasService.archiveFiscalYear(archiveYear, onlyCompleted);
-      
+
       if (res.success) {
         const count = res.movedCount !== undefined ? res.movedCount : 0;
         const sheetName = res.archiveSheetName || `أرشيف_${archiveYear}`;
@@ -476,12 +140,11 @@ export default function GoogleTools({ balances, onRefresh }: GoogleToolsProps) {
           archiveSheetName: sheetName
         });
 
-        // Add or update entry in history logs
         setArchiveLogs(prev => [
           {
             year: archiveYear,
-            date: new Date().toISOString().split('T')[0],
-            count: count,
+            date: getKuwaitTodayISO(),
+            count,
             sheet: sheetName,
             status: 'مكتمل بنجاح'
           },
@@ -517,14 +180,24 @@ export default function GoogleTools({ balances, onRefresh }: GoogleToolsProps) {
     }
   };
 
+  const handleArchiveFiscalYear = () => {
+    if (!archiveYear) return;
+    setConfirmDialog({
+      title: `تأكيد أرشفة السنة المالية (${archiveYear})`,
+      message: `سيتم نقل ${onlyCompleted ? 'العمليات الخالصة والمنتهية' : 'جميع المعاملات'} لهذه السنة من جداول البيانات النشطة إلى شيت أرشيفي باسم [أرشيف_${archiveYear}] في Google Sheets دون حذف أي سجل تاريخي.`,
+      confirmLabel: 'بدء الأرشفة الآن',
+      onConfirm: executeArchiveFiscalYear
+    });
+  };
+
   // Handle Google OAuth Connection
   const handleConnect = async () => {
     setLoading(true);
     setStatus(null);
     try {
       await workspaceService.connectGoogle(auth);
-      setIsConnected(true);
-      setStatus({ type: 'success', message: 'تم الاتصال بحساب Google بنجاح وتفعيل جميع الخدمات السحابية!' });
+      setIsConnected(workspaceService.hasActiveToken());
+      setStatus({ type: 'success', message: 'تم الاتصال بحساب Google بنجاح وتفعيل الصلاحيات المصغرة (Sheets, Drive, Docs, Tasks, Calendar)!' });
       loadAllServicesData();
     } catch (err: any) {
       console.error(err);
@@ -536,8 +209,11 @@ export default function GoogleTools({ balances, onRefresh }: GoogleToolsProps) {
 
   // Load relevant data for connected APIs
   const loadAllServicesData = async () => {
-    if (!workspaceService.hasActiveToken()) return;
-    
+    if (!workspaceService.hasActiveToken()) {
+      setIsConnected(false);
+      return;
+    }
+
     // Sheets
     setSheetLoading(true);
     try {
@@ -546,8 +222,11 @@ export default function GoogleTools({ balances, onRefresh }: GoogleToolsProps) {
       if (sheets.length > 0) {
         setSelectedSheetId(sheets[0].id);
       }
-    } catch (e) {
+    } catch (e: any) {
       console.error('Sheets load failed', e);
+      if (!workspaceService.hasActiveToken()) {
+        setIsConnected(false);
+      }
     } finally {
       setSheetLoading(false);
     }
@@ -578,17 +257,6 @@ export default function GoogleTools({ balances, onRefresh }: GoogleToolsProps) {
     } finally {
       setTasksLoading(false);
     }
-
-    // Chat
-    try {
-      const spaces = await workspaceService.listChatSpaces();
-      setChatSpaces(spaces);
-      if (spaces.length > 0) {
-        setSelectedSpace(spaces[0].name);
-      }
-    } catch (e) {
-      console.error('Chat load failed', e);
-    }
   };
 
   useEffect(() => {
@@ -604,8 +272,8 @@ export default function GoogleTools({ balances, onRefresh }: GoogleToolsProps) {
     try {
       const taskItems = await workspaceService.listTasks(listId);
       setTasks(taskItems);
-    } catch (e) {
-      console.error('Tasks fetch failed', e);
+    } catch (e: any) {
+      handleApiError(e, 'تعذر جلب قائمة المهام من Google Tasks.');
     } finally {
       setTasksLoading(false);
     }
@@ -619,43 +287,34 @@ export default function GoogleTools({ balances, onRefresh }: GoogleToolsProps) {
     try {
       const newSheet = await workspaceService.createSpreadsheet(newSheetTitle);
       setStatus({ type: 'success', message: `تم إنشاء جدول البيانات الجديد بنجاح: ${newSheet.properties.title}` });
-      setNewSheetTitle('تقرير العهد والسيولة KWD - ' + new Date().toLocaleDateString('ar-KW'));
-      
-      // Refresh list
+      setNewSheetTitle(`تقرير العهد والسيولة KWD - ${getKuwaitTodayISO()}`);
+
       const sheets = await workspaceService.listSpreadsheets();
       setSpreadsheets(sheets);
       setSelectedSheetId(newSheet.spreadsheetId);
     } catch (err: any) {
-      setStatus({ type: 'error', message: err.message || 'فشل إنشاء جدول البيانات' });
+      handleApiError(err, 'فشل إنشاء جدول البيانات');
     } finally {
       setSheetLoading(false);
     }
   };
 
   // SHEETS: Export balances to selected sheet
-  const handleExportToSheet = async () => {
-    if (!selectedSheetId) {
-      setStatus({ type: 'error', message: 'يرجى تحديد جدول بيانات أولاً' });
-      return;
-    }
-
-    const confirmed = window.confirm('هل تريد تصدير بيانات العهد الحالية إلى جدول بيانات Google المحدد؟ سيتم إضافة صفوف جديدة ببيانات الموظفين والسيولة.');
-    if (!confirmed) return;
-
+  const executeExportToSheet = async () => {
+    if (!selectedSheetId) return;
     setSheetLoading(true);
     setStatus(null);
     try {
-      const dateStr = new Date().toLocaleString('ar-KW');
-      // Format headers and rows
+      const dateStr = formatKuwaitDateTime();
+      const todayIso = getKuwaitTodayISO();
       const headers = ['تاريخ التصدير', 'اسم الموظف', 'الرصيد المتبقي (KWD)', 'آخر تحديث'];
       const rows = balances.map(b => [
         dateStr,
         b.name,
-        b.balance,
-        new Date().toLocaleDateString('ar-KW')
+        formatKWD(b.balance),
+        todayIso
       ]);
 
-      // Check if we need to write headers first
       const existingValues = await workspaceService.getSheetValues(selectedSheetId, 'Sheet1!A1:D1');
       const dataToAppend: any[][] = [];
       if (existingValues.length === 0) {
@@ -666,10 +325,23 @@ export default function GoogleTools({ balances, onRefresh }: GoogleToolsProps) {
       await workspaceService.appendRowToSheet(selectedSheetId, 'Sheet1', dataToAppend);
       setStatus({ type: 'success', message: 'تم تصدير وتحويل بيانات العهد بنجاح لجدول البيانات وجوجل شيت!' });
     } catch (err: any) {
-      setStatus({ type: 'error', message: err.message || 'فشل تصدير البيانات إلى شيت' });
+      handleApiError(err, 'فشل تصدير البيانات إلى شيت');
     } finally {
       setSheetLoading(false);
     }
+  };
+
+  const handleExportToSheet = () => {
+    if (!selectedSheetId) {
+      setStatus({ type: 'error', message: 'يرجى تحديد جدول بيانات أولاً' });
+      return;
+    }
+    setConfirmDialog({
+      title: 'تأكيد التصدير إلى Google Sheets',
+      message: 'هل تريد تصدير بيانات العهد الحالية إلى جدول بيانات Google المحدد؟ سيتم إضافة صفوف جديدة ببيانات الموظفين والسيولة دون المساس بالسجلات السابقة.',
+      confirmLabel: 'تصدير البيانات الآن',
+      onConfirm: executeExportToSheet
+    });
   };
 
   // DRIVE: Upload JSON Report
@@ -677,46 +349,51 @@ export default function GoogleTools({ balances, onRefresh }: GoogleToolsProps) {
     setDriveLoading(true);
     setStatus(null);
     try {
-      const fileName = `KWD_Finance_Export_${Date.now()}.json`;
+      const fileName = `KWD_Finance_Export_${getKuwaitTodayISO()}_${Date.now()}.json`;
       const content = JSON.stringify({
         exportedAt: new Date().toISOString(),
+        exportedAtKuwait: formatKuwaitDateTime(),
         total_employees: balances.length,
-        total_balance: balances.reduce((acc, b) => acc + b.balance, 0),
+        total_balance: Number(balances.reduce((acc, b) => acc + b.balance, 0).toFixed(3)),
         employees: balances
       }, null, 2);
 
       await workspaceService.uploadFileToDrive(fileName, content, 'application/json');
       setStatus({ type: 'success', message: `تم رفع ملف تقرير البيانات بنجاح لـ Google Drive باسم: ${fileName}` });
-      
-      // Refresh files
+
       const files = await workspaceService.listDriveFiles();
       setDriveFiles(files);
     } catch (err: any) {
-      setStatus({ type: 'error', message: err.message || 'فشل رفع الملف لـ Drive' });
+      handleApiError(err, 'فشل رفع الملف لـ Drive');
     } finally {
       setDriveLoading(false);
     }
   };
 
-  // DRIVE: Delete File
-  const handleDeleteFile = async (id: string, name: string) => {
-    const confirmed = window.confirm(`هل أنت متأكد من حذف الملف "${name}" من Google Drive نهائياً؟`);
-    if (!confirmed) return;
-
+  // DRIVE: Delete File with React confirmation modal
+  const executeDeleteFile = async (id: string) => {
     setDriveLoading(true);
     setStatus(null);
     try {
       await workspaceService.deleteDriveFile(id);
       setStatus({ type: 'success', message: 'تم حذف الملف بنجاح من حساب Google Drive الخاص بك' });
-      
-      // Refresh list
       const files = await workspaceService.listDriveFiles();
       setDriveFiles(files);
     } catch (err: any) {
-      setStatus({ type: 'error', message: err.message || 'فشل حذف الملف' });
+      handleApiError(err, 'فشل حذف الملف');
     } finally {
       setDriveLoading(false);
     }
+  };
+
+  const handleDeleteFile = (id: string, name: string) => {
+    setConfirmDialog({
+      title: 'تأكيد حذف ملف من Google Drive',
+      message: `هل أنت متأكد من حذف الملف "${name}" من Google Drive؟ (يمكن نقله أو مراجعته من سلة المحذوفات في Drive).`,
+      confirmLabel: 'حذف الملف',
+      danger: true,
+      onConfirm: () => executeDeleteFile(id)
+    });
   };
 
   // DOCS: Create Official Doc Report
@@ -727,14 +404,14 @@ export default function GoogleTools({ balances, onRefresh }: GoogleToolsProps) {
     setCreatedDocUrl('');
     try {
       const employee = balances.find(b => b.name === selectedEmployeeForDoc);
-      const summaryText = employee 
-        ? `كشف تصفية العهد المالية الرسمي للموظف: ${employee.name}\n` +
+      const summaryText = employee
+        ? `كشف تصفية العهد المالية للموظف: ${employee.name}\n` +
           `==========================================\n` +
-          `تاريخ التقرير: ${new Date().toLocaleDateString('ar-KW')}\n\n` +
+          `تاريخ التقرير: ${getKuwaitTodayISO()}\n\n` +
           `تفاصيل العهد والسيولة بالدينار الكويتي (KWD):\n` +
-          `- الرصيد الحالي المتبقي: ${employee.balance} KWD\n\n` +
+          `- الرصيد الحالي المتبقي: ${formatKWD(employee.balance)} د.ك\n\n` +
           `ملاحظة التدقيق المالي:\n` +
-          `${docText || 'تمت مطابقة الكشوفات والفواتير المرفقة وتبين صحة الأرصدة والسيولة المتبقية.'}\n\n` +
+          `${docText || 'تمت مراجعة الأرصدة وفق القيود المسجلة وتنتظر الاعتماد النهائي.'}\n\n` +
           `توقيع الإدارة المالية:\n` +
           `---------------------\n\n` +
           `توقيع الموظف المستلم للعهدة:\n` +
@@ -742,15 +419,15 @@ export default function GoogleTools({ balances, onRefresh }: GoogleToolsProps) {
         : `تقرير عهد جميع الموظفين بالتطبيق\n` +
           `==========================================\n` +
           `إجمالي عدد الموظفين: ${balances.length}\n` +
-          `إجمالي الأرصدة الكلية: ${balances.reduce((acc, b) => acc + b.balance, 0)} KWD\n` +
-          `ملاحظات: ${docText || 'تم إنشاء هذا الملف تلقائياً بواسطة نظام KWD Finance Pro.'}`;
+          `إجمالي الأرصدة الكلية: ${formatKWD(balances.reduce((acc, b) => acc + b.balance, 0))} د.ك\n` +
+          `ملاحظات: ${docText || 'تم إنشاء هذا المستند عبر النظام المالي.'}`;
 
       const doc = await workspaceService.createDocReport(docTitle, summaryText);
       const docUrl = `https://docs.google.com/document/d/${doc.documentId}/edit`;
       setCreatedDocUrl(docUrl);
       setStatus({ type: 'success', message: 'تم إنشاء مستند تصفية العهد والمطابقة المالية بنجاح في Google Docs!' });
     } catch (err: any) {
-      setStatus({ type: 'error', message: err.message || 'فشل إنشاء مستند Docs' });
+      handleApiError(err, 'فشل إنشاء مستند Docs');
     } finally {
       setDocLoading(false);
     }
@@ -774,12 +451,11 @@ export default function GoogleTools({ balances, onRefresh }: GoogleToolsProps) {
       setNewTaskNotes('');
       setNewTaskDue('');
       setStatus({ type: 'success', message: 'تمت إضافة وإرسال المهمة الجديدة إلى Google Tasks بنجاح!' });
-      
-      // Refresh tasks
+
       const taskItems = await workspaceService.listTasks(selectedTaskListId);
       setTasks(taskItems);
     } catch (err: any) {
-      setStatus({ type: 'error', message: err.message || 'فشل إرسال المهمة لـ Google Tasks' });
+      handleApiError(err, 'فشل إرسال المهمة لـ Google Tasks');
     } finally {
       setTasksLoading(false);
     }
@@ -793,37 +469,23 @@ export default function GoogleTools({ balances, onRefresh }: GoogleToolsProps) {
     try {
       await workspaceService.completeGoogleTask(selectedTaskListId, taskId);
       setStatus({ type: 'success', message: 'تم تحديث حالة المهمة وإنجازها على Google Tasks' });
-      
-      // Refresh tasks
+
       const taskItems = await workspaceService.listTasks(selectedTaskListId);
       setTasks(taskItems);
     } catch (err: any) {
-      setStatus({ type: 'error', message: err.message || 'فشل تصفية المهمة' });
+      handleApiError(err, 'فشل تصفية المهمة');
     } finally {
       setTasksLoading(false);
     }
   };
 
-  // CHAT: Send Alerts to Space
-  const handleSendChatMessage = async (e: React.FormEvent) => {
+  // CHAT DRAFT: Copy alert message cleanly (no fake API delivery)
+  const handleCopyChatAlert = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!chatMessage.trim() || !selectedSpace) return;
-
-    setChatLoading(true);
-    setChatSuccessMessage('');
-    try {
-      const response = await workspaceService.postMessageToChatSpace(selectedSpace, chatMessage);
-      setChatMessage('');
-      if (response.simulated) {
-        setChatSuccessMessage('تمت محاكاة إرسال التنبيه المالي بنجاح! (نظراً لقيود صلاحيات مساحات الشركة الداخلية)');
-      } else {
-        setChatSuccessMessage('تم إرسال إشعار التنبيه المالي لمساحة Google Chat بنجاح!');
-      }
-    } catch (err: any) {
-      setStatus({ type: 'error', message: err.message || 'فشل إرسال التنبيه لمساحة المحادثة' });
-    } finally {
-      setChatLoading(false);
-    }
+    if (!chatMessage.trim()) return;
+    navigator.clipboard.writeText(chatMessage);
+    setChatCopied(true);
+    setTimeout(() => setChatCopied(false), 2500);
   };
 
   const fillQuickAlert = (type: string) => {
@@ -831,25 +493,24 @@ export default function GoogleTools({ balances, onRefresh }: GoogleToolsProps) {
 
     if (type === 'general') {
       setChatMessage(
-        `🚨 *إشعار مالي عاجل - KWD Finance Pro*\n` +
-        `تحديث المركز المالي اليومي للعهد والسيولة بالشركة:\n` +
-        `• السيولة الحالية المتبقية في الصناديق: *${totalBalance} KWD*\n` +
-        `تمت المطابقة الآلية لجميع الأرصدة بنجاح.`
+        `🚨 *إشعار مالي - تقرير السيولة اليومي*\n` +
+        `تحديث المركز المالي للعهد والسيولة بتاريخ ${getKuwaitTodayISO()}:\n` +
+        `• السيولة الحالية المتبقية في الصناديق: *${formatKWD(totalBalance)} د.ك*\n` +
+        `• عدد العهد النشطة: ${balances.length}`
       );
     } else if (type === 'warning') {
       const lowBalances = balances.filter(b => b.balance < 50);
       if (lowBalances.length > 0) {
         setChatMessage(
           `⚠️ *تنبيه انخفاض السيولة في عهد الموظفين*\n` +
-          `يوجد موظفين شارف رصيد عهدتهم المتبقي على النفاد (< 50 KWD):\n` +
-          lowBalances.map(b => `- *${b.name}*: الرصيد الحالي *${b.balance} KWD*`).join('\n') +
-          `\n\nيرجى التعجيل بتغذية العهد لعدم توقف الأعمال الميدانية.`
+          `يوجد موظفين شارف رصيد عهدتهم المتبقي على النفاد (< 50.000 د.ك):\n` +
+          lowBalances.map(b => `- *${b.name}*: الرصيد الحالي *${formatKWD(b.balance)} د.ك*`).join('\n') +
+          `\n\nيرجى مراجعة تغذية العهد لضمان استمرار الأعمال.`
         );
       } else {
         setChatMessage(
-          `⚠️ *تقرير عهد الموظفين المالي*\n` +
-          `جميع عهد الموظفين حالياً في النطاق الآمن (> 50 KWD).\n` +
-          `أعلى عهدة متبقية هي لـ: *${balances.reduce((prev, current) => (prev.balance > current.balance) ? prev : current).name}*`
+          `✅ *تقرير عهد الموظفين المالي*\n` +
+          `جميع عهد الموظفين حالياً فوق حد الأمان (50.000 د.ك).`
         );
       }
     }
@@ -859,7 +520,7 @@ export default function GoogleTools({ balances, onRefresh }: GoogleToolsProps) {
   const fetchAccrualsForCalendar = async () => {
     setAccrualsLoading(true);
     try {
-      const reportData = await gasService.getReport({ branch: 'All', startDate: '2020-01-01', endDate: '2030-12-31' });
+      const reportData = await gasService.getReport({ branch: 'All', startDate: '2020-01-01', endDate: '2099-12-31' });
       if (reportData && reportData.rows) {
         const accrualItems: any[] = [];
         reportData.rows.forEach((row: any, idx: number) => {
@@ -878,17 +539,17 @@ export default function GoogleTools({ balances, onRefresh }: GoogleToolsProps) {
 
           if (isAccrual && !isSettlement) {
             let vendorName = 'مورد / جهة دائنة';
-            const vendorMatch = description.match(/مورد:([^\s\-،]+)/) || description.match(/شركة:([^\s\-،]+)/) || description.match(/جهة:([^\s\-،]+)/);
+            const vendorMatch = description.match(/مورد:\s*([^\s\-،\]]+)/) || description.match(/شركة:\s*([^\s\-،\]]+)/) || description.match(/جهة:\s*([^\s\-،\]]+)/);
             if (vendorMatch) vendorName = vendorMatch[1].trim();
 
             let dueDate = date;
-            const dueMatch = description.match(/تاريخ الاستحقاق:([0-9]{4}-[0-9]{2}-[0-9]{2})/) || description.match(/تاريخ:([0-9]{4}-[0-9]{2}-[0-9]{2})/);
+            const dueMatch = description.match(/تاريخ الاستحقاق:\s*([0-9]{4}-[0-9]{2}-[0-9]{2})/) || description.match(/تاريخ:\s*([0-9]{4}-[0-9]{2}-[0-9]{2})/);
             if (dueMatch) dueDate = dueMatch[1];
 
             accrualItems.push({
               id: row.id || `accrual_${idx}`,
-              date: date || new Date().toISOString().split('T')[0],
-              dueDate: dueDate || date || new Date().toISOString().split('T')[0],
+              date: date || getKuwaitTodayISO(),
+              dueDate: dueDate || date || getKuwaitTodayISO(),
               vendorName,
               branch,
               employee,
@@ -900,8 +561,9 @@ export default function GoogleTools({ balances, onRefresh }: GoogleToolsProps) {
         });
         setAccrualObligations(accrualItems);
       }
-    } catch (e) {
+    } catch (e: any) {
       console.error('Error fetching accruals for calendar:', e);
+      setStatus({ type: 'error', message: e?.message || 'تعذر جلب الالتزامات للتقويم.' });
     } finally {
       setAccrualsLoading(false);
     }
@@ -911,7 +573,7 @@ export default function GoogleTools({ balances, onRefresh }: GoogleToolsProps) {
   useEffect(() => {
     if (activeSubTab === 'calendar' && isConnected) {
       fetchAccrualsForCalendar();
-      workspaceService.listCalendarEvents().then(setCalendarEvents).catch(console.error);
+      workspaceService.listCalendarEvents().then(setCalendarEvents).catch(err => handleApiError(err, 'تعذر تحميل أحداث تقويم Google.'));
     }
   }, [activeSubTab, isConnected]);
 
@@ -920,12 +582,12 @@ export default function GoogleTools({ balances, onRefresh }: GoogleToolsProps) {
     setCalendarLoading(true);
     setStatus(null);
     try {
-      const summary = `📌 موعد سداد التزام: ${item.vendorName || item.category} (${item.amount} د.ك)`;
-      const description = 
-        `تذكير بموعد سداد التزام آجل ومستحق مسجل في KWD Finance Pro\n\n` +
+      const summary = `📌 موعد سداد التزام: ${item.vendorName || item.category} (${formatKWD(item.amount)} د.ك)`;
+      const description =
+        `تذكير بموعد سداد التزام آجل ومستحق\n\n` +
         `👤 الموظف المسؤول: ${item.employee}\n` +
         `🏬 المورد / الجهة الدائنة: ${item.vendorName}\n` +
-        `💰 المبلغ المستحق: ${item.amount} د.ك\n` +
+        `💰 المبلغ المستحق: ${formatKWD(item.amount)} د.ك\n` +
         `🏢 الفرع: ${item.branch}\n` +
         `📋 التصنيف والبيان: ${item.description}\n` +
         `📆 تاريخ تسجيل المعاملة: ${item.date}\n` +
@@ -940,47 +602,32 @@ export default function GoogleTools({ balances, onRefresh }: GoogleToolsProps) {
       setSyncedEventIds(prev => [...prev, item.id]);
       setStatus({
         type: 'success',
-        message: `تم إضافة موعد سداد الالتزام للجهة (${item.vendorName}) برسم الموظف المسؤول (${item.employee}) تلقائياً إلى تقويم Google بنجاح! 📅`
+        message: `تم إضافة موعد سداد الالتزام للجهة (${item.vendorName}) برسم الموظف المسؤول (${item.employee}) إلى تقويم Google بنجاح!`
       });
 
       const events = await workspaceService.listCalendarEvents();
       setCalendarEvents(events);
     } catch (err: any) {
-      setStatus({
-        type: 'error',
-        message: err.message || 'فشل إضافة الموعد لتقويم Google. يرجى التأكد من صلاحيات التقويم.'
-      });
+      handleApiError(err, 'فشل إضافة الموعد لتقويم Google. يرجى التأكد من صلاحيات التقويم.');
     } finally {
       setCalendarLoading(false);
     }
   };
 
   // CALENDAR: Bulk sync items to Google Calendar
-  const handleBulkSyncToCalendar = async () => {
-    const itemsToSync = calendarFilterEmployee === 'All' 
-      ? accrualObligations 
-      : accrualObligations.filter(item => item.employee === calendarFilterEmployee);
-
-    if (itemsToSync.length === 0) {
-      setStatus({ type: 'error', message: 'لا توجد التزامات مستحقة مطابقة للفلتر المحدد' });
-      return;
-    }
-
-    const confirmMsg = `هل تريد إضافة (${itemsToSync.length}) موعد سداد التزام مستحق تلقائياً إلى تقويم Google الخاص بالموضف المسؤول (${calendarFilterEmployee === 'All' ? 'كافة الموظفين' : calendarFilterEmployee})؟`;
-    if (!window.confirm(confirmMsg)) return;
-
+  const executeBulkSyncToCalendar = async (itemsToSync: any[]) => {
     setCalendarLoading(true);
     setStatus(null);
     let successCount = 0;
 
     try {
       for (const item of itemsToSync) {
-        const summary = `📌 موعد سداد التزام: ${item.vendorName || item.category} (${item.amount} د.ك)`;
-        const description = 
-          `تذكير بموعد سداد التزام آجل ومستحق مسجل في KWD Finance Pro\n\n` +
+        const summary = `📌 موعد سداد التزام: ${item.vendorName || item.category} (${formatKWD(item.amount)} د.ك)`;
+        const description =
+          `تذكير بموعد سداد التزام آجل ومستحق\n\n` +
           `👤 الموظف المسؤول: ${item.employee}\n` +
           `🏬 المورد / الجهة الدائنة: ${item.vendorName}\n` +
-          `💰 المبلغ المستحق: ${item.amount} د.ك\n` +
+          `💰 المبلغ المستحق: ${formatKWD(item.amount)} د.ك\n` +
           `🏢 الفرع: ${item.branch}\n` +
           `📋 التصنيف والبيان: ${item.description}\n` +
           `📆 تاريخ تسجيل المعاملة: ${item.date}\n` +
@@ -1003,54 +650,69 @@ export default function GoogleTools({ balances, onRefresh }: GoogleToolsProps) {
       const events = await workspaceService.listCalendarEvents();
       setCalendarEvents(events);
     } catch (err: any) {
-      setStatus({
-        type: 'error',
-        message: `تم إضافة (${successCount}) موعد وتوقف بسبب: ${err.message || 'خطأ في الربط'}`
-      });
+      handleApiError(err, `تم إضافة (${successCount}) موعد وتوقف بسبب خطأ في الاتصال`);
     } finally {
       setCalendarLoading(false);
     }
   };
 
+  const handleBulkSyncToCalendar = () => {
+    const itemsToSync = calendarFilterEmployee === 'All'
+      ? accrualObligations
+      : accrualObligations.filter(item => item.employee === calendarFilterEmployee);
+
+    if (itemsToSync.length === 0) {
+      setStatus({ type: 'error', message: 'لا توجد التزامات مستحقة مطابقة للفلتر المحدد' });
+      return;
+    }
+
+    setConfirmDialog({
+      title: 'تأكيد مزامنة المواعيد مع Google Calendar',
+      message: `هل تريد إضافة (${itemsToSync.length}) موعد سداد التزام مستحق إلى تقويم Google الخاص بالمستخدم المتصل (${calendarFilterEmployee === 'All' ? 'كافة الموظفين' : calendarFilterEmployee})؟`,
+      confirmLabel: 'مزامنة المواعيد الآن',
+      onConfirm: () => executeBulkSyncToCalendar(itemsToSync)
+    });
+  };
+
   return (
-    <div className="space-y-8" dir="rtl">
+    <div className="space-y-6 sm:space-y-8 min-w-0 max-w-full" dir="rtl">
       {/* Intro Header */}
-      <div className="bg-gradient-to-r from-emerald-600 to-teal-700 rounded-[2.5rem] p-8 text-white shadow-xl relative overflow-hidden">
+      <div className="bg-gradient-to-r from-emerald-600 to-teal-700 rounded-2xl sm:rounded-3xl p-5 sm:p-8 text-white shadow-xl relative overflow-hidden">
         <div className="absolute top-0 left-0 w-64 h-64 bg-white/5 rounded-full blur-2xl -translate-x-20 -translate-y-20"></div>
-        <div className="relative z-10 flex flex-col md:flex-row items-center justify-between gap-6">
-          <div className="space-y-3 text-center md:text-right">
-            <span className="bg-emerald-500/30 text-emerald-200 text-xs font-black px-4 py-1.5 rounded-full uppercase tracking-wider inline-block">
+        <div className="relative z-10 flex flex-col md:flex-row items-center justify-between gap-5">
+          <div className="space-y-3 text-center md:text-right min-w-0">
+            <span className="bg-emerald-500/30 text-emerald-100 text-xs font-black px-3.5 py-1.5 rounded-xl uppercase tracking-wider inline-block">
               تكامل Google Workspace السحابي
             </span>
-            <h1 className="text-3xl md:text-4xl font-black tracking-tight leading-tight">بوابة Google Workspace الموحدة</h1>
-            <p className="text-emerald-100 text-sm font-medium max-w-xl">
-              قم بربط حسابك لحفظ وتصدير العهد المالية وصرفياتها مباشرة إلى جداول Sheets، ملفات Drive، مستندات Docs، مهام Tasks، وتنبيهات Chat في 1-click وبشكل فوري.
+            <h1 className="fluid-page-title font-black tracking-tight leading-tight">بوابة Google Workspace الموحدة</h1>
+            <p className="text-emerald-100 text-xs sm:text-sm font-medium max-w-xl leading-relaxed">
+              قم بربط حسابك لتصدير العهد المالية ومستندات التسوية إلى Sheets وDrive وDocs وTasks وCalendar بصلاحيات مصغرة ومباشرة.
             </p>
           </div>
-          <div>
+          <div className="shrink-0">
             {!isConnected ? (
               <button
                 onClick={handleConnect}
                 disabled={loading}
-                className="px-8 py-4 bg-white hover:bg-slate-50 text-emerald-800 font-black rounded-2xl transition-all shadow-lg hover:shadow-xl active:scale-95 flex items-center gap-3 text-base shrink-0 border border-transparent hover:border-emerald-100"
+                className="min-h-[44px] px-6 py-3 bg-white hover:bg-slate-50 text-emerald-800 font-black rounded-2xl transition-all shadow-lg active:scale-95 flex items-center gap-3 text-sm sm:text-base shrink-0 border border-transparent hover:border-emerald-100 cursor-pointer whitespace-nowrap"
               >
                 {loading ? (
                   <RefreshCw size={20} className="animate-spin text-emerald-700" />
                 ) : (
                   <img src="https://www.gstatic.com/firebasejs/ui/2.0.0/images/auth/google.svg" className="w-5 h-5" alt="Google" />
                 )}
-                الاتصال وتفعيل خدمات Google
+                <span>الاتصال وتفعيل خدمات Google</span>
               </button>
             ) : (
-              <div className="flex items-center gap-3 bg-emerald-800/40 px-5 py-3 rounded-2xl border border-emerald-500/20 backdrop-blur-sm">
-                <span className="w-3 h-3 bg-emerald-400 rounded-full animate-pulse"></span>
-                <span className="text-xs font-black text-emerald-200">أنت متصل الآن بحساب Google</span>
+              <div className="flex flex-wrap items-center gap-3 bg-emerald-800/40 px-4 py-3 rounded-2xl border border-emerald-500/20 backdrop-blur-sm">
+                <span className="w-3 h-3 bg-emerald-400 rounded-full animate-pulse shrink-0"></span>
+                <span className="text-xs font-black text-emerald-100">تم تفعيل رمز الجلسة المؤقتة (In-Memory)</span>
                 <button
                   onClick={() => {
                     workspaceService.setAccessToken(null);
                     setIsConnected(false);
                   }}
-                  className="text-[10px] text-white/60 hover:text-white underline font-bold"
+                  className="min-h-[36px] px-2 text-xs text-white/80 hover:text-white underline font-bold cursor-pointer"
                 >
                   فصل الاتصال
                 </button>
@@ -1438,36 +1100,42 @@ export default function GoogleTools({ balances, onRefresh }: GoogleToolsProps) {
                       </span>
                     </div>
 
-                    <div className="overflow-hidden border border-slate-100 rounded-2xl bg-white shadow-sm">
-                      <table className="w-full text-right text-xs">
-                        <thead className="bg-slate-50 text-slate-500 font-black border-b border-slate-100 uppercase tracking-wider">
-                          <tr>
-                            <th className="p-4">السنة المالية</th>
-                            <th className="p-4">تاريخ تنفيذ الأرشفة</th>
-                            <th className="p-4">عدد الحركات المؤرشفة</th>
-                            <th className="p-4">اسم جدول الأرشيف</th>
-                            <th className="p-4 text-center">الحالة</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100 font-medium text-slate-700">
-                          {archiveLogs.map((log, index) => (
-                            <tr key={index} className="hover:bg-slate-50/50 transition-colors">
-                              <td className="p-4 font-black text-gray-900 flex items-center gap-2">
-                                <Archive size={14} className="text-amber-600" />
-                                <span>سنة {log.year}</span>
-                              </td>
-                              <td className="p-4 text-slate-500 font-bold">{log.date}</td>
-                              <td className="p-4 font-black text-emerald-700">{log.count} حركة مالية</td>
-                              <td className="p-4 font-mono text-slate-600 text-[11px] font-bold">{log.sheet}</td>
-                              <td className="p-4 text-center">
-                                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-black bg-emerald-100 text-emerald-800">
-                                  <Check size={12} /> {log.status}
-                                </span>
-                              </td>
+                    <div className="overflow-x-auto max-w-full border border-slate-100 rounded-2xl bg-white shadow-sm">
+                      {archiveLogs.length === 0 ? (
+                        <div className="p-8 text-center text-xs font-bold text-slate-400">
+                          لا توجد عمليات أرشفة منفذة خلال هذه الجلسة حتى الآن.
+                        </div>
+                      ) : (
+                        <table className="w-full text-right text-xs sticky-table">
+                          <thead className="bg-slate-50 text-slate-500 font-black border-b border-slate-100 uppercase tracking-wider">
+                            <tr>
+                              <th className="p-4 sticky-th bg-slate-50 whitespace-nowrap">السنة المالية</th>
+                              <th className="p-4 sticky-th bg-slate-50 whitespace-nowrap">تاريخ تنفيذ الأرشفة</th>
+                              <th className="p-4 sticky-th bg-slate-50 whitespace-nowrap">عدد الحركات المؤرشفة</th>
+                              <th className="p-4 sticky-th bg-slate-50 whitespace-nowrap">اسم جدول الأرشيف</th>
+                              <th className="p-4 text-center sticky-th bg-slate-50 whitespace-nowrap">الحالة</th>
                             </tr>
-                          ))}
-                        </tbody>
-                      </table>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 font-medium text-slate-700">
+                            {archiveLogs.map((log, index) => (
+                              <tr key={index} className="hover:bg-slate-50/50 transition-colors">
+                                <td className="p-4 font-black text-gray-900 flex items-center gap-2 whitespace-nowrap">
+                                  <Archive size={14} className="text-amber-600 shrink-0" />
+                                  <span>سنة <span className="bidi-ltr">{log.year}</span></span>
+                                </td>
+                                <td className="p-4 text-slate-500 font-bold whitespace-nowrap"><span className="bidi-ltr">{log.date}</span></td>
+                                <td className="p-4 font-black text-emerald-700 whitespace-nowrap"><span className="bidi-ltr">{log.count}</span> حركة مالية</td>
+                                <td className="p-4 font-mono text-slate-600 text-[11px] font-bold whitespace-nowrap">{log.sheet}</td>
+                                <td className="p-4 text-center whitespace-nowrap">
+                                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-black bg-emerald-100 text-emerald-800">
+                                    <Check size={12} /> {log.status}
+                                  </span>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      )}
                     </div>
                   </div>
                 </motion.div>
@@ -2004,100 +1672,82 @@ export default function GoogleTools({ balances, onRefresh }: GoogleToolsProps) {
                 </motion.div>
               )}
 
-              {/* 5. GOOGLE CHAT */}
+              {/* 5. GOOGLE CHAT NOTICEURS & CLIPBOARD DRAFTS */}
               {activeSubTab === 'chat' && (
                 <motion.div
                   key="chat"
                   initial={{ opacity: 0, x: 20 }}
                   animate={{ opacity: 1, x: 0 }}
                   exit={{ opacity: 0, x: -20 }}
-                  className="bg-white border border-slate-100 rounded-[2.5rem] p-8 md:p-10 shadow-sm space-y-8"
+                  className="bg-white border border-slate-100 rounded-2xl sm:rounded-3xl p-5 sm:p-8 shadow-sm space-y-6"
                 >
-                  <div className="flex items-center justify-between border-b border-gray-100 pb-5">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-gray-100 pb-4">
                     <div>
-                      <h2 className="text-xl font-black text-gray-900">تنبيهات وإشعارات Google Chat</h2>
-                      <p className="text-xs text-gray-500 font-medium font-black">إرسال إشعارات العهد المالية فورياً للشركة وموظفيها</p>
+                      <h2 className="text-xl font-black text-gray-900">صياغة تنبيهات Google Chat</h2>
+                      <p className="text-xs text-gray-500 font-bold mt-1">
+                        تجهيز ونسخ رسائل تقارير السيولة وتنبيهات العهد لإرسالها عبر قنوات الفريق الرسمية
+                      </p>
                     </div>
                   </div>
 
-                  {chatSuccessMessage && (
-                    <div className="p-4 bg-emerald-50 text-emerald-800 border border-emerald-200 rounded-2xl flex items-center gap-3 text-xs font-bold leading-relaxed">
-                      <CheckCircle className="shrink-0 text-emerald-600" size={18} />
-                      <p>{chatSuccessMessage}</p>
-                    </div>
-                  )}
+                  <div className="p-4 bg-amber-50 text-amber-900 border border-amber-200 rounded-2xl flex items-start gap-3 text-xs font-bold leading-relaxed">
+                    <AlertCircle className="shrink-0 text-amber-600 mt-0.5" size={18} />
+                    <p>
+                      الإرسال المباشر عبر واجهة Google Chat API يتطلب تطبيق Bot / Webhook مفعّل من مدير نطاق Google Workspace. لتفادي الإرسال الوهمي، يتم تجهيز النص هنا لنسخه ولصقه مباشرة في القناة المعتمدة.
+                    </p>
+                  </div>
 
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
-                    {/* Alert Form */}
-                    <form onSubmit={handleSendChatMessage} className="space-y-4">
-                      <div className="space-y-1.5">
-                        <label className="text-xs font-black text-gray-500">اختر مساحة المحادثة أو القناة المستهدفة:</label>
-                        <select
-                          value={selectedSpace}
-                          onChange={e => setSelectedSpace(e.target.value)}
-                          className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:border-emerald-500 text-xs font-semibold"
-                        >
-                          {chatSpaces.map(space => (
-                            <option key={space.name} value={space.name}>{space.displayName}</option>
-                          ))}
-                        </select>
-                      </div>
-
-                      {/* Quick fill templates */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                    <form onSubmit={handleCopyChatAlert} className="space-y-4">
                       <div className="space-y-2">
-                        <span className="text-[10px] font-bold text-slate-500">قوالب تعبئة سريعة للتنبيهات المعتمدة:</span>
+                        <span className="text-xs font-bold text-slate-600 block">قوالب تعبئة سريعة للتنبيهات:</span>
                         <div className="flex flex-wrap gap-2">
                           <button
                             type="button"
                             onClick={() => fillQuickAlert('general')}
-                            className="px-3 py-1.5 bg-gray-50 hover:bg-emerald-50 hover:text-emerald-700 text-gray-600 rounded-lg text-[10px] font-black transition-all border border-slate-100"
+                            className="min-h-[40px] px-3 py-1.5 bg-gray-50 hover:bg-emerald-50 hover:text-emerald-700 text-gray-700 rounded-xl text-xs font-black transition-all border border-slate-200 cursor-pointer"
                           >
-                            📝 تقرير الأرصدة اليومي الكلي
+                            تقرير الأرصدة اليومي الكلي
                           </button>
                           <button
                             type="button"
                             onClick={() => fillQuickAlert('warning')}
-                            className="px-3 py-1.5 bg-gray-50 hover:bg-emerald-50 hover:text-emerald-700 text-gray-600 rounded-lg text-[10px] font-black transition-all border border-slate-100"
+                            className="min-h-[40px] px-3 py-1.5 bg-gray-50 hover:bg-emerald-50 hover:text-emerald-700 text-gray-700 rounded-xl text-xs font-black transition-all border border-slate-200 cursor-pointer"
                           >
-                            ⚠️ تنبيه انخفاض عهد موظفين
+                            تنبيه انخفاض عهد الموظفين
                           </button>
                         </div>
                       </div>
 
                       <div className="space-y-1.5">
-                        <label className="text-xs font-black text-gray-500">نص التنبيه المراد إرساله:</label>
+                        <label className="text-xs font-black text-gray-600 block">نص التنبيه المراد نسخه:</label>
                         <textarea
-                          placeholder="مثال: تنبيه مالي بخصوص تحديث ميزانية العهد اليومية..."
+                          placeholder="اختر قالباً أعلاه أو اكتب نص التنبيه المالي..."
                           required
                           value={chatMessage}
                           onChange={e => setChatMessage(e.target.value)}
-                          className="w-full h-32 px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:border-emerald-500 text-xs font-semibold resize-none font-mono leading-relaxed"
+                          className="w-full h-36 px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:border-emerald-500 text-xs font-semibold resize-none leading-relaxed"
                         />
                       </div>
 
                       <button
                         type="submit"
-                        disabled={chatLoading || !chatMessage.trim()}
-                        className="w-full py-3.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-black rounded-xl transition-all text-xs flex items-center justify-center gap-1.5 shadow-md shadow-emerald-600/10"
+                        disabled={!chatMessage.trim()}
+                        className="w-full min-h-[44px] py-3 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-black rounded-xl transition-all text-xs flex items-center justify-center gap-2 shadow-sm cursor-pointer"
                       >
-                        {chatLoading ? <RefreshCw size={14} className="animate-spin" /> : <Send size={14} />}
-                        إرسال الإشعار لـ Google Chat
+                        {chatCopied ? <Check size={16} /> : <Copy size={16} />}
+                        <span>{chatCopied ? 'تم نسخ نص التنبيه بنجاح' : 'نسخ نص التنبيه لإرساله عبر Google Chat'}</span>
                       </button>
                     </form>
 
-                    {/* Simulation Info */}
-                    <div className="p-6 bg-slate-900 text-slate-200 rounded-2xl flex flex-col justify-between border border-slate-800 shadow-inner relative overflow-hidden">
-                      <div className="space-y-4">
+                    <div className="p-5 bg-slate-900 text-slate-200 rounded-2xl flex flex-col justify-between border border-slate-800 shadow-inner">
+                      <div className="space-y-3">
                         <span className="bg-emerald-500/10 text-emerald-400 text-[10px] font-black px-3 py-1 rounded-full uppercase tracking-wider inline-block">
-                          معاينة شكل الإشعار المستلم
+                          معاينة نص التنبيه
                         </span>
-                        <div className="p-4 bg-slate-950/80 rounded-xl border border-slate-800 text-[10px] font-mono leading-relaxed space-y-2 whitespace-pre-wrap min-h-[160px]">
-                          {chatMessage || 'سيظهر نص التنبيه المنسق والملون هنا قبل إرساله لقناة الشركة الرسمية...'}
+                        <div className="p-4 bg-slate-950/80 rounded-xl border border-slate-800 text-xs leading-relaxed whitespace-pre-wrap min-h-[160px]">
+                          {chatMessage || 'سيظهر نص التنبيه المنسق هنا قبل نسخه للقناة الرسمية...'}
                         </div>
-                      </div>
-
-                      <div className="mt-4 p-4 bg-slate-950/40 rounded-xl border border-slate-800/60 text-[9px] text-slate-400 leading-relaxed font-bold">
-                        💡 يدعم هذا التكامل التنسيق الغني للمستندات (Markdown) كاستخدام النجوم (*) لتثخين الخطوط لإبراز الأرقام وتنبيهات الأرصدة المنخفضة للعهد.
                       </div>
                     </div>
                   </div>
@@ -2295,6 +1945,45 @@ export default function GoogleTools({ balances, onRefresh }: GoogleToolsProps) {
                 </motion.div>
               )}
             </AnimatePresence>
+          </div>
+        </div>
+      )}
+
+      {/* In-app Confirmation Modal */}
+      {confirmDialog && (
+        <div className="fixed inset-0 z-[130] bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4" dir="rtl">
+          <div className="bg-white rounded-3xl border border-slate-200 shadow-2xl max-w-md w-full max-h-[90dvh] overflow-y-auto p-6 space-y-5">
+            <div className="flex items-start gap-3">
+              <div className={`p-3 rounded-2xl shrink-0 ${confirmDialog.danger ? 'bg-rose-100 text-rose-700' : 'bg-amber-100 text-amber-700'}`}>
+                <AlertCircle size={22} />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-base font-black text-slate-900 leading-snug">{confirmDialog.title}</h3>
+                <p className="text-xs font-bold text-slate-600 mt-2 leading-relaxed">{confirmDialog.message}</p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-3 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setConfirmDialog(null)}
+                className="min-h-[42px] px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold cursor-pointer"
+              >
+                إلغاء
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const fn = confirmDialog.onConfirm;
+                  setConfirmDialog(null);
+                  await fn();
+                }}
+                className={`min-h-[42px] px-5 py-2 text-white rounded-xl text-xs font-black cursor-pointer ${
+                  confirmDialog.danger ? 'bg-rose-600 hover:bg-rose-700' : 'bg-emerald-600 hover:bg-emerald-700'
+                }`}
+              >
+                {confirmDialog.confirmLabel}
+              </button>
+            </div>
           </div>
         </div>
       )}

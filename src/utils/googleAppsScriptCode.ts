@@ -53,21 +53,76 @@ function respondJSON(obj) {
 }
 
 // ----------------------------------------------------
+// فحص صحة قراءة فقط (بيانات وصفية فقط بدون أي أرقام مالية أو أسماء أو كلمات سر)
+// ----------------------------------------------------
+function buildReadOnlyHealthPayload(ss) {
+  var expectedDefs = [
+    { key: 'transactions', labelAr: 'الحركات المالية', candidates: ['البيانات', 'Transactions', 'Sheet1'] },
+    { key: 'settings', labelAr: 'الإعدادات المركزية', candidates: ['Settings'] },
+    { key: 'employees', labelAr: 'الموظفون والعهد', candidates: ['Employees', 'الموظفين', 'العهد'] },
+    { key: 'profitLoss', labelAr: 'الأرباح والخسائر', candidates: ['ProfitLoss_Reports', 'الارباح_والخسائر', 'الأرباح_والخسائر'] },
+    { key: 'orders', labelAr: 'الطلبيات', candidates: ['Orders', 'الطلبيات'] },
+    { key: 'budgets', labelAr: 'الموازنات التقديرية', candidates: ['Budgets', 'الموازنات'] },
+    { key: 'setupLog', labelAr: 'سجل التدقيق', candidates: ['SetupLog'] }
+  ];
+
+  var expectedSheets = [];
+  var missingSheets = [];
+  var totalRows = 0;
+
+  for (var i = 0; i < expectedDefs.length; i++) {
+    var def = expectedDefs[i];
+    var foundSheet = null;
+    var foundName = def.candidates[0];
+    for (var c = 0; c < def.candidates.length; c++) {
+      var candidate = ss.getSheetByName(def.candidates[c]);
+      if (candidate) {
+        foundSheet = candidate;
+        foundName = candidate.getName();
+        break;
+      }
+    }
+    var exists = Boolean(foundSheet);
+    var lastRow = exists ? foundSheet.getLastRow() : 0;
+    var dataRows = exists ? Math.max(0, lastRow - 1) : 0;
+    totalRows += dataRows;
+    if (!exists) {
+      missingSheets.push(def.key);
+    }
+    expectedSheets.push({
+      key: def.key,
+      labelAr: def.labelAr,
+      sheetName: foundName,
+      exists: exists,
+      rowCount: dataRows
+    });
+  }
+
+  return {
+    success: true,
+    connected: true,
+    status: 'ok',
+    service: 'KWD FINANCE PRO',
+    version: '2026.3',
+    readOnly: true,
+    expectedSheets: expectedSheets,
+    expectedSheetsTotal: expectedDefs.length,
+    expectedSheetsPresent: expectedDefs.length - missingSheets.length,
+    missingSheets: missingSheets,
+    totalRows: totalRows,
+    lastReadAt: new Date().toISOString()
+  };
+}
+
+// ----------------------------------------------------
 // doGet: فحص الاتصال الخفيف وجلب أرصدة العهد
 // ----------------------------------------------------
 function doGet(e) {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   
-  // فحص الاتصال الخفيف (Ping / Health Check)
-  if (!e || !e.parameter || e.parameter.action === 'ping' || e.parameter.health === 'true') {
-    return respondJSON({
-      success: true,
-      status: 'ok',
-      service: 'KWD FINANCE PRO',
-      version: '2026.2',
-      spreadsheetName: ss.getName(),
-      timestamp: new Date().toISOString()
-    });
+  // فحص الصحة القرائي الخفيف (Read-Only Ping / Health Check)
+  if (!e || !e.parameter || e.parameter.action === 'ping' || e.parameter.action === 'health' || e.parameter.health === 'true') {
+    return respondJSON(buildReadOnlyHealthPayload(ss));
   }
 
   // جلب أرصدة العهد المستقلة مع استبعاد الشيتات الإدارية لمنع الأرصدة الوهمية
@@ -125,6 +180,12 @@ function doPost(e) {
     var requestData = JSON.parse(e.postData.contents);
     var action = requestData.action || 'ping';
     var ss = SpreadsheetApp.getActiveSpreadsheet();
+
+    // 0. فحص الصحة القرائي (بدون إنشاء شيتات أو كتابة أي صفوف)
+    if (action === 'ping' || action === 'health') {
+      return respondJSON(buildReadOnlyHealthPayload(ss));
+    }
+
     var logSheet = getOrCreateSetupLogSheet(ss);
     
     // الشيت الرئيسي للحركات
@@ -135,13 +196,8 @@ function doPost(e) {
       try { mainSheet.setRightToLeft(true); } catch(err) {}
     }
 
-    // 0. فحص الاتصال الخفيف (Ping)
-    if (action === 'ping') {
-      return respondJSON({ success: true, status: 'ok', service: 'KWD FINANCE PRO', timestamp: new Date().toISOString() });
-    }
-
     // 1. تسجيل حركة مالية جديدة (مع حفظ الحقول المحاسبية المتقدمة دون إتلاف)
-    else if (action === 'add' || action === 'addTransaction') {
+    if (action === 'add' || action === 'addTransaction') {
       var item = requestData.data || requestData;
       var id = item.id || Date.now();
       var date = item.date || new Date().toISOString().split('T')[0];
@@ -541,104 +597,8 @@ function doPost(e) {
       return respondJSON({ success: true, deleted: deletedFromMain, message: deletedFromMain ? 'تم حذف الحركة بأمان تام' : 'تم تأكيد طلب الحذف' });
     }
 
-    // 9. إضافة مستخدم ومسؤول إلى شيت Users (addUser)
-    else if (action === 'addUser') {
-      var userEmail = String(requestData.email || '').trim().toLowerCase();
-      var userPass = String(requestData.password || '').trim();
-      var userDisplayName = String(requestData.displayName || 'المدير العام').trim();
-      var userRole = String(requestData.role || 'admin').trim();
-
-      if (!userEmail) {
-        return respondJSON({ success: false, error: 'البريد الإلكتروني مطلوب' });
-      }
-
-      var usersSheet = ss.getSheetByName('Users');
-      if (!usersSheet) {
-        usersSheet = ss.insertSheet('Users');
-        usersSheet.appendRow(['Email', 'Password', 'DisplayName', 'Role', 'CreatedAt', 'IsActive']);
-        usersSheet.getRange('A1:F1').setBackground('#1e293b').setFontColor('#ffffff').setFontWeight('bold');
-        try { usersSheet.setRightToLeft(true); } catch(e) {}
-      }
-
-      var uLastRow = usersSheet.getLastRow();
-      var userExists = false;
-      if (uLastRow > 1) {
-        var uData = usersSheet.getRange(2, 1, uLastRow - 1, 2).getValues();
-        for (var u = 0; u < uData.length; u++) {
-          if (String(uData[u][0]).trim().toLowerCase() === userEmail) {
-            userExists = true;
-            // تحديث كلمة المرور والبيانات إن وُجد
-            if (userPass) {
-              usersSheet.getRange(u + 2, 2).setValue(userPass);
-              usersSheet.getRange(u + 2, 3).setValue(userDisplayName);
-              usersSheet.getRange(u + 2, 4).setValue(userRole);
-            }
-            break;
-          }
-        }
-      }
-
-      if (!userExists) {
-        var nowStr = Utilities.formatDate(new Date(), Session.getScriptTimeZone() || 'GMT+3', 'yyyy-MM-dd HH:mm:ss');
-        usersSheet.appendRow([userEmail, userPass, userDisplayName, userRole, nowStr, true]);
-      }
-
-      logAction(logSheet, 'ADD_USER', 'تسجيل أو تأكيد المستخدم في شيت Users: ' + userEmail, 'نجاح');
-      return respondJSON({ success: true, message: 'تم حفظ بيانات المستخدم بنجاح في Google Sheets' });
-    }
-
-    // 10. التحقق من تسجيل الدخول من شيت Users (login)
-    else if (action === 'login') {
-      var loginEmail = String(requestData.email || '').trim().toLowerCase();
-      var loginPass = String(requestData.password || '').trim();
-
-      if (!loginEmail || !loginPass) {
-        return respondJSON({ success: false, error: 'يرجى إدخال اسم المستخدم وكلمة المرور' });
-      }
-
-      // حساب المسؤول الافتراضي الدائم
-      if ((loginEmail === 'admin' || loginEmail === 'daralsalam2factory@gmail.com') && loginPass === 'admin') {
-        return respondJSON({
-          success: true,
-          email: 'daralsalam2factory@gmail.com',
-          displayName: 'المدير العام (مسؤول)',
-          role: 'admin'
-        });
-      }
-
-      var usersSheet = ss.getSheetByName('Users');
-      if (!usersSheet || usersSheet.getLastRow() <= 1) {
-        return respondJSON({ success: false, error: 'لا يوجد مستخدمون مسجلون في شيت جوجل' });
-      }
-
-      var uData = usersSheet.getRange(2, 1, usersSheet.getLastRow() - 1, 6).getValues();
-      for (var k = 0; k < uData.length; k++) {
-        var rowEmail = String(uData[k][0]).trim().toLowerCase();
-        var rowPass = String(uData[k][1]).trim();
-        var rowName = String(uData[k][2] || 'مستخدم');
-        var rowRole = String(uData[k][3] || 'user');
-        var rowActive = uData[k][5] !== false;
-
-        if (rowEmail === loginEmail) {
-          if (!rowActive) {
-            return respondJSON({ success: false, error: 'هذا الحساب معطل حالياً' });
-          }
-          if (rowPass === loginPass) {
-            logAction(logSheet, 'LOGIN_SUCCESS', 'تسجيل دخول ناجح: ' + loginEmail, 'نجاح');
-            return respondJSON({
-              success: true,
-              email: rowEmail,
-              displayName: rowName,
-              role: rowRole
-            });
-          } else {
-            return respondJSON({ success: false, error: 'كلمة المرور غير صحيحة' });
-          }
-        }
-      }
-
-      return respondJSON({ success: false, error: 'البريد الإلكتروني غير مسجل في شيت جوجل' });
-    }
+    // 9-10. Authentication is managed centrally via Firebase Authentication & Verified Tokens.
+    // Plaintext password checks are disabled in Google Apps Script.
 
     // 11. إضافة موظف أو صندوق جديد (addEmployee)
     else if (action === 'addEmployee') {
@@ -1409,24 +1369,7 @@ function setupAllEnterpriseSheets() {
   // 3. شيت الإعدادات المركزية (Settings)
   setupSettingsSheet();
 
-  // 4. شيت المستخدمين والصلاحيات (Users)
-  var usersSheet = ss.getSheetByName('Users');
-  if (!usersSheet) {
-    usersSheet = ss.insertSheet('Users');
-    usersSheet.appendRow(['Email', 'Password', 'DisplayName', 'Role', 'CreatedAt', 'IsActive']);
-    var nowStr = Utilities.formatDate(new Date(), Session.getScriptTimeZone() || 'GMT+3', 'yyyy-MM-dd HH:mm:ss');
-    usersSheet.appendRow(['daralsalam2factory@gmail.com', 'admin', 'المدير العام (مسؤول)', 'admin', nowStr, true]);
-    logAction(logSheet, 'CREATE_USERS_SHEET', 'تم إنشاء شيت المستخدمين وتعيين حساب المدير العام تلقائياً', 'نجاح');
-  }
-  usersSheet.getRange('A1:F1').setBackground('#1877F2').setFontColor('#ffffff').setFontWeight('bold');
-  usersSheet.setRowHeight(1, 36);
-  usersSheet.setColumnWidth(1, 250);
-  usersSheet.setColumnWidth(2, 140);
-  usersSheet.setColumnWidth(3, 180);
-  usersSheet.setColumnWidth(4, 120);
-  usersSheet.setColumnWidth(5, 170);
-  usersSheet.setColumnWidth(6, 100);
-  try { usersSheet.setRightToLeft(true); } catch(e) {}
+  // 4. صلاحيات الحسابات تدار عبر Firebase Auth بدون تخزين كلمات مرور نصية في الشيتات.
 
   // 5. شيت تقارير الأرباح والخسائر المعتمدة (ProfitLoss_Reports)
   var pnlSheet = ss.getSheetByName('ProfitLoss_Reports') || ss.getSheetByName('الارباح_والخسائر') || ss.getSheetByName('الأرباح_والخسائر');

@@ -21,9 +21,20 @@ import {
   Layers
 } from 'lucide-react';
 import { gasService } from '../services/gasService';
+import {
+  fetchCanonicalLedger,
+  subscribeDataVersion,
+  CanonicalDataMeta
+} from '../services/canonicalDataService';
 import { EmployeeBalance } from '../types';
-import { parseReportRow, formatKWD, matchBranch, isTransferType, isAccrualType, isArabicSearchMatch, normalizeExcelDate } from '../utils/format';
-import { toFils, toKWD, addMoney, subMoney } from '../utils/money';
+import { parseReportRow, formatKWD, matchBranch, isTransferType, isAccrualType, isSettlementTransactionType, isExcludedFromOperatingExpense, isArabicSearchMatch, normalizeExcelDate } from '../utils/format';
+import { toFils, toKWD } from '../utils/money';
+import {
+  getKuwaitTodayISO,
+  getKuwaitMonthStartISO,
+  formatSafePercentage,
+  dedupeStringList
+} from '../utils/kuwaitTime';
 import { exportReportToExcel } from '../utils/excelExport';
 import { exportElementToPDF } from '../utils/pdfExport';
 import { 
@@ -95,14 +106,20 @@ export default function DailyJournal({
   onRefresh,
   onViewReport
 }: DailyJournalProps) {
-  // Today's date by default (YYYY-MM-DD)
-  const todayStr = useMemo(() => new Date().toISOString().split('T')[0], []);
+  // Today's date & relative presets anchored strictly to Asia/Kuwait
+  const todayStr = useMemo(() => getKuwaitTodayISO(), []);
+  const yesterdayStr = useMemo(() => getKuwaitTodayISO(new Date(Date.now() - 86400000)), []);
+  const twoDaysAgoStr = useMemo(() => getKuwaitTodayISO(new Date(Date.now() - 2 * 86400000)), []);
+  const monthStartStr = useMemo(() => getKuwaitMonthStartISO(), []);
+
   const [selectedDate, setSelectedDate] = useState<string>(todayStr);
   const [journalViewMode, setJournalViewMode] = useState<'cashier-closing' | 'branch-multicolumn' | 'fund-summary'>('cashier-closing');
   const [selectedBranch, setSelectedBranch] = useState<string>('all');
   const [selectedEmployee, setSelectedEmployee] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | 'spent' | 'owing' | 'inactive'>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
+
+  const uniqueBranches = useMemo(() => dedupeStringList(branches), [branches]);
 
   // Expansion state for accordion rows (to show what each fund spent)
   const [expandedEmployees, setExpandedEmployees] = useState<Record<string, boolean>>({});
@@ -111,6 +128,8 @@ export default function DailyJournal({
   const [loading, setLoading] = useState(false);
   const [allRows, setAllRows] = useState<any[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [pdfError, setPdfError] = useState<string | null>(null);
+  const [dataMeta, setDataMeta] = useState<CanonicalDataMeta | null>(null);
 
   // Print & PDF states
   const [companyProfile, setCompanyProfile] = useState<CompanyPrintProfile>(getCompanyProfile());
@@ -126,16 +145,18 @@ export default function DailyJournal({
   const [activeVoucher, setActiveVoucher] = useState<VoucherData | null>(null);
   const [isVoucherModalOpen, setIsVoucherModalOpen] = useState(false);
 
-  // Fetch full report data from server
+  // Fetch full report data from canonical layer
   const loadAllTransactions = async (forceRefresh = false) => {
     setLoading(true);
     setError(null);
     try {
-      const data = await gasService.getReport({}, forceRefresh);
-      if (data && Array.isArray(data.rows)) {
-        setAllRows(data.rows);
-      } else {
+      const result = await fetchCanonicalLedger({}, forceRefresh);
+      setDataMeta(result.meta);
+      if (result.meta.error) {
+        setError(result.meta.error);
         setAllRows([]);
+      } else {
+        setAllRows(result.rawRows || []);
       }
     } catch (err) {
       console.error('Error fetching transactions for Daily Journal:', err);
@@ -147,6 +168,10 @@ export default function DailyJournal({
 
   useEffect(() => {
     loadAllTransactions();
+    const unsub = subscribeDataVersion(() => {
+      loadAllTransactions(false);
+    });
+    return unsub;
   }, []);
 
   // Parse all rows
@@ -257,7 +282,8 @@ export default function DailyJournal({
       const rowDate = normalizeExcelDate(row.date);
       const targetDate = normalizeExcelDate(selectedDate);
       const isTransfer = isTransferType(row.type, row.category, row.description);
-      const isAccrual = isAccrualType(row.type, row.category, row.description);
+      const isSettlement = isSettlementTransactionType(row.type, row.category, row.description);
+      const isAccrual = isSettlement ? false : isAccrualType(row.type, row.category, row.description);
 
       // 1. Transaction occurred BEFORE selectedDate => contributes to openingBalance
       if (rowDate && targetDate && rowDate < targetDate) {
@@ -320,7 +346,7 @@ export default function DailyJournal({
               isAccrual: false
             });
           }
-          // Cash expense (صرف إيه!)
+          // Cash expense (operating OR payable settlement)
           if (row.expense > 0) {
             rec.todaySpent = toKWD(toFils(rec.todaySpent) + toFils(row.expense));
             rec.spentCount += 1;
@@ -328,7 +354,7 @@ export default function DailyJournal({
             rec.spentItems.push({
               id: row.id,
               date: row.date,
-              category: row.category,
+              category: isSettlement ? `${row.category || 'سداد مستحقات'} (سداد آجل)` : row.category,
               description: row.description,
               amount: row.expense,
               branch: row.branch,
@@ -390,22 +416,22 @@ export default function DailyJournal({
     });
   }, [allFundRecords, selectedBranch, selectedEmployee, statusFilter, searchQuery]);
 
-  // Aggregate Top Daily Metrics
+  // Aggregate Top Daily Metrics using exact integer fils
   const dailyTotals = useMemo(() => {
-    let totalOpening = 0;
-    let totalIncome = 0;
-    let totalSpent = 0;
-    let totalClosing = 0;
-    let totalAccruals = 0;
+    let totalOpeningFils = 0;
+    let totalIncomeFils = 0;
+    let totalSpentFils = 0;
+    let totalClosingFils = 0;
+    let totalAccrualsFils = 0;
     let fundsSpentCount = 0;
     let totalSpentTransactions = 0;
 
     filteredFundRecords.forEach(rec => {
-      totalOpening += rec.openingBalance;
-      totalIncome += rec.todayIncome;
-      totalSpent += rec.todaySpent;
-      totalClosing += rec.closingBalance;
-      totalAccruals += rec.unpaidAccruals;
+      totalOpeningFils += toFils(rec.openingBalance);
+      totalIncomeFils += toFils(rec.todayIncome);
+      totalSpentFils += toFils(rec.todaySpent);
+      totalClosingFils += toFils(rec.closingBalance);
+      totalAccrualsFils += toFils(rec.unpaidAccruals);
       if (rec.hasSpentToday) {
         fundsSpentCount += 1;
         totalSpentTransactions += rec.spentCount;
@@ -413,11 +439,11 @@ export default function DailyJournal({
     });
 
     return {
-      totalOpening,
-      totalIncome,
-      totalSpent,
-      totalClosing,
-      totalAccruals,
+      totalOpening: toKWD(totalOpeningFils),
+      totalIncome: toKWD(totalIncomeFils),
+      totalSpent: toKWD(totalSpentFils),
+      totalClosing: toKWD(totalClosingFils),
+      totalAccruals: toKWD(totalAccrualsFils),
       fundsSpentCount,
       totalSpentTransactions,
       totalFunds: filteredFundRecords.length
@@ -481,37 +507,52 @@ export default function DailyJournal({
 
   // Export to Excel
   const handleExportExcel = () => {
+    const normSelected = normalizeExcelDate(selectedDate);
+
     if (journalViewMode === 'cashier-closing') {
       const filteredDayTx = parsedRows.filter(row => {
-        if (row.date && selectedDate && row.date !== selectedDate) return false;
+        const normRowDate = normalizeExcelDate(row.date);
+        if (!normRowDate || !normSelected || normRowDate !== normSelected) return false;
         if (selectedBranch !== 'all' && !matchBranch(row.branch, selectedBranch)) return false;
         if (selectedEmployee !== 'all' && row.employee.trim().toLowerCase() !== selectedEmployee.trim().toLowerCase()) return false;
-        if (searchQuery.trim()) {
-          const q = searchQuery.toLowerCase();
-          const combined = `${row.employee} ${row.category} ${row.description} ${row.branch}`.toLowerCase();
-          if (!combined.includes(q)) return false;
+        if (searchQuery.trim() && !isArabicSearchMatch(searchQuery, row.employee, row.category, row.description, row.branch)) {
+          return false;
         }
         return true;
       });
 
-      const recs = filteredDayTx.filter(r => r.income > 0);
-      const exps = filteredDayTx.filter(r => r.expense > 0 && !isAccrualType(r.type, r.category, r.description));
+      const recs = filteredDayTx.filter(r => r.income > 0 && !isTransferType(r.type, r.category, r.description));
+      const exps = filteredDayTx.filter(r =>
+        r.expense > 0 &&
+        !isAccrualType(r.type, r.category, r.description) &&
+        !isExcludedFromOperatingExpense(r.type, r.category, r.description)
+      );
+      const transfersInDayFils = filteredDayTx
+        .filter(r => r.income > 0 && isTransferType(r.type, r.category, r.description))
+        .reduce((sum, r) => sum + toFils(r.income), 0);
+      const transfersOutDayFils = filteredDayTx
+        .filter(r => r.expense > 0 && isTransferType(r.type, r.category, r.description))
+        .reduce((sum, r) => sum + toFils(r.expense), 0);
+      const settlementsDayFils = filteredDayTx
+        .filter(r => r.expense > 0 && isSettlementTransactionType(r.type, r.category, r.description))
+        .reduce((sum, r) => sum + toFils(r.expense), 0);
       const maxL = Math.max(recs.length, exps.length, 1);
 
-      let totR = 0;
-      let totE = 0;
-      const bSums: Record<string, { total: number; count: number }> = {};
+      let totRFils = 0;
+      let totEFils = 0;
+      const bSums: Record<string, { totalFils: number; count: number }> = {};
 
       const paired = [];
       for (let i = 0; i < maxL; i++) {
         const r = recs[i];
         const e = exps[i];
-        if (r) totR += r.income;
+        if (r) totRFils += toFils(r.income);
         if (e) {
-          totE += e.expense;
+          const eFils = toFils(e.expense);
+          totEFils += eFils;
           const b = e.branch || 'عام';
-          if (!bSums[b]) bSums[b] = { total: 0, count: 0 };
-          bSums[b].total += e.expense;
+          if (!bSums[b]) bSums[b] = { totalFils: 0, count: 0 };
+          bSums[b].totalFils += eFils;
           bSums[b].count += 1;
         }
 
@@ -529,6 +570,9 @@ export default function DailyJournal({
           e ? e.expense : 0
         ]);
       }
+
+      const totR = toKWD(totRFils);
+      const totE = toKWD(totEFils);
 
       const headers = [
         'م',
@@ -560,29 +604,35 @@ export default function DailyJournal({
 
       const branchList = Object.entries(bSums).map(([bName, val]) => [
         bName,
-        val.total,
-        totE > 0 ? ((val.total / totE) * 100).toFixed(1) + '%' : '0%',
+        toKWD(val.totalFils),
+        formatSafePercentage(val.totalFils, totEFils),
         val.count
       ]);
 
-      let opBal = 0;
+      let opBalFils = 0;
       parsedRows.forEach(row => {
-        if (row.date && selectedDate && row.date < selectedDate) {
-          if (selectedEmployee === 'all' || row.employee.trim().toLowerCase() === selectedEmployee.trim().toLowerCase()) {
-            opBal += (row.income || 0);
-            if (!isAccrualType(row.type, row.category, row.description)) {
-              opBal -= (row.expense || 0);
-            }
+        const normRowDate = normalizeExcelDate(row.date);
+        if (normRowDate && normSelected && normRowDate < normSelected) {
+          if (selectedEmployee !== 'all' && row.employee.trim().toLowerCase() !== selectedEmployee.trim().toLowerCase()) {
+            return;
+          }
+          if (selectedBranch !== 'all' && !matchBranch(row.branch, selectedBranch)) {
+            return;
+          }
+          opBalFils += toFils(row.income || 0);
+          if (!isAccrualType(row.type, row.category, row.description)) {
+            opBalFils -= toFils(row.expense || 0);
           }
         }
       });
-      const closeBal = opBal + totR - totE;
+      const opBal = toKWD(opBalFils);
+      const closeBal = toKWD(opBalFils + totRFils + transfersInDayFils - totEFils - transfersOutDayFils - settlementsDayFils);
 
       exportReportToExcel({
         fileName: `تقفيل_صندوق_كاشير_${selectedDate}`,
         sheetName: 'تقفيل الصندوق اليومي',
         reportTitle: `محضر تقفيل الصندوق اليومي وجدول المقبوضات ومنصرف الأفرع (نظام الكاشير)`,
-        subtitle: `تاريخ التقفيل: ${selectedDate} | رصيد أول: ${formatKWD(opBal)} د.ك | إجمالي المقبوضات: ${formatKWD(totR)} د.ك | إجمالي المنصرف: ${formatKWD(totE)} د.ك | رصيد الإغلاق: ${formatKWD(closeBal)} د.ك`,
+        subtitle: `تاريخ التقفيل: ${selectedDate} | رصيد أول: ${formatKWD(opBal)} د.ك | مقبوضات: ${formatKWD(totR)} د.ك | منصرف أفرع: ${formatKWD(totE)} د.ك | تحويلات عهد (وارد/صادر): ${formatKWD(toKWD(transfersInDayFils))} / ${formatKWD(toKWD(transfersOutDayFils))} د.ك | سداد مستحقات: ${formatKWD(toKWD(settlementsDayFils))} د.ك | رصيد الإغلاق: ${formatKWD(closeBal)} د.ك`,
         summaryCards: [
           { label: 'رصيد أول الصندوق (الافتتاحي)', value: opBal },
           { label: 'إجمالي المقبوضات (+)', value: totR },
@@ -597,7 +647,7 @@ export default function DailyJournal({
             title: `تجميعات منصرف الأفرع بالتفصيل ليوم ${selectedDate}`,
             headers: ['الفرع (فرع كذا)', 'إجمالي المنصرف (صرف كذا) (د.ك)', 'نسبة المنصرف', 'عدد الحركات'],
             rows: branchList,
-            totalsRow: ['إجمالي كل الأفرع', totE, '100%', exps.length]
+            totalsRow: ['إجمالي كل الأفرع', totE, totEFils > 0 ? '100%' : '—', exps.length]
           }
         ]
       });
@@ -605,18 +655,17 @@ export default function DailyJournal({
     }
 
     if (journalViewMode === 'branch-multicolumn') {
-      const activeBranches = branches.filter(b => b && b !== 'all' && b !== 'عام');
+      const activeBranches = uniqueBranches.filter(b => b && b !== 'all' && b !== 'عام');
       const filteredDayTx = parsedRows.filter(row => {
-        if (row.date && selectedDate && row.date !== selectedDate) return false;
+        const normRowDate = normalizeExcelDate(row.date);
+        if (!normRowDate || !normSelected || normRowDate !== normSelected) return false;
         if (selectedBranch !== 'all' && !matchBranch(row.branch, selectedBranch)) return false;
         if (selectedEmployee !== 'all' && row.employee.trim().toLowerCase() !== selectedEmployee.trim().toLowerCase()) return false;
-        if (searchQuery.trim()) {
-          const q = searchQuery.toLowerCase();
-          const combined = `${row.employee} ${row.category} ${row.description} ${row.branch}`.toLowerCase();
-          if (!combined.includes(q)) return false;
+        if (searchQuery.trim() && !isArabicSearchMatch(searchQuery, row.employee, row.category, row.description, row.branch)) {
+          return false;
         }
         return true;
-      });
+      }).filter(row => !isTransferType(row.type, row.category, row.description) && !isSettlementTransactionType(row.type, row.category, row.description));
 
       const branchHeaders = activeBranches.map(b => `مصروفات فرع ${b} (-)`);
       const headers = [
@@ -632,20 +681,23 @@ export default function DailyJournal({
         'صافي الأثر النقدي (د.ك)'
       ];
 
-      let totReceipts = 0;
-      let totExpenses = 0;
-      const branchExpenseSums: Record<string, number> = {};
-      activeBranches.forEach(b => { branchExpenseSums[b] = 0; });
-      let totOther = 0;
+      let totReceiptsFils = 0;
+      let totExpensesFils = 0;
+      const branchExpenseSumsFils: Record<string, number> = {};
+      activeBranches.forEach(b => { branchExpenseSumsFils[b] = 0; });
+      let totOtherFils = 0;
 
       const rows = filteredDayTx.map((row, idx) => {
-        const receiptAmt = row.income > 0 ? row.income : 0;
-        const expAmt = row.expense > 0 ? row.expense : 0;
-        totReceipts += receiptAmt;
-        totExpenses += expAmt;
+        const isAccrual = isAccrualType(row.type, row.category, row.description);
+        const receiptFils = row.income > 0 ? toFils(row.income) : 0;
+        const expFils = (row.expense > 0 && !isAccrual && !isExcludedFromOperatingExpense(row.type, row.category, row.description))
+          ? toFils(row.expense)
+          : 0;
+        totReceiptsFils += receiptFils;
+        totExpensesFils += expFils;
 
         let matchedBranch = '';
-        if (expAmt > 0) {
+        if (expFils > 0) {
           for (const b of activeBranches) {
             if (matchBranch(row.branch, b)) {
               matchedBranch = b;
@@ -653,11 +705,14 @@ export default function DailyJournal({
             }
           }
           if (matchedBranch) {
-            branchExpenseSums[matchedBranch] = (branchExpenseSums[matchedBranch] || 0) + expAmt;
+            branchExpenseSumsFils[matchedBranch] = (branchExpenseSumsFils[matchedBranch] || 0) + expFils;
           } else {
-            totOther += expAmt;
+            totOtherFils += expFils;
           }
         }
+
+        const expAmt = toKWD(expFils);
+        const receiptAmt = toKWD(receiptFils);
 
         return [
           idx + 1,
@@ -669,9 +724,12 @@ export default function DailyJournal({
           ...activeBranches.map(b => b === matchedBranch ? expAmt : 0),
           matchedBranch ? 0 : expAmt,
           expAmt,
-          receiptAmt - expAmt
+          toKWD(receiptFils - expFils)
         ];
       });
+
+      const totReceipts = toKWD(totReceiptsFils);
+      const totExpenses = toKWD(totExpensesFils);
 
       const totalsRow = [
         'الإجمالي العام لليومية',
@@ -680,10 +738,10 @@ export default function DailyJournal({
         '-',
         `عدد العمليات: ${rows.length}`,
         totReceipts,
-        ...activeBranches.map(b => branchExpenseSums[b] || 0),
-        totOther,
+        ...activeBranches.map(b => toKWD(branchExpenseSumsFils[b] || 0)),
+        toKWD(totOtherFils),
         totExpenses,
-        totReceipts - totExpenses
+        toKWD(totReceiptsFils - totExpensesFils)
       ];
 
       exportReportToExcel({
@@ -811,6 +869,7 @@ export default function DailyJournal({
     if (!el) return;
 
     setPdfLoading(true);
+    setPdfError(null);
     try {
       const orientation = printOptions.paperSize === 'A4-portrait' ? 'portrait' : 'landscape';
       const filename = journalViewMode === 'cashier-closing'
@@ -826,7 +885,7 @@ export default function DailyJournal({
       });
     } catch (err) {
       console.error('Error exporting PDF:', err);
-      alert('حدث خطأ أثناء تصدير ملف اليومية كـ PDF. يرجى المحاولة مرة أخرى.');
+      setPdfError('حدث خطأ أثناء تصدير ملف اليومية كـ PDF. يرجى المحاولة مرة أخرى.');
     } finally {
       setPdfLoading(false);
     }
@@ -847,18 +906,40 @@ export default function DailyJournal({
     }, 150);
   };
 
+  const hasActiveFilters =
+    selectedBranch !== 'all' ||
+    selectedEmployee !== 'all' ||
+    statusFilter !== 'all' ||
+    searchQuery.trim() !== '';
+
+  const resetAllFilters = () => {
+    setSelectedBranch('all');
+    setSelectedEmployee('all');
+    setStatusFilter('all');
+    setSearchQuery('');
+  };
+
   return (
-    <div className="max-w-7xl mx-auto space-y-8 pb-24">
+    <div className="max-w-7xl mx-auto space-y-6 pb-24 min-w-0">
       {/* Top Header Section */}
-      <div className="flex flex-col md:flex-row md:items-end justify-between gap-6 no-print border-b border-gray-200 pb-8">
-        <div className="space-y-3">
-          <div className="flex items-center gap-2">
+      <div className="flex flex-col md:flex-row md:items-end justify-between gap-6 no-print border-b border-gray-200 pb-6 min-w-0">
+        <div className="space-y-3 min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse"></span>
             <span className="text-xs font-black text-emerald-800 uppercase tracking-widest">
               Daily Cash Reconciliation & Fund Auditing
             </span>
+            {dataMeta && (
+              <span className={`px-2.5 py-0.5 rounded-lg text-[11px] font-bold border ${
+                dataMeta.source === 'unavailable'
+                  ? 'bg-rose-50 text-rose-700 border-rose-200'
+                  : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+              }`}>
+                المصدر: {dataMeta.sourceLabelAr} • <span className="bidi-ltr">{dataMeta.rowCount}</span> حركة • <span className="bidi-ltr">{dataMeta.asOf}</span>
+              </span>
+            )}
           </div>
-          <h1 className="text-3xl sm:text-5xl font-black text-slate-950 tracking-tight leading-none flex items-center gap-3">
+          <h1 className="fluid-page-title font-black text-slate-950 tracking-tight leading-tight flex flex-wrap items-center gap-2">
             <span>دفتر</span>
             <span className="text-emerald-600 font-serif italic">اليومية المجمعة</span>
           </h1>
@@ -868,14 +949,16 @@ export default function DailyJournal({
         </div>
 
         {/* Action Buttons */}
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
           <button
+            type="button"
             onClick={() => {
               loadAllTransactions(true);
               if (onRefresh) onRefresh();
             }}
             disabled={loading}
-            className="px-4 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-bold text-xs flex items-center gap-2 transition-all cursor-pointer disabled:opacity-50"
+            aria-label="تحديث بيانات اليومية المجمعة من الخادم"
+            className="min-h-[40px] px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-bold text-xs flex items-center gap-2 transition-all cursor-pointer disabled:opacity-50 whitespace-nowrap"
             title="تحديث البيانات من السيرفر"
           >
             <RefreshCw size={16} className={loading ? 'animate-spin text-emerald-600' : ''} />
@@ -883,27 +966,33 @@ export default function DailyJournal({
           </button>
 
           <button
+            type="button"
             onClick={handleExportPDF}
             disabled={loading || pdfLoading || (journalViewMode === 'fund-summary' ? filteredFundRecords.length === 0 : parsedRows.length === 0)}
-            className="px-4 py-3 bg-rose-600 hover:bg-rose-700 text-white rounded-xl font-black text-xs flex items-center gap-2 shadow-sm transition-all cursor-pointer disabled:opacity-40"
+            aria-label="تصدير دفتر اليومية إلى ملف PDF"
+            className="min-h-[40px] px-4 py-2.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl font-black text-xs flex items-center gap-2 shadow-sm transition-all cursor-pointer disabled:opacity-40 whitespace-nowrap"
           >
             <FileDown size={16} />
             <span>{pdfLoading ? 'جاري إنشاء PDF...' : 'تصدير PDF'}</span>
           </button>
 
           <button
+            type="button"
             onClick={handleExportExcel}
             disabled={loading || (journalViewMode === 'fund-summary' ? filteredFundRecords.length === 0 : parsedRows.length === 0)}
-            className="px-4 py-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-black text-xs flex items-center gap-2 shadow-sm transition-all cursor-pointer disabled:opacity-40"
+            aria-label="تصدير دفتر اليومية إلى ملف إكسيل Excel"
+            className="min-h-[40px] px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-black text-xs flex items-center gap-2 shadow-sm transition-all cursor-pointer disabled:opacity-40 whitespace-nowrap"
           >
             <FileSpreadsheet size={16} />
             <span>تصدير إكسيل (Excel)</span>
           </button>
 
           <button
+            type="button"
             onClick={handlePrint}
             disabled={loading || (journalViewMode === 'fund-summary' ? filteredFundRecords.length === 0 : parsedRows.length === 0)}
-            className="px-5 py-3 bg-slate-950 hover:bg-black text-white rounded-xl font-black text-xs flex items-center gap-2 shadow-md transition-all cursor-pointer disabled:opacity-40"
+            aria-label="طباعة دفتر اليومية المجمعة"
+            className="min-h-[40px] px-5 py-2.5 bg-slate-950 hover:bg-black text-white rounded-xl font-black text-xs flex items-center gap-2 shadow-md transition-all cursor-pointer disabled:opacity-40 whitespace-nowrap"
           >
             <Printer size={16} />
             <span>طباعة اليومية</span>
@@ -983,50 +1072,56 @@ export default function DailyJournal({
       </div>
 
       {/* Filter Control Bar (no-print) */}
-      <div className="no-print bg-white p-6 rounded-3xl border border-slate-200/90 shadow-xs space-y-4">
+      <div className="no-print bg-white p-4 sm:p-6 rounded-3xl border border-slate-200/90 shadow-xs space-y-4">
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           {/* 1. Date Selector */}
-          <div className="space-y-1.5">
-            <label className="text-xs font-black text-slate-800 flex items-center gap-1.5">
+          <div className="space-y-1.5 min-w-0">
+            <label htmlFor="daily-journal-date" className="text-xs font-black text-slate-800 flex items-center gap-1.5">
               <Calendar size={15} className="text-emerald-600" />
               <span>تاريخ اليومية المطلوب</span>
             </label>
             <input
+              id="daily-journal-date"
               type="date"
+              aria-label="تاريخ اليومية المطلوب"
               value={selectedDate}
               onChange={(e) => setSelectedDate(e.target.value)}
-              className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 focus:bg-white focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 outline-hidden transition-all"
+              className="bidi-ltr w-full min-h-[40px] px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 focus:bg-white focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 outline-hidden transition-all"
             />
           </div>
 
           {/* 2. Branch Filter */}
-          <div className="space-y-1.5">
-            <label className="text-xs font-black text-slate-800 flex items-center gap-1.5">
+          <div className="space-y-1.5 min-w-0">
+            <label htmlFor="daily-journal-branch" className="text-xs font-black text-slate-800 flex items-center gap-1.5">
               <Building size={15} className="text-emerald-600" />
               <span>الفرع المستهدف</span>
             </label>
             <select
+              id="daily-journal-branch"
+              aria-label="الفرع المستهدف"
               value={selectedBranch}
               onChange={(e) => setSelectedBranch(e.target.value)}
-              className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 focus:bg-white focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 outline-hidden transition-all cursor-pointer"
+              className="w-full min-h-[40px] px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 focus:bg-white focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 outline-hidden transition-all cursor-pointer"
             >
               <option value="all">كافة الفروع والمواقع</option>
-              {branches.map(b => (
+              {uniqueBranches.map(b => (
                 <option key={b} value={b}>{b}</option>
               ))}
             </select>
           </div>
 
           {/* 3. Employee / Custodian Filter */}
-          <div className="space-y-1.5">
-            <label className="text-xs font-black text-slate-800 flex items-center gap-1.5">
+          <div className="space-y-1.5 min-w-0">
+            <label htmlFor="daily-journal-employee" className="text-xs font-black text-slate-800 flex items-center gap-1.5">
               <User size={15} className="text-emerald-600" />
               <span>الصندوق / أمين العهدة</span>
             </label>
             <select
+              id="daily-journal-employee"
+              aria-label="الصندوق أو أمين العهدة"
               value={selectedEmployee}
               onChange={(e) => setSelectedEmployee(e.target.value)}
-              className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 focus:bg-white focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 outline-hidden transition-all cursor-pointer"
+              className="w-full min-h-[40px] px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 focus:bg-white focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 outline-hidden transition-all cursor-pointer"
             >
               <option value="all">كافة الصناديق والعهد ({allKnownFundNames.length} صندوق)</option>
               {allKnownFundNames.map(emp => (
@@ -1036,103 +1131,145 @@ export default function DailyJournal({
           </div>
 
           {/* 4. Quick Search */}
-          <div className="space-y-1.5">
-            <label className="text-xs font-black text-slate-800 flex items-center gap-1.5">
+          <div className="space-y-1.5 min-w-0">
+            <label htmlFor="daily-journal-search" className="text-xs font-black text-slate-800 flex items-center gap-1.5">
               <Search size={15} className="text-emerald-600" />
               <span>بحث سريع في الصندوق أو البند</span>
             </label>
             <div className="relative">
               <input
+                id="daily-journal-search"
                 type="text"
+                aria-label="بحث سريع في الصندوق أو البند"
                 placeholder="ابحث باسم الصندوق أو بند الصرف..."
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full px-3.5 py-2.5 pr-8 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 focus:bg-white focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 outline-hidden transition-all"
+                className="w-full min-h-[40px] px-3.5 py-2.5 pr-9 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 focus:bg-white focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 outline-hidden transition-all"
               />
-              <Search size={14} className="absolute right-2.5 top-3 text-slate-400" />
+              <Search size={14} className="absolute right-3 top-3 text-slate-400" />
             </div>
           </div>
         </div>
 
         {/* Quick Date Presets & Status Filter Bar */}
         <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-100 text-xs">
-          {/* Quick Date Buttons */}
+          {/* Quick Date Buttons anchored to Asia/Kuwait */}
           <div className="flex items-center gap-1.5 flex-wrap">
-            <span className="text-slate-500 font-bold ml-1">تاريخ سريع:</span>
+            <span className="text-slate-500 font-bold ml-1">تاريخ سريع (توقيت الكويت):</span>
             <button
+              type="button"
               onClick={() => setSelectedDate(todayStr)}
-              className={`px-3 py-1 rounded-lg transition-all cursor-pointer font-black ${
+              aria-label="اختيار تاريخ اليوم"
+              className={`min-h-[40px] px-3 py-1.5 rounded-lg transition-all cursor-pointer font-black whitespace-nowrap ${
                 selectedDate === todayStr ? 'bg-emerald-600 text-white shadow-xs' : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
               }`}
             >
-              اليوم ({todayStr})
+              اليوم (<span className="bidi-ltr">{todayStr}</span>)
             </button>
             <button
-              onClick={() => {
-                const y = new Date();
-                y.setDate(y.getDate() - 1);
-                setSelectedDate(y.toISOString().split('T')[0]);
-              }}
-              className="px-3 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg transition-all cursor-pointer font-bold"
+              type="button"
+              onClick={() => setSelectedDate(yesterdayStr)}
+              aria-label="اختيار تاريخ أمس"
+              className={`min-h-[40px] px-3 py-1.5 rounded-lg transition-all cursor-pointer font-bold whitespace-nowrap ${
+                selectedDate === yesterdayStr ? 'bg-emerald-600 text-white shadow-xs' : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+              }`}
             >
               أمس
             </button>
             <button
-              onClick={() => {
-                const b = new Date();
-                b.setDate(b.getDate() - 2);
-                setSelectedDate(b.toISOString().split('T')[0]);
-              }}
-              className="px-3 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg transition-all cursor-pointer font-bold"
+              type="button"
+              onClick={() => setSelectedDate(twoDaysAgoStr)}
+              aria-label="اختيار تاريخ قبل يومين"
+              className={`min-h-[40px] px-3 py-1.5 rounded-lg transition-all cursor-pointer font-bold whitespace-nowrap ${
+                selectedDate === twoDaysAgoStr ? 'bg-emerald-600 text-white shadow-xs' : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+              }`}
             >
               قبل يومين
             </button>
             <button
-              onClick={() => {
-                const now = new Date();
-                setSelectedDate(new Date(now.getFullYear(), now.getMonth(), 1).toISOString().split('T')[0]);
-              }}
-              className="px-3 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg transition-all cursor-pointer font-bold"
+              type="button"
+              onClick={() => setSelectedDate(monthStartStr)}
+              aria-label="اختيار أول الشهر الحالي"
+              className={`min-h-[40px] px-3 py-1.5 rounded-lg transition-all cursor-pointer font-bold whitespace-nowrap ${
+                selectedDate === monthStartStr ? 'bg-emerald-600 text-white shadow-xs' : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+              }`}
             >
               أول الشهر
             </button>
           </div>
 
-          {/* Fund Status Toggle Filter */}
-          <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl">
-            <button
-              onClick={() => setStatusFilter('all')}
-              className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                statusFilter === 'all' ? 'bg-white text-slate-950 shadow-xs font-black' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              كافة الصناديق ({allFundRecords.length})
-            </button>
-            <button
-              onClick={() => setStatusFilter('spent')}
-              className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                statusFilter === 'spent' ? 'bg-white text-rose-700 shadow-xs font-black' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              صرفت اليوم فقط ({allFundRecords.filter(r => r.hasSpentToday).length})
-            </button>
-            <button
-              onClick={() => setStatusFilter('owing')}
-              className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                statusFilter === 'owing' ? 'bg-white text-emerald-800 shadow-xs font-black' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              عليها عهدة في ذمتها ({allFundRecords.filter(r => r.closingBalance > 0).length})
-            </button>
+          {/* Fund Status Toggle Filter + Reset */}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1 bg-slate-100 p-1 rounded-xl">
+              <button
+                type="button"
+                onClick={() => setStatusFilter('all')}
+                className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
+                  statusFilter === 'all' ? 'bg-white text-slate-950 shadow-xs font-black' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                كافة الصناديق (<span className="bidi-ltr">{allFundRecords.length}</span>)
+              </button>
+              <button
+                type="button"
+                onClick={() => setStatusFilter('spent')}
+                className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
+                  statusFilter === 'spent' ? 'bg-white text-rose-700 shadow-xs font-black' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                صرفت اليوم فقط (<span className="bidi-ltr">{allFundRecords.filter(r => r.hasSpentToday).length}</span>)
+              </button>
+              <button
+                type="button"
+                onClick={() => setStatusFilter('owing')}
+                className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
+                  statusFilter === 'owing' ? 'bg-white text-emerald-800 shadow-xs font-black' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                عليها عهدة في ذمتها (<span className="bidi-ltr">{allFundRecords.filter(r => r.closingBalance > 0).length}</span>)
+              </button>
+            </div>
+            {hasActiveFilters && (
+              <button
+                type="button"
+                onClick={resetAllFilters}
+                aria-label="إعادة تعيين فلاتر اليومية"
+                className="min-h-[40px] px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 rounded-xl font-black text-xs cursor-pointer whitespace-nowrap"
+              >
+                إعادة ضبط الفلاتر
+              </button>
+            )}
           </div>
         </div>
       </div>
 
-      {/* Error Banner */}
-      {error && (
-        <div className="p-4 bg-rose-50 border border-rose-200 text-rose-700 text-sm font-bold rounded-2xl flex items-center gap-3">
-          <AlertCircle size={18} className="text-rose-600 shrink-0" />
-          <span>{error}</span>
+      {/* Error & PDF Error Banners */}
+      {(error || pdfError) && (
+        <div className="p-4 bg-rose-50 border border-rose-200 text-rose-800 text-sm font-bold rounded-2xl flex flex-wrap items-center justify-between gap-3 no-print">
+          <div className="flex items-center gap-3">
+            <AlertCircle size={18} className="text-rose-600 shrink-0" />
+            <span>{error || pdfError}</span>
+          </div>
+          <div className="flex items-center gap-2">
+            {error && (
+              <button
+                type="button"
+                onClick={() => loadAllTransactions(true)}
+                className="min-h-[40px] px-4 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-black cursor-pointer whitespace-nowrap"
+              >
+                إعادة المحاولة
+              </button>
+            )}
+            {pdfError && (
+              <button
+                type="button"
+                onClick={() => setPdfError(null)}
+                className="min-h-[40px] px-3 py-1.5 bg-white border border-rose-200 text-rose-700 rounded-xl text-xs font-bold cursor-pointer whitespace-nowrap"
+              >
+                إغلاق التنبيه
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -1141,7 +1278,7 @@ export default function DailyJournal({
         <CashierDailyClosingJournal
           selectedDate={selectedDate}
           transactions={parsedRows}
-          branches={branches}
+          branches={uniqueBranches}
           companyProfile={companyProfile}
           printOptions={printOptions}
           onChangePrintOptions={setPrintOptions}
@@ -1149,12 +1286,13 @@ export default function DailyJournal({
           searchQuery={searchQuery}
           selectedBranchFilter={selectedBranch}
           selectedEmployeeFilter={selectedEmployee}
+          loading={loading}
         />
       ) : journalViewMode === 'branch-multicolumn' ? (
         <BranchMultiColumnJournal
           selectedDate={selectedDate}
           transactions={parsedRows}
-          branches={branches}
+          branches={uniqueBranches}
           companyProfile={companyProfile}
           printOptions={printOptions}
           onChangePrintOptions={setPrintOptions}
@@ -1162,6 +1300,7 @@ export default function DailyJournal({
           searchQuery={searchQuery}
           selectedBranchFilter={selectedBranch}
           selectedEmployeeFilter={selectedEmployee}
+          loading={loading}
         />
       ) : (
         <>
@@ -1279,30 +1418,30 @@ export default function DailyJournal({
         </div>
 
         {/* Top 4 Financial Metric Cards: (صرف إيه وعليه إيه) */}
-        <div className="p-6 bg-slate-50/70 border-b border-slate-200">
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="p-4 sm:p-6 bg-slate-50/70 border-b border-slate-200">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             {/* Card 1: What funds spent today (صرف إيه اليوم) */}
-            <div className="bg-white p-4 rounded-2xl border-2 border-rose-200 shadow-xs">
+            <div className="bg-white p-4 rounded-2xl border-2 border-rose-200 shadow-xs min-w-0">
               <div className="flex items-center justify-between text-rose-600 mb-1">
                 <span className="text-xs font-black uppercase">ما صُرف اليوم (صرف إيه)</span>
                 <TrendingDown size={18} />
               </div>
-              <p className="text-2xl font-black text-rose-700 font-mono">
-                {formatKWD(dailyTotals.totalSpent)} <span className="text-xs font-bold font-sans">د.ك</span>
+              <p className="fluid-kpi font-black text-rose-700 font-mono">
+                <span className="bidi-ltr">{formatKWD(dailyTotals.totalSpent)}</span> <span className="text-xs font-bold font-sans">د.ك</span>
               </p>
               <p className="text-[11px] text-slate-500 font-bold mt-1">
-                صرفته {dailyTotals.fundsSpentCount} صناديق ({dailyTotals.totalSpentTransactions} حركة مصروفات)
+                صرفته <span className="bidi-ltr">{dailyTotals.fundsSpentCount}</span> صناديق (<span className="bidi-ltr">{dailyTotals.totalSpentTransactions}</span> حركة مصروفات)
               </p>
             </div>
 
             {/* Card 2: What was received today (الوارد والتغذية) */}
-            <div className="bg-white p-4 rounded-2xl border-2 border-blue-200 shadow-xs">
+            <div className="bg-white p-4 rounded-2xl border-2 border-blue-200 shadow-xs min-w-0">
               <div className="flex items-center justify-between text-blue-600 mb-1">
                 <span className="text-xs font-black uppercase">الوارد والتغذية المستلمة</span>
                 <ArrowDownRight size={18} />
               </div>
-              <p className="text-2xl font-black text-blue-700 font-mono">
-                {formatKWD(dailyTotals.totalIncome)} <span className="text-xs font-bold font-sans">د.ك</span>
+              <p className="fluid-kpi font-black text-blue-700 font-mono">
+                <span className="bidi-ltr">{formatKWD(dailyTotals.totalIncome)}</span> <span className="text-xs font-bold font-sans">د.ك</span>
               </p>
               <p className="text-[11px] text-slate-500 font-bold mt-1">
                 مقبوضات وتغذية عهد واردة للصناديق
@@ -1310,13 +1449,13 @@ export default function DailyJournal({
             </div>
 
             {/* Card 3: What funds owe / Custody Remaining (عليه إيه في ذمته) */}
-            <div className="bg-white p-4 rounded-2xl border-2 border-emerald-300 shadow-xs">
+            <div className="bg-white p-4 rounded-2xl border-2 border-emerald-300 shadow-xs min-w-0">
               <div className="flex items-center justify-between text-emerald-700 mb-1">
                 <span className="text-xs font-black uppercase">العهد القائمة (عليه إيه)</span>
                 <Wallet size={18} />
               </div>
-              <p className="text-2xl font-black text-emerald-800 font-mono">
-                {formatKWD(dailyTotals.totalClosing)} <span className="text-xs font-bold font-sans">د.ك</span>
+              <p className="fluid-kpi font-black text-emerald-800 font-mono">
+                <span className="bidi-ltr">{formatKWD(dailyTotals.totalClosing)}</span> <span className="text-xs font-bold font-sans">د.ك</span>
               </p>
               <p className="text-[11px] text-slate-500 font-bold mt-1">
                 صافي رصيد العهد المتبقية في ذمة أمناء الصناديق
@@ -1324,13 +1463,13 @@ export default function DailyJournal({
             </div>
 
             {/* Card 4: Opening balance of all funds (رصيد أول اليوم) */}
-            <div className="bg-slate-900 text-white p-4 rounded-2xl border border-slate-800 shadow-xs">
+            <div className="bg-slate-900 text-white p-4 rounded-2xl border border-slate-800 shadow-xs min-w-0">
               <div className="flex items-center justify-between text-slate-300 mb-1">
                 <span className="text-xs font-black uppercase">رصيد أول اليوم في الذمة</span>
                 <Coins size={18} className="text-amber-400" />
               </div>
-              <p className="text-2xl font-black text-amber-400 font-mono">
-                {formatKWD(dailyTotals.totalOpening)} <span className="text-xs font-bold font-sans">د.ك</span>
+              <p className="fluid-kpi font-black text-amber-400 font-mono">
+                <span className="bidi-ltr">{formatKWD(dailyTotals.totalOpening)}</span> <span className="text-xs font-bold font-sans">د.ك</span>
               </p>
               <p className="text-[11px] text-slate-400 font-bold mt-1">
                 الرصيد في ذمة الصناديق عند بداية اليوم
@@ -1340,13 +1479,13 @@ export default function DailyJournal({
         </div>
 
         {/* Section 1: Main Table (كل صندوق: صرف إيه وعليه إيه) */}
-        <div className="p-6">
+        <div className="p-4 sm:p-6">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
             <div>
               <div className="flex items-center gap-2">
                 <CalendarCheck2 size={20} className="text-emerald-600" />
                 <h2 className="text-base sm:text-lg font-black text-slate-900">
-                  أولاً: موقف كافة الصناديق والعهد بتاريخ {selectedDate} (صرف إيه وعليه إيه)
+                  أولاً: موقف كافة الصناديق والعهد بتاريخ <span className="bidi-ltr">{selectedDate}</span> (صرف إيه وعليه إيه)
                 </h2>
               </div>
               <p className="text-xs text-slate-500 font-medium mt-0.5">
@@ -1355,49 +1494,79 @@ export default function DailyJournal({
             </div>
 
             {/* Expand / Collapse All Details Buttons (no-print) */}
-            <div className="flex items-center gap-2 no-print">
+            <div className="flex flex-wrap items-center gap-2 no-print">
               <button
+                type="button"
                 onClick={expandAll}
-                className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-bold transition-all cursor-pointer"
+                className="min-h-[40px] px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-bold transition-all cursor-pointer whitespace-nowrap"
               >
                 فتح كافة بنود الصرف
               </button>
               <button
+                type="button"
                 onClick={collapseAll}
-                className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-bold transition-all cursor-pointer"
+                className="min-h-[40px] px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-bold transition-all cursor-pointer whitespace-nowrap"
               >
                 طي التفاصيل
               </button>
             </div>
           </div>
 
-          {loading ? (
-            <div className="py-20 text-center text-slate-400 flex flex-col items-center justify-center gap-3">
-              <RefreshCw size={32} className="animate-spin text-emerald-600" />
-              <p className="text-sm font-bold text-slate-700">جاري تجميع وحساب أرصدة ومصروفات الصناديق...</p>
+          {loading && allRows.length === 0 ? (
+            <div className="space-y-3 py-6">
+              {[1, 2, 3, 4].map((skeletonIdx) => (
+                <div key={skeletonIdx} className="h-14 bg-slate-100 rounded-xl animate-pulse" />
+              ))}
+              <p className="text-center text-xs font-bold text-slate-500 pt-2">
+                جاري تجميع وحساب أرصدة ومصروفات الصناديق من المصدر...
+              </p>
+            </div>
+          ) : error && allRows.length === 0 ? (
+            <div className="py-12 text-center bg-rose-50/70 rounded-2xl border border-rose-200 space-y-3">
+              <p className="text-sm font-black text-rose-800">{error}</p>
+              <button
+                type="button"
+                onClick={() => loadAllTransactions(true)}
+                className="min-h-[40px] px-5 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-black cursor-pointer"
+              >
+                إعادة المحاولة
+              </button>
             </div>
           ) : filteredFundRecords.length === 0 ? (
-            <div className="py-16 text-center text-slate-400 bg-slate-50/50 rounded-2xl border border-dashed border-slate-300">
-              <p className="text-sm font-bold text-slate-700">لا توجد صناديق مطابقة للفلاتر المحددة.</p>
+            <div className="py-16 text-center text-slate-500 bg-slate-50/50 rounded-2xl border border-dashed border-slate-300 space-y-3">
+              <p className="text-sm font-bold text-slate-700">
+                {hasActiveFilters
+                  ? 'لا توجد صناديق مطابقة للفلاتر أو البحث المحدد.'
+                  : 'لا توجد بيانات صناديق أو حركات مسجلة في السجل حالياً.'}
+              </p>
+              {hasActiveFilters && (
+                <button
+                  type="button"
+                  onClick={resetAllFilters}
+                  className="min-h-[40px] px-4 py-2 bg-slate-900 hover:bg-black text-white rounded-xl text-xs font-black cursor-pointer"
+                >
+                  عرض كافة الصناديق وإزالة الفلاتر
+                </button>
+              )}
             </div>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs text-right border-collapse">
+            <div className="overflow-x-auto max-h-[70vh] rounded-xl border border-slate-200">
+              <table className="w-full text-xs text-right border-collapse sticky-table">
                 <thead>
                   <tr className="bg-slate-100 text-slate-900 border-b-2 border-slate-300">
-                    <th className="py-3 px-2 w-10 text-center">م</th>
-                    <th className="py-3 px-3">الصندوق / أمين العهدة</th>
-                    <th className="py-3 px-3">الفرع التابع</th>
-                    <th className="py-3 px-3 font-bold text-slate-700 text-left">رصيد أول اليوم</th>
-                    <th className="py-3 px-3 font-black text-blue-700 text-left">الوارد اليوم (+)</th>
-                    <th className="py-3 px-4 font-black text-rose-700 text-left bg-rose-50/70">
+                    <th className="sticky-th py-3 px-2 w-10 text-center bg-slate-100">م</th>
+                    <th className="sticky-th sticky-col py-3 px-3 bg-slate-100">الصندوق / أمين العهدة</th>
+                    <th className="sticky-th py-3 px-3 bg-slate-100">الفرع التابع</th>
+                    <th className="sticky-th py-3 px-3 font-bold text-slate-700 text-left bg-slate-100">رصيد أول اليوم</th>
+                    <th className="sticky-th py-3 px-3 font-black text-blue-700 text-left bg-slate-100">الوارد اليوم (+)</th>
+                    <th className="sticky-th py-3 px-4 font-black text-rose-700 text-left bg-rose-50">
                       ما صرفه اليوم (صرف إيه) (-)
                     </th>
-                    <th className="py-3 px-4 font-black text-emerald-800 text-left bg-emerald-50/70">
+                    <th className="sticky-th py-3 px-4 font-black text-emerald-800 text-left bg-emerald-50">
                       ما عليه في ذمته (عليه إيه)
                     </th>
-                    <th className="py-3 px-3">بيان بنود ما صُرف</th>
-                    <th className="py-3 px-2.5 text-center no-print w-16">تفاصيل</th>
+                    <th className="sticky-th py-3 px-3 bg-slate-100">بيان بنود ما صُرف</th>
+                    <th className="sticky-th py-3 px-2.5 text-center no-print w-20 bg-slate-100">تفاصيل</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200">

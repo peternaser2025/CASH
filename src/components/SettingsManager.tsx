@@ -39,7 +39,7 @@ import {
   Award,
   CheckCircle
 } from 'lucide-react';
-import { gasService } from '../services/gasService';
+import { gasService, GasHealthCheckResult, validateGasUrlLocal } from '../services/gasService';
 import { 
   BranchSetting, 
   CategorySetting, 
@@ -50,6 +50,7 @@ import {
 } from '../types';
 import { GOOGLE_APPS_SCRIPT_FULL_CODE } from '../utils/googleAppsScriptCode';
 import { formatKWD } from '../utils/format';
+import { formatKuwaitDateTime } from '../utils/kuwaitTime';
 
 interface SettingsManagerProps {
   onRefreshParentState?: () => void;
@@ -105,14 +106,12 @@ export default function SettingsManager({ onRefreshParentState }: SettingsManage
   });
   const [companySavedSuccess, setCompanySavedSuccess] = useState<boolean>(false);
 
-  // GAS WebApp URL & Connection Testing
+  // GAS WebApp URL & Connection Testing (Read-Only Health Metadata)
   const [gasUrlInput, setGasUrlInput] = useState<string>(gasService.getGasUrl());
+  const [gasUrlValidationError, setGasUrlValidationError] = useState<string | null>(null);
   const [connectionStatus, setConnectionStatus] = useState<{
     tested: boolean;
-    success?: boolean;
-    latencyMs?: number;
-    message?: string;
-    error?: string;
+    result?: GasHealthCheckResult;
   }>({ tested: false });
   const [testingConn, setTestingConn] = useState<boolean>(false);
 
@@ -176,16 +175,26 @@ export default function SettingsManager({ onRefreshParentState }: SettingsManage
 
   useEffect(() => {
     loadSettings();
-    // Test initial connection passively
-    gasService.testConnection().then(res => {
+    // Test initial connection passively (read-only health check)
+    gasService.checkHealthReadOnly().then(res => {
       setConnectionStatus({
         tested: true,
-        success: res.success,
-        latencyMs: res.latencyMs,
-        message: res.message,
-        error: res.error
+        result: res
       });
-    }).catch(() => {});
+    }).catch((err: any) => {
+      setConnectionStatus({
+        tested: true,
+        result: {
+          success: false,
+          connected: false,
+          status: 'error',
+          reasonCode: 'CORS_OR_NETWORK',
+          readOnly: true,
+          checkedAt: new Date().toISOString(),
+          error: err?.message || 'تعذر فحص الاتصال المبدئي مع Google Sheets'
+        }
+      });
+    });
   }, []);
 
   // Save Settings
@@ -219,21 +228,33 @@ export default function SettingsManager({ onRefreshParentState }: SettingsManage
   };
 
   const handleTestConnection = async (urlToTest?: string) => {
+    const target = (urlToTest ?? gasUrlInput).trim();
+    const localCheck = validateGasUrlLocal(target);
+    if (!localCheck.valid && localCheck.error) {
+      setGasUrlValidationError(`${localCheck.error}${localCheck.actionRequiredAr ? ` ${localCheck.actionRequiredAr}` : ''}`);
+    } else {
+      setGasUrlValidationError(null);
+    }
+
     setTestingConn(true);
     try {
-      const res = await gasService.testConnection(urlToTest || gasUrlInput);
+      const res = await gasService.checkHealthReadOnly(target);
       setConnectionStatus({
         tested: true,
-        success: res.success,
-        latencyMs: res.latencyMs,
-        message: res.message,
-        error: res.error
+        result: res
       });
     } catch (err: any) {
       setConnectionStatus({
         tested: true,
-        success: false,
-        error: err.message || 'فشل الاتصال برابط WebApp'
+        result: {
+          success: false,
+          connected: false,
+          status: 'error',
+          reasonCode: 'CORS_OR_NETWORK',
+          readOnly: true,
+          checkedAt: new Date().toISOString(),
+          error: err.message || 'فشل الاتصال برابط WebApp'
+        }
       });
     } finally {
       setTestingConn(false);
@@ -241,11 +262,35 @@ export default function SettingsManager({ onRefreshParentState }: SettingsManage
   };
 
   const handleSaveCustomGasUrl = async () => {
-    gasService.setGasUrl(gasUrlInput);
-    await handleTestConnection(gasUrlInput);
+    const trimmed = gasUrlInput.trim();
+    const localCheck = validateGasUrlLocal(trimmed);
+    if (!localCheck.valid) {
+      const errText = `${localCheck.error || 'رابط غير صالح'}${localCheck.actionRequiredAr ? ` — ${localCheck.actionRequiredAr}` : ''}`;
+      setGasUrlValidationError(errText);
+      setConnectionStatus({
+        tested: true,
+        result: {
+          success: false,
+          connected: false,
+          status: 'error',
+          reasonCode: localCheck.reasonCode || 'INVALID_URL',
+          urlType: localCheck.urlType,
+          readOnly: true,
+          checkedAt: new Date().toISOString(),
+          error: localCheck.error,
+          actionRequiredAr: localCheck.actionRequiredAr
+        }
+      });
+      return;
+    }
+    setGasUrlValidationError(null);
+    gasService.setGasUrl(localCheck.normalizedUrl || trimmed);
+    setGasUrlInput(localCheck.normalizedUrl || trimmed);
+    await handleTestConnection(localCheck.normalizedUrl || trimmed);
   };
 
   const handleResetGasUrl = async () => {
+    setGasUrlValidationError(null);
     const defaultUrl = gasService.resetGasUrl();
     setGasUrlInput(defaultUrl);
     await handleTestConnection(defaultUrl);
@@ -576,25 +621,33 @@ export default function SettingsManager({ onRefreshParentState }: SettingsManage
           <div className="flex flex-wrap items-center gap-3">
             {/* Live Status Pill */}
             <div className={`flex items-center gap-2 px-3.5 py-2 rounded-xl border text-xs font-bold ${
-              connectionStatus.tested && connectionStatus.success
+              testingConn || !connectionStatus.tested
+                ? 'bg-[#F0F2F5] text-[#65676B] border-[#E4E6EB]'
+                : connectionStatus.result?.success
                 ? 'bg-[#E3FCEF] text-[#00875A] border-[#ABF5D1]'
-                : connectionStatus.tested && !connectionStatus.success
-                ? 'bg-[#FEE2E2] text-[#DC2626] border-[#FECACA]'
-                : 'bg-[#F0F2F5] text-[#65676B] border-[#E4E6EB]'
+                : 'bg-[#FEE2E2] text-[#DC2626] border-[#FECACA]'
             }`}>
               <span className={`w-2 h-2 rounded-full ${
-                connectionStatus.tested && connectionStatus.success
+                testingConn || !connectionStatus.tested
+                  ? 'bg-[#FFAB00]'
+                  : connectionStatus.result?.success
                   ? 'bg-[#00875A] animate-pulse'
-                  : connectionStatus.tested && !connectionStatus.success
-                  ? 'bg-[#DC2626]'
-                  : 'bg-[#FFAB00]'
+                  : 'bg-[#DC2626]'
               }`}></span>
               <span>
-                {connectionStatus.tested && connectionStatus.success
-                  ? `جوجل شيت متصل (${connectionStatus.latencyMs || 0}ms)`
-                  : connectionStatus.tested && !connectionStatus.success
-                  ? 'تعذر الاتصال بالسكريبت'
-                  : 'جاري فحص الاتصال...'}
+                {testingConn || !connectionStatus.tested
+                  ? 'جاري فحص صحة الاتصال...'
+                  : connectionStatus.result?.success
+                  ? `جوجل شيت متصل (${connectionStatus.result.latencyMs ?? 0}ms${
+                      typeof connectionStatus.result.expectedSheetsPresent === 'number'
+                        ? ` • ${connectionStatus.result.expectedSheetsPresent}/${connectionStatus.result.expectedSheetsTotal ?? 7} شيت`
+                        : ''
+                    })`
+                  : connectionStatus.result?.reasonCode === 'AUTH_REDIRECT_302'
+                  ? 'يتطلب صلاحية وصول عام (Anyone) في النشر'
+                  : connectionStatus.result?.reasonCode === 'DEV_URL'
+                  ? 'الرابط /dev (استخدم رابط /exec)'
+                  : 'تعذر الاتصال بالسكريبت'}
               </span>
             </div>
 
@@ -1439,46 +1492,123 @@ export default function SettingsManager({ onRefreshParentState }: SettingsManage
             </div>
 
             {/* URL input field */}
-            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
-              <div className="relative flex-1">
-                <Globe size={16} className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
-                <input
-                  type="text"
-                  value={gasUrlInput}
-                  onChange={(e) => setGasUrlInput(e.target.value)}
-                  placeholder="https://script.google.com/macros/s/.../exec"
-                  className="w-full pr-10 pl-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono font-bold text-slate-800 focus:outline-none focus:border-emerald-500 focus:bg-white transition-all text-left"
-                  dir="ltr"
-                />
+            <div className="space-y-2">
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+                <div className="relative flex-1">
+                  <Globe size={16} className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
+                  <input
+                    type="text"
+                    value={gasUrlInput}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setGasUrlInput(val);
+                      const check = validateGasUrlLocal(val);
+                      if (!check.valid && val.trim()) {
+                        setGasUrlValidationError(check.error || null);
+                      } else {
+                        setGasUrlValidationError(null);
+                      }
+                    }}
+                    placeholder="https://script.google.com/macros/s/.../exec"
+                    className="w-full min-h-[42px] pr-10 pl-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono font-bold text-slate-800 focus:outline-none focus:border-emerald-500 focus:bg-white transition-all text-left"
+                    dir="ltr"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={handleSaveCustomGasUrl}
+                  disabled={testingConn}
+                  className="min-h-[42px] px-5 py-2.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white rounded-xl text-xs font-black transition-all shadow-xs active:scale-95 cursor-pointer whitespace-nowrap"
+                >
+                  تحديث وحفظ الرابط
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={handleSaveCustomGasUrl}
-                className="px-5 py-2.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-black transition-all shadow-xs active:scale-95 cursor-pointer whitespace-nowrap"
-              >
-                تحديث وحفظ الرابط
-              </button>
+              {gasUrlValidationError && (
+                <p className="text-[11px] font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+                  ⚠️ {gasUrlValidationError}
+                </p>
+              )}
             </div>
 
-            {/* Connection feedback box */}
-            {connectionStatus.tested && (
-              <div className={`p-4 rounded-2xl border text-xs font-bold flex items-center justify-between gap-3 ${
-                connectionStatus.success
-                  ? 'bg-emerald-50 text-emerald-900 border-emerald-300'
-                  : 'bg-rose-50 text-rose-900 border-rose-300'
+            {/* Connection feedback box (Strictly Read-Only Metadata — zero PII/amounts/secrets) */}
+            {connectionStatus.tested && connectionStatus.result && (
+              <div className={`p-4 rounded-2xl border text-xs font-bold space-y-3 ${
+                connectionStatus.result.success
+                  ? 'bg-emerald-50 text-emerald-950 border-emerald-300'
+                  : 'bg-rose-50 text-rose-950 border-rose-300'
               }`}>
-                <div className="flex items-center gap-2.5">
-                  {connectionStatus.success ? (
-                    <CheckCircle2 size={18} className="text-emerald-600 shrink-0" />
-                  ) : (
-                    <AlertTriangle size={18} className="text-rose-600 shrink-0" />
-                  )}
-                  <span>{connectionStatus.success ? connectionStatus.message : connectionStatus.error}</span>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    {connectionStatus.result.success ? (
+                      <CheckCircle2 size={18} className="text-emerald-600 shrink-0 mt-0.5" />
+                    ) : (
+                      <AlertTriangle size={18} className="text-rose-600 shrink-0 mt-0.5" />
+                    )}
+                    <div className="space-y-1 min-w-0">
+                      <p className="leading-relaxed">
+                        {connectionStatus.result.success
+                          ? (connectionStatus.result.message || 'اتصال قراءة فقط سليم مع Google Sheets')
+                          : (connectionStatus.result.error || 'تعذر التحقق من اتصال Google Sheets')}
+                      </p>
+                      {connectionStatus.result.actionRequiredAr && (
+                        <p className="text-[11px] opacity-90 leading-relaxed font-semibold">
+                          الإجراء المطلوب: {connectionStatus.result.actionRequiredAr}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <span className="font-mono text-[11px] bg-white/80 px-2.5 py-1 rounded-lg border border-slate-200 text-slate-700 bidi-ltr">
+                      {connectionStatus.result.reasonCode}
+                    </span>
+                    {connectionStatus.result.latencyMs !== undefined && (
+                      <span className="font-mono text-[11px] bg-white/80 px-2.5 py-1 rounded-lg border border-slate-200 text-slate-700">
+                        الاستجابة: <span className="bidi-ltr">{connectionStatus.result.latencyMs}ms</span>
+                      </span>
+                    )}
+                  </div>
                 </div>
-                {connectionStatus.latencyMs !== undefined && (
-                  <span className="font-mono text-[11px] bg-white/80 px-2.5 py-1 rounded-lg border border-slate-200 text-slate-700">
-                    زمن الاستجابة: {connectionStatus.latencyMs}ms
-                  </span>
+
+                {connectionStatus.result.success && (
+                  <div className="pt-2 border-t border-emerald-200/70 space-y-2">
+                    <div className="flex flex-wrap items-center gap-3 text-[11px] text-emerald-900">
+                      {typeof connectionStatus.result.expectedSheetsPresent === 'number' && (
+                        <span>
+                          الشيتات المتوفرة: <span className="bidi-ltr font-mono font-black">{connectionStatus.result.expectedSheetsPresent}/{connectionStatus.result.expectedSheetsTotal ?? 7}</span>
+                        </span>
+                      )}
+                      {typeof connectionStatus.result.totalRows === 'number' && (
+                        <span>
+                          إجمالي الصفوف: <span className="bidi-ltr font-mono font-black">{connectionStatus.result.totalRows}</span>
+                        </span>
+                      )}
+                      {(connectionStatus.result.lastReadAt || connectionStatus.result.checkedAt) && (
+                        <span>
+                          آخر قراءة: <span className="bidi-ltr font-mono">{formatKuwaitDateTime(connectionStatus.result.lastReadAt || connectionStatus.result.checkedAt)}</span>
+                        </span>
+                      )}
+                    </div>
+
+                    {connectionStatus.result.expectedSheets && connectionStatus.result.expectedSheets.length > 0 && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 pt-1">
+                        {connectionStatus.result.expectedSheets.map((s) => (
+                          <div
+                            key={s.key}
+                            className={`px-2.5 py-1.5 rounded-xl border text-[11px] flex items-center justify-between gap-2 ${
+                              s.exists
+                                ? 'bg-white/85 border-emerald-200 text-emerald-900'
+                                : 'bg-amber-50 border-amber-200 text-amber-900'
+                            }`}
+                          >
+                            <span className="truncate">{s.labelAr}</span>
+                            <span className="font-mono text-[10px] shrink-0 bidi-ltr">
+                              {s.exists ? `${s.rowCount} صف` : 'غير موجود'}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 )}
               </div>
             )}

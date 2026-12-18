@@ -1,3 +1,6 @@
+import { calculateRowCashFlow, isTransferType, isSettlementTransactionType } from '../src/utils/format';
+import { toFils } from '../src/utils/money';
+
 export interface ReconciliationResultItem {
   entityType: 'employee' | 'branch';
   name: string;
@@ -19,6 +22,7 @@ export interface FullReconciliationReport {
   isSystemBalanced: boolean;
   totalDiscrepancyFils: number;
   totalDiscrepancyKWD: number;
+  transferSymmetryDiffFils: number;
   totalTransactionsEvaluated: number;
   items: ReconciliationResultItem[];
 }
@@ -30,25 +34,37 @@ export function performReconciliation(
 ): FullReconciliationReport {
   const items: ReconciliationResultItem[] = [];
   let totalDiscrepancyFils = 0;
+  let totalTransferInFils = 0;
+  let totalTransferOutFils = 0;
 
-  // 1. Employee Reconciliation
+  // Verify transfer custody symmetry across all rows
+  transactions.forEach(t => {
+    const flow = calculateRowCashFlow(t);
+    const isTrf = t.type === 'Transfer-In' || t.type === 'Transfer-Out' || isTransferType(t.type || '', t.category, t.description);
+    if (isTrf) {
+      totalTransferInFils += flow.incomeFils;
+      totalTransferOutFils += flow.expenseFils;
+    }
+  });
+
+  // 1. Employee Reconciliation using exact cash-flow rules (unpaid accruals excluded from cash box,
+  // transfers custody-to-custody only, settlements deduct cash without doubling OPEX)
   employees.forEach((emp) => {
-    const empTxs = transactions.filter(t => t.employee === emp.name);
-    
+    const empNorm = emp.name.trim().toLowerCase();
+    const empTxs = transactions.filter(t => String(t.employee || '').trim().toLowerCase() === empNorm);
+
     let incFils = 0;
     let expFils = 0;
 
     empTxs.forEach(t => {
-      const fils = Math.round((parseFloat(t.amount) || 0) * 1000);
-      const isInc = t.type === 'Income' || t.type === 'Transfer-In' || t.type === 'إيراد' || t.type === 'تغذية عهدة';
-      const isExp = t.type === 'Expense' || t.type === 'Transfer-Out' || t.type === 'مصروف';
-
-      if (isInc) incFils += fils;
-      if (isExp) expFils += fils;
+      const flow = calculateRowCashFlow(t);
+      incFils += flow.incomeFils;
+      // Cash custody impact only: unpaid credit accruals do NOT reduce physical cash
+      expFils += flow.cashExpenseFils;
     });
 
     const calculatedBalanceFils = incFils - expFils;
-    const storedBalanceFils = Math.round((emp.balance || 0) * 1000);
+    const storedBalanceFils = toFils(emp.balance || 0);
     const diffFils = storedBalanceFils - calculatedBalanceFils;
 
     const isBalanced = diffFils === 0;
@@ -73,11 +89,14 @@ export function performReconciliation(
     });
   });
 
+  const transferSymmetryDiffFils = totalTransferInFils - totalTransferOutFils;
+
   return {
     timestamp: new Date().toISOString(),
     isSystemBalanced: totalDiscrepancyFils === 0,
     totalDiscrepancyFils,
     totalDiscrepancyKWD: totalDiscrepancyFils / 1000,
+    transferSymmetryDiffFils,
     totalTransactionsEvaluated: transactions.length,
     items
   };

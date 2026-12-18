@@ -1,5 +1,6 @@
 import React from 'react';
-import { CompanyPrintProfile, getCompanyProfile } from '../../utils/printConfig';
+import { ApprovalStatus, CompanyPrintProfile, getCompanyProfile } from '../../utils/printConfig';
+import { getKuwaitTodayISO } from '../../utils/kuwaitTime';
 
 interface PrintSignaturesProps {
   showStamp?: boolean;
@@ -9,19 +10,23 @@ interface PrintSignaturesProps {
   approvedBy?: string;
   receivedBy?: string;
   customStampText?: string;
+  approvalStatus?: ApprovalStatus;
 }
 
 export default function PrintSignatures({
-  showStamp = true,
+  showStamp = false,
   profile,
   preparedBy = 'المحاسب المسؤول',
   auditedBy = 'أمين العهدة / الصندوق',
   approvedBy = 'المدير المالي العام',
   receivedBy = 'المستلم / صاحب العلاقة',
-  customStampText
+  customStampText,
+  approvalStatus = 'draft'
 }: PrintSignaturesProps) {
   const comp = profile || getCompanyProfile();
-  const currentDate = new Date().toLocaleDateString('ar-KW');
+  const currentDate = getKuwaitTodayISO();
+  const isApproved = approvalStatus === 'approved';
+  const canRenderStamp = Boolean(showStamp && isApproved);
 
   return (
     <div className="w-full pt-6 mt-6 border-t-2 border-dashed border-slate-300 page-break-inside-avoid print:mt-4 print:pt-4">
@@ -55,8 +60,8 @@ export default function PrintSignatures({
             <p className="text-[9px] text-slate-400 font-mono">Financial Director</p>
           </div>
 
-          {/* Official Stamp Graphic overlay if enabled */}
-          {showStamp && (
+          {/* Official Stamp Graphic overlay ONLY when approved */}
+          {canRenderStamp && (
             <div className="absolute inset-0 flex items-center justify-center pointer-events-none opacity-85">
               <div className="w-20 h-20 rounded-full border-2 border-dashed border-emerald-700/80 p-1 flex flex-col items-center justify-center text-center transform -rotate-12 bg-white/70 shadow-xs">
                 <span className="text-[7px] font-black text-emerald-900 leading-tight">
@@ -64,9 +69,9 @@ export default function PrintSignatures({
                 </span>
                 <div className="h-[1px] w-12 bg-emerald-700/60 my-0.5" />
                 <span className="text-[8px] font-black text-emerald-700 tracking-wider">
-                  {customStampText || '★ مُـعـتـمـد ★'}
+                  {customStampText || comp.stampText || '★ مُـعـتـمـد ★'}
                 </span>
-                <span className="text-[6px] font-mono font-bold text-emerald-800">
+                <span className="text-[6px] font-mono font-bold text-emerald-800 bidi-ltr">
                   {currentDate}
                 </span>
               </div>
@@ -74,7 +79,9 @@ export default function PrintSignatures({
           )}
 
           <div className="border-t border-slate-400 pt-1 relative z-10">
-            <span className="text-[9px] text-slate-400 block font-bold">الاعتماد والختم</span>
+            <span className="text-[9px] text-slate-400 block font-bold">
+              {canRenderStamp ? 'مُعتمد ومختوم' : 'الاعتماد والختم (يتطلب موافقة)'}
+            </span>
           </div>
         </div>
 
@@ -91,14 +98,16 @@ export default function PrintSignatures({
       </div>
 
       {/* Footer Legal/Audit Notice */}
-      <div className="flex flex-col sm:flex-row items-center justify-between text-[9px] text-slate-400 pt-3 mt-3 border-t border-slate-200 font-mono">
+      <div className="flex flex-col sm:flex-row items-center justify-between text-[9px] text-slate-400 pt-3 mt-3 border-t border-slate-200 font-mono gap-1">
         <span>
-          {comp.companyNameAr} — المنظومة المحاسبية المعتمدة للعهد والمصروفات المالية
+          {comp.companyNameAr} — المنظومة المحاسبية للعهد والمصروفات المالية
         </span>
         <span>
-          وثيقة رقمية معتمدة تم إصدارها آلياً بتاريخ {currentDate}
+          {isApproved ? 'وثيقة معتمدة صادرة بتاريخ ' : 'مسودة مراجعة صادرة بتاريخ '}
+          <span className="bidi-ltr">{currentDate}</span>
         </span>
       </div>
     </div>
   );
 }
+

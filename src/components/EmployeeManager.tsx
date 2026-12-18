@@ -2,9 +2,12 @@ import React, { useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { UserPlus, CheckCircle2, AlertCircle, Loader2, ShieldCheck, UserCheck, Search, Trash2, Key, Copy, Check, FileSpreadsheet, Lock, CalendarClock, X, Printer, Award } from 'lucide-react';
 import { gasService } from '../services/gasService';
+import { invalidateCanonicalData } from '../services/canonicalDataService';
 import { EmployeeBalance } from '../types';
 import { formatKWD } from '../utils/format';
 import { exportReportToExcel } from '../utils/excelExport';
+import { getKuwaitTodayISO, getKuwaitYearMonth, isSuspenseAccountName } from '../utils/kuwaitTime';
+import { GOOGLE_APPS_SCRIPT_FULL_CODE } from '../utils/googleAppsScriptCode';
 import VoucherModal, { VoucherData } from './VoucherModal';
 
 interface EmployeeManagerProps {
@@ -34,28 +37,25 @@ export default function EmployeeManager({ balances, onRefresh }: EmployeeManager
     bookBalance: 0
   });
 
-  const [closingMonth, setClosingMonth] = useState<string>(() => {
-    const d = new Date();
-    const mm = String(d.getMonth() + 1).padStart(2, '0');
-    return `${d.getFullYear()}-${mm}`;
-  });
+  const [closingMonth, setClosingMonth] = useState<string>(() => getKuwaitYearMonth());
   const [actualBalanceInput, setActualBalanceInput] = useState<string>('');
   const [closingNotes, setClosingNotes] = useState<string>('');
   const [isSavingClosing, setIsSavingClosing] = useState<boolean>(false);
+  const [pendingDeleteEmployee, setPendingDeleteEmployee] = useState<string | null>(null);
 
   const handleSaveCashClosing = async () => {
     if (!closingModal.employeeName) return;
     setIsSavingClosing(true);
-    
+
     const bookBal = closingModal.bookBalance;
     const actualBal = parseFloat(actualBalanceInput) || 0;
     const diff = actualBal - bookBal;
-    
+
     let type: 'Expense' | 'Income' = 'Expense';
-    let category = 'إغلاق وتصفية صندوق';
+    const category = 'إغلاق وتصفية صندوق';
     let amount = Math.abs(diff);
     let statusText = '';
-    
+
     if (diff < 0) {
       statusText = `[عجز صندوق: -${Math.abs(diff).toFixed(3)} د.ك]`;
       type = 'Expense';
@@ -67,11 +67,11 @@ export default function EmployeeManager({ balances, onRefresh }: EmployeeManager
       type = 'Expense';
       amount = 0;
     }
-    
+
     const description = `إغلاق وتصفية رصيد صندوق شهر ${closingMonth} - الرصيد الدفتري: ${bookBal.toFixed(3)} د.ك | الرصيد الفعلي المجرود: ${actualBal.toFixed(3)} د.ك ${statusText} ${closingNotes ? '- ملاحظات: ' + closingNotes : ''}`;
 
     const res = await gasService.addTransaction({
-      date: new Date().toISOString().split('T')[0],
+      date: getKuwaitTodayISO(),
       employee: closingModal.employeeName,
       branch: '',
       category,
@@ -82,711 +82,23 @@ export default function EmployeeManager({ balances, onRefresh }: EmployeeManager
     });
 
     if (res.success) {
-      alert(`تم إغلاق وتصفية صندوق ${closingModal.employeeName} لشهر ${closingMonth} بنجاح بالرصيد الفعلي (${actualBal.toFixed(3)} د.ك)`);
+      invalidateCanonicalData();
+      setStatus({
+        type: 'success',
+        message: `تم إغلاق وتصفية صندوق ${closingModal.employeeName} لشهر ${closingMonth} بنجاح بالرصيد الفعلي (${actualBal.toFixed(3)} د.ك)`
+      });
       setClosingModal({ isOpen: false, employeeName: '', bookBalance: 0 });
       onRefresh();
     } else {
-      alert(`حدث خطأ أثناء حفظ التصفية: ${res.error || 'خطأ غير معروف'}`);
+      setStatus({
+        type: 'error',
+        message: `حدث خطأ أثناء حفظ التصفية: ${res.error || 'خطأ غير معروف'}`
+      });
     }
     setIsSavingClosing(false);
   };
 
-  const gasScriptCode = `/*
-  ========================================================================
-  كود الـ Google Apps Script الكامل والحديث للنظام المالي (إصدار متكامل تلقائي)
-  ========================================================================
-  1. افتح ملف Google Sheet (الاكسيل الخاص بك)
-  2. اضغط على "Extensions" (الإضافات) ثم اختر "Apps Script"
-  3. احذف أي كود قديم موجود هناك تماماً
-  4. الصق هذا الكود بالكامل ومباشرة
-  5. اضغط على زر الحفظ (أيقونة الديسك)
-  6. اضغط على زر "Deploy" ثم "New Deployment"
-  7. اختر نوع التثبيت "Web app"
-  8. اضبط الخيارات التالية:
-     - Execute as: "Me (بريدك الإلكتروني)"
-     - Who has access: "Anyone"
-  9. اضغط "Deploy" ووافق على الصلاحيات، ثم انسخ رابط الـ Web App وضعه في إعدادات النظام!
-*/
-
-function doGet(e) {
-  return handleRequest(e, "GET");
-}
-
-function doPost(e) {
-  return handleRequest(e, "POST");
-}
-
-function handleRequest(e, method) {
-  var headers = {
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type",
-    "Access-Control-Max-Age": "86400"
-  };
-  
-  try {
-    var ss = SpreadsheetApp.getActiveSpreadsheet();
-    
-    // تهيئة الجداول الرئيسية تلقائياً إن لم تكن موجودة
-    getOrCreateBalancesSheet(ss);
-    getOrCreateUsersSheet(ss);
-    getOrCreateSettingsSheet(ss);
-    
-    if (method === "GET") {
-      // إرجاع أرصدة الموظفين
-      var balances = fetchBalances(ss);
-      return ContentService.createTextOutput(JSON.stringify(balances))
-        .setMimeType(ContentService.MimeType.JSON)
-        .setHeaders(headers);
-    }
-    
-    // POST request
-    var requestData = JSON.parse(e.postData.contents);
-    var action = requestData.action;
-    var result = { success: false, error: "عملية غير معروفة" };
-    
-    if (action === "login") {
-      result = checkUserLogin(ss, requestData.email, requestData.password);
-    } else if (action === "addUser") {
-      result = addUser(ss, requestData.email, requestData.password, requestData.displayName, requestData.role);
-    } else if (action === "addEmployee") {
-      result = addEmployee(ss, requestData.name);
-    } else if (action === "deleteEmployee") {
-      result = deleteEmployee(ss, requestData.name);
-    } else if (action === "add") {
-      result = addTransaction(ss, requestData.data);
-    } else if (action === "update") {
-      result = updateTransaction(ss, requestData.id, requestData.data);
-    } else if (action === "delete") {
-      result = deleteTransaction(ss, requestData.id);
-    } else if (action === "report") {
-      result = generateReport(ss, requestData.filters);
-    } else if (action === "getSettings") {
-      result = getSettings(ss);
-    } else if (action === "updateSettings") {
-      result = updateSettings(ss, requestData.branches, requestData.categories);
-    } else if (action === "archiveFiscalYear") {
-      result = archiveFiscalYear(ss, requestData.year, requestData.onlyCompleted);
-    }
-    
-    return ContentService.createTextOutput(JSON.stringify(result))
-      .setMimeType(ContentService.MimeType.JSON)
-      .setHeaders(headers);
-      
-  } catch (err) {
-    return ContentService.createTextOutput(JSON.stringify({ success: false, error: err.toString() }))
-      .setMimeType(ContentService.MimeType.JSON)
-      .setHeaders(headers);
-  }
-}
-
-// إنشاء وتجهيز جدول المستخدمين تلقائياً
-function getOrCreateUsersSheet(ss) {
-  var sheet = ss.getSheetByName("Users");
-  if (!sheet) {
-    sheet = ss.insertSheet("Users");
-    sheet.appendRow(["Email", "Password", "DisplayName", "Role"]);
-    sheet.appendRow(["peter_naser@yahoo.com", "P0182671648n$", "المدير العام (مسؤول)", "admin"]);
-    sheet.getRange("A1:D1").setFontWeight("bold").setBackground("#D5E8D4");
-    sheet.setGridlinesActive(true);
-  }
-  return sheet;
-}
-
-// إنشاء وتجهيز جدول الأرصدة تلقائياً
-function getOrCreateBalancesSheet(ss) {
-  var sheet = ss.getSheetByName("Balances");
-  if (!sheet) {
-    sheet = ss.insertSheet("Balances");
-    sheet.appendRow(["Employee", "Balance"]);
-    sheet.getRange("A1:B1").setFontWeight("bold").setBackground("#D5E8D4");
-    sheet.setGridlinesActive(true);
-  }
-  return sheet;
-}
-
-// إنشاء وتجهيز جدول الإعدادات تلقائياً
-function getOrCreateSettingsSheet(ss) {
-  var sheet = ss.getSheetByName("Settings");
-  if (!sheet) {
-    sheet = ss.insertSheet("Settings");
-    sheet.appendRow(["Key", "Value"]);
-    sheet.appendRow(["Branches", "المكتب الرئيسي,فرع السالمية,فرع حولي,فرع الفروانية,فرع الأحمدي"]);
-    sheet.appendRow(["Categories", "سلفة عهدة,تسوية مصروفات,تغذية نقدية,مشتريات مكتبية,صيانة,أخرى"]);
-    sheet.getRange("A1:B1").setFontWeight("bold").setBackground("#D5E8D4");
-    sheet.setGridlinesActive(true);
-  }
-  return sheet;
-}
-
-// دالة التحقق من تسجيل الدخول
-function checkUserLogin(ss, email, password) {
-  var sheet = ss.getSheetByName("Users");
-  var data = sheet.getDataRange().getValues();
-  for (var i = 1; i < data.length; i++) {
-    var dbEmail = String(data[i][0]).trim().toLowerCase();
-    var dbPassword = String(data[i][1]).trim();
-    var dbDisplayName = data[i][2] || "مسؤول النظام";
-    var dbRole = data[i][3] || "user";
-    
-    if (dbEmail === String(email).trim().toLowerCase() && dbPassword === String(password).trim()) {
-      return { success: true, displayName: dbDisplayName, role: dbRole };
-    }
-  }
-  return { success: false, error: "البريد الإلكتروني أو كلمة المرور غير صحيحة" };
-}
-
-// إضافة مستخدم جديد للنظام من لوحة التحكم تلقائياً
-function addUser(ss, email, password, displayName, role) {
-  var sheet = ss.getSheetByName("Users");
-  var data = sheet.getDataRange().getValues();
-  for (var i = 1; i < data.length; i++) {
-    if (String(data[i][0]).trim().toLowerCase() === String(email).trim().toLowerCase()) {
-      sheet.getRange(i + 1, 2).setValue(password);
-      sheet.getRange(i + 1, 3).setValue(displayName);
-      sheet.getRange(i + 1, 4).setValue(role);
-      return { success: true, updated: true };
-    }
-  }
-  sheet.appendRow([email, password, displayName, role]);
-  return { success: true };
-}
-
-// دالة جلب الأرصدة وقائمة الموظفين المتطابقة 100% مع تبويبات الموظفين
-function fetchBalances(ss) {
-  var sheets = ss.getSheets();
-  var ignoreSheets = ["Users", "Balances", "Settings", "Dashboard", "Sheet1", "عمليات", "employee", "البيانات", "Sheet2", "Sheet3"];
-  var list = [];
-  var addedNames = {};
-  
-  for (var k = 0; k < sheets.length; k++) {
-    var sheet = sheets[k];
-    var name = sheet.getName();
-    if (ignoreSheets.indexOf(name) !== -1) continue;
-    
-    var lastRow = sheet.getLastRow();
-    var bal = 0;
-    if (lastRow > 1) {
-      bal = parseFloat(sheet.getRange(lastRow, 8).getValue()) || 0;
-    }
-    list.push([name, bal]);
-    addedNames[name.toLowerCase()] = true;
-    
-    updateEmployeeBalanceInSheet(ss, name, bal);
-  }
-
-  var balancesSheet = ss.getSheetByName("Balances");
-  if (balancesSheet) {
-    var bData = balancesSheet.getDataRange().getValues();
-    for (var i = 1; i < bData.length; i++) {
-      var bName = String(bData[i][0]).trim();
-      var bBal = parseFloat(bData[i][1]) || 0;
-      if (bName && ignoreSheets.indexOf(bName) === -1 && !addedNames[bName.toLowerCase()]) {
-        list.push([bName, bBal]);
-        addedNames[bName.toLowerCase()] = true;
-      }
-    }
-  }
-
-  return list;
-}
-
-// دالة جلب الإعدادات (الفروع والتصنيفات)
-function getSettings(ss) {
-  var sheet = ss.getSheetByName("Settings");
-  var data = sheet.getDataRange().getValues();
-  var branches = [];
-  var categories = [];
-  for (var i = 1; i < data.length; i++) {
-    var key = String(data[i][0]).trim();
-    var val = String(data[i][1]).trim();
-    if (key === "Branches") {
-      branches = val.split(",").map(function(s) { return s.trim(); });
-    } else if (key === "Categories") {
-      categories = val.split(",").map(function(s) { return s.trim(); });
-    }
-  }
-  return { branches: branches, categories: categories };
-}
-
-// تحديث الإعدادات
-function updateSettings(ss, branches, categories) {
-  var sheet = ss.getSheetByName("Settings");
-  var data = sheet.getDataRange().getValues();
-  var branchesStr = branches.join(",");
-  var categoriesStr = categories.join(",");
-  
-  var branchFound = false;
-  var catFound = false;
-  
-  for (var i = 1; i < data.length; i++) {
-    var key = String(data[i][0]).trim();
-    if (key === "Branches") {
-      sheet.getRange(i + 1, 2).setValue(branchesStr);
-      branchFound = true;
-    } else if (key === "Categories") {
-      sheet.getRange(i + 1, 2).setValue(categoriesStr);
-      catFound = true;
-    }
-  }
-  
-  if (!branchFound) sheet.appendRow(["Branches", branchesStr]);
-  if (!catFound) sheet.appendRow(["Categories", categoriesStr]);
-  
-  return { success: true };
-}
-
-// أرشفة السنة المالية
-function archiveFiscalYear(ss, year, onlyCompleted) {
-  var yearStr = String(year || "").trim();
-  if (!yearStr) return { success: false, error: "يرجى تحديد السنة المالية للأرشفة" };
-
-  var archiveSheetName = "أرشيف_" + yearStr;
-  var archiveSheet = ss.getSheetByName(archiveSheetName);
-  if (!archiveSheet) {
-    archiveSheet = ss.insertSheet(archiveSheetName);
-    archiveSheet.appendRow(["الرقم التعريفى", "التاريخ", "النوع", "البند والتصنيف", "الموظف / الصندوق", "المبلغ (د.ك)", "الملاحظات والبيان", "الفرع"]);
-    archiveSheet.getRange("A1:H1").setFontWeight("bold").setBackground("#D5E8D4");
-  }
-
-  var mainSheet = ss.getSheetByName("البيانات") || ss.getSheetByName("Sheet1") || ss.getSheets()[0];
-  if (!mainSheet) return { success: false, error: "جدول البيانات الرئيسي غير موجود" };
-
-  var lastRow = mainSheet.getLastRow();
-  var movedCount = 0;
-
-  if (lastRow > 1) {
-    var values = mainSheet.getRange(2, 1, lastRow - 1, Math.max(8, mainSheet.getLastColumn())).getValues();
-    var rowsToKeep = [];
-
-    for (var i = 0; i < values.length; i++) {
-      var r = values[i];
-      var rDate = String(r[1] || "").split("T")[0];
-      var rowYear = rDate ? rDate.substring(0, 4) : "";
-      var rCat = String(r[3] || "");
-      var rDesc = String(r[6] || "");
-
-      var isTargetYear = (rowYear === yearStr);
-      var isSettled = /مسدد|سداد|خالص|مكتمل/i.test(rCat + " " + rDesc) || (!/مستحق|آجل|اجل|دين/i.test(rCat + " " + rDesc));
-
-      var shouldArchive = isTargetYear;
-      if (onlyCompleted) {
-        shouldArchive = isTargetYear && isSettled;
-      }
-
-      if (shouldArchive) {
-        archiveSheet.appendRow(r);
-        movedCount++;
-      } else {
-        rowsToKeep.push(r);
-      }
-    }
-
-    if (movedCount > 0) {
-      mainSheet.clearContents();
-      mainSheet.appendRow(["الرقم التعريفى", "التاريخ", "النوع", "البند والتصنيف", "الموظف / الصندوق", "المبلغ (د.ك)", "الملاحظات والبيان", "الفرع"]);
-      if (rowsToKeep.length > 0) {
-        mainSheet.getRange(2, 1, rowsToKeep.length, 8).setValues(rowsToKeep);
-      }
-    }
-  }
-
-  return {
-    success: true,
-    movedCount: movedCount,
-    archiveSheetName: archiveSheetName,
-    message: "تم أرشفة " + movedCount + " حركة مالية بنجاح إلى " + archiveSheetName
-  };
-}
-
-// دالة إضافة موظف جديد وإنشاء التب الخاص به تلقائياً في ثوانٍ!
-function addEmployee(ss, name) {
-  name = String(name).trim();
-  if (!name) return { success: false, error: "الاسم فارغ" };
-  
-  // إنشاء التب الخاص بالموظف تلقائياً
-  var sheet = ss.getSheetByName(name);
-  if (!sheet) {
-    sheet = ss.insertSheet(name);
-    // إضافة ترويسة الجدول المتوافقة تماماً مع الكشوفات والتقارير
-    sheet.appendRow(["ID", "التاريخ", "الفرع", "البند", "البيان", "دائن (وارد)", "مدين (مصروف)", "الرصيد", "يخص شهر", "اسم الموظف"]);
-    sheet.getRange("A1:J1").setFontWeight("bold").setBackground("#D5E8D4").setHorizontalAlignment("center");
-    sheet.setGridlinesActive(true);
-  }
-  
-  // إضافة الموظف إلى جدول الأرصدة بقيمة 0 إن لم يكن موجوداً
-  var balancesSheet = ss.getSheetByName("Balances");
-  var data = balancesSheet.getDataRange().getValues();
-  var found = false;
-  for (var i = 1; i < data.length; i++) {
-    if (String(data[i][0]).trim().toLowerCase() === name.toLowerCase()) {
-      found = true;
-      break;
-    }
-  }
-  if (!found) {
-    balancesSheet.appendRow([name, 0]);
-  }
-  
-  return { success: true };
-}
-
-// دالة حذف الموظف وتبويبه
-function deleteEmployee(ss, name) {
-  name = String(name).trim();
-  var sheet = ss.getSheetByName(name);
-  if (sheet) {
-    ss.deleteSheet(sheet);
-  }
-  
-  var balancesSheet = ss.getSheetByName("Balances");
-  var data = balancesSheet.getDataRange().getValues();
-  for (var i = 1; i < data.length; i++) {
-    if (String(data[i][0]).trim().toLowerCase() === name.toLowerCase()) {
-      balancesSheet.deleteRow(i + 1);
-      break;
-    }
-  }
-  return { success: true };
-}
-
-// دالة إضافة حركة مالية وتحديث رصيد الموظف
-function addTransaction(ss, data) {
-  // إذا كانت العملية تحويل عهدة بين موظفين (sender و receiver)
-  if (data.type === "Transfer" || (data.sender && data.receiver)) {
-    var senderName = String(data.sender || data.employee).trim();
-    var receiverName = String(data.receiver).trim();
-    var amt = parseFloat(data.amount) || 0;
-    var desc = data.description || ("تحويل عهدة نقدية من " + senderName + " إلى " + receiverName);
-    var dt = data.date || new Date().toISOString().split('T')[0];
-    var br = data.branch || "";
-    var tm = data.targetMonth || "";
-    var lastId = new Date().getTime();
-    
-    if (senderName) {
-      var sSheet = ss.getSheetByName(senderName);
-      if (!sSheet) { addEmployee(ss, senderName); sSheet = ss.getSheetByName(senderName); }
-      var sLastRow = sSheet.getLastRow();
-      var sBal = 0;
-      if (sLastRow > 1) sBal = parseFloat(sSheet.getRange(sLastRow, 8).getValue()) || 0;
-      var newSBal = sBal - amt;
-      sSheet.appendRow([lastId, dt, br, "تحويل عهدة (صادر إلى " + receiverName + ")", desc, 0, amt, newSBal, tm, senderName]);
-      recalculateSheetBalances(ss, senderName);
-    }
-    
-    if (receiverName) {
-      var rSheet = ss.getSheetByName(receiverName);
-      if (!rSheet) { addEmployee(ss, receiverName); rSheet = ss.getSheetByName(receiverName); }
-      var rLastRow = rSheet.getLastRow();
-      var rBal = 0;
-      if (rLastRow > 1) rBal = parseFloat(rSheet.getRange(rLastRow, 8).getValue()) || 0;
-      var newRBal = rBal + amt;
-      rSheet.appendRow([lastId + 1, dt, br, "تحويل عهدة (وارد من " + senderName + ")", desc, amt, 0, newRBal, tm, receiverName]);
-      recalculateSheetBalances(ss, receiverName);
-    }
-    
-    return { success: true, id: lastId };
-  }
-
-  var name = String(data.employee).trim();
-  var sheet = ss.getSheetByName(name);
-  
-  if (!sheet) {
-    addEmployee(ss, name);
-    sheet = ss.getSheetByName(name);
-  }
-  
-  var id = new Date().getTime();
-  var date = data.date || new Date().toISOString().split('T')[0];
-  var branch = data.branch || "";
-  var category = data.category || "";
-  var description = data.description || "";
-  var type = data.type || "Expense";
-  var amount = parseFloat(data.amount) || 0;
-  var targetMonth = data.targetMonth || "";
-  
-  var income = (type === "Income") ? amount : 0;
-  var expense = (type === "Expense") ? amount : 0;
-  
-  // فحص ما إذا كانت العملية آجلة / غير مسددة (لا تخصم نقدية من رصيد عهدة الموظف)
-  var isSettlement = /سداد|تسوية|دفع كاش|دفع نقد|دفعة نقدية|صرف كاش/i.test(category + " " + description);
-  var isAccrual = isSettlement ? false : (/\[(مستحق\/آجل|آجل|اجل|التزام آجل|فاتورة آجلة|غير مدفوع|غير مسدد|شراء آجل)\]|^accrual$|^آجل$|^اجل$|مشتريات آجلة|مصاريف آجلة|\(آجل\/مستحق\)|\(آجل\)|\(غير مسدد\)/i.test(category + " " + description) || /(\bعلى الحساب\b|\bبالأجل\b|\bبالاجل\b).*(لم يسدد|غير مدفوع|غير مسدد)/i.test(description));
-  
-  var currentBalance = 0;
-  var lastRow = sheet.getLastRow();
-  if (lastRow > 1) {
-    currentBalance = parseFloat(sheet.getRange(lastRow, 8).getValue()) || 0;
-  }
-  
-  var cashExpense = isAccrual ? 0 : expense;
-  var newBalance = currentBalance + income - cashExpense;
-  
-  sheet.appendRow([id, date, branch, category, description, income, expense, newBalance, targetMonth, name]);
-  sheet.setGridlinesActive(true);
-  
-  recalculateSheetBalances(ss, name);
-  
-  return { success: true, id: id };
-}
-
-// دالة تحديث الرصيد للموظف في جدول Balances
-function updateEmployeeBalanceInSheet(ss, name, balance) {
-  var balancesSheet = ss.getSheetByName("Balances");
-  var data = balancesSheet.getDataRange().getValues();
-  for (var i = 1; i < data.length; i++) {
-    if (String(data[i][0]).trim().toLowerCase() === name.toLowerCase()) {
-      balancesSheet.getRange(i + 1, 2).setValue(balance);
-      return;
-    }
-  }
-  balancesSheet.appendRow([name, balance]);
-}
-
-// دالة تعديل حركة مالية مسجلة مسبقاً
-function updateTransaction(ss, id, data) {
-  var targetId = String(id || (data && (data.id || data.rowId || data.rowIndex)) || "").trim();
-  var name = String((data && data.employee) || "").trim();
-  
-  // البحث في ورقة الموظف إن وجدت أو في كافة أوراق العمل
-  var targetSheets = [];
-  if (name) {
-    var s = ss.getSheetByName(name);
-    if (s) targetSheets.push(s);
-  }
-  if (targetSheets.length === 0) {
-    var all = ss.getSheets();
-    for (var k = 0; k < all.length; k++) {
-      var n = all[k].getName();
-      if (["Users", "Balances", "Settings", "Dashboard"].indexOf(n) === -1) {
-        targetSheets.push(all[k]);
-      }
-    }
-  }
-
-  var found = false;
-  var updatedSheetName = "";
-
-  for (var sIdx = 0; sIdx < targetSheets.length; sIdx++) {
-    var curSheet = targetSheets[sIdx];
-    var rows = curSheet.getDataRange().getValues();
-    var targetRow = -1;
-
-    // 1. المطابقة برقم المعرف في العمود الأول
-    for (var i = 1; i < rows.length; i++) {
-      if (String(rows[i][0]).trim() === targetId) {
-        targetRow = i + 1;
-        break;
-      }
-    }
-
-    // 2. المطابقة برقم السطر rowIndex إن تم تمريره
-    if (targetRow === -1 && data.rowIndex) {
-      var rIdx = parseInt(data.rowIndex);
-      if (!isNaN(rIdx) && rIdx >= 2 && rIdx <= rows.length) {
-        targetRow = rIdx;
-      }
-    }
-
-    // 3. المطابقة بالتاريخ والمبلغ
-    if (targetRow === -1 && data.date && data.amount !== undefined) {
-      for (var i = 1; i < rows.length; i++) {
-        var rDate = Utilities.formatDate(new Date(rows[i][1]), Session.getScriptTimeZone(), "yyyy-MM-dd");
-        var rAmt = (parseFloat(rows[i][5]) || 0) + (parseFloat(rows[i][6]) || 0);
-        if (rDate === String(data.date).split('T')[0] && Math.abs(rAmt - parseFloat(data.amount)) < 0.001) {
-          targetRow = i + 1;
-          break;
-        }
-      }
-    }
-
-    if (targetRow !== -1) {
-      var type = data.type || "Expense";
-      var amount = parseFloat(data.amount) || 0;
-      var income = (type === "Income" || type === "إيراد") ? amount : 0;
-      var expense = (type === "Expense" || type === "مصروف" || type === "Transfer") ? amount : 0;
-
-      if (data.date) curSheet.getRange(targetRow, 2).setValue(data.date);
-      if (data.branch) curSheet.getRange(targetRow, 3).setValue(data.branch);
-      if (data.category) curSheet.getRange(targetRow, 4).setValue(data.category);
-      if (data.description !== undefined) curSheet.getRange(targetRow, 5).setValue(data.description);
-      curSheet.getRange(targetRow, 6).setValue(income);
-      curSheet.getRange(targetRow, 7).setValue(expense);
-      curSheet.getRange(targetRow, 9).setValue(data.targetMonth || "");
-
-      updatedSheetName = curSheet.getName();
-      recalculateSheetBalances(ss, updatedSheetName);
-      found = true;
-      break;
-    }
-  }
-
-  if (found) {
-    return { success: true, message: "تم تحديث الحركة بنجاح في الشيت" };
-  }
-
-  return { success: false, error: "لم يتم العثور على العملية للتحديث" };
-}
-
-// دالة حذف حركة مالية
-function deleteTransaction(ss, id) {
-  var sheets = ss.getSheets();
-  var found = false;
-  var empName = "";
-  
-  for (var k = 0; k < sheets.length; k++) {
-    var sheet = sheets[k];
-    var name = sheet.getName();
-    if (["Users", "Balances", "Settings", "Dashboard"].indexOf(name) !== -1) continue;
-    
-    var rows = sheet.getDataRange().getValues();
-    for (var i = 1; i < rows.length; i++) {
-      if (String(rows[i][0]) === String(id)) {
-        sheet.deleteRow(i + 1);
-        empName = name;
-        found = true;
-        break;
-      }
-    }
-    if (found) break;
-  }
-  
-  if (found && empName) {
-    recalculateSheetBalances(ss, empName);
-    return { success: true };
-  }
-  
-  return { success: false, error: "العملية غير موجودة" };
-}
-
-// دالة إعادة حساب الرصيد التراكمي لكافة العمليات وتحديث الرصيد الإجمالي
-function recalculateSheetBalances(ss, name) {
-  var sheet = ss.getSheetByName(name);
-  if (!sheet) return;
-  
-  var lastRow = sheet.getLastRow();
-  if (lastRow <= 1) {
-    updateEmployeeBalanceInSheet(ss, name, 0);
-    return;
-  }
-  
-  var range = sheet.getRange(2, 1, lastRow - 1, 9); // قراءة الأسطر كاملة (من البند إلى الشهر)
-  var values = range.getValues();
-  var balance = 0;
-  
-  for (var i = 0; i < values.length; i++) {
-    var category = String(values[i][3] || '');
-    var description = String(values[i][4] || '');
-    var inc = parseFloat(values[i][5]) || 0;
-    var exp = parseFloat(values[i][6]) || 0;
-    
-    var isSettlement = /سداد|تسوية|دفع كاش|دفع نقد|دفعة نقدية|صرف كاش/i.test(category + " " + description);
-    var isAccrual = isSettlement ? false : (/\[(مستحق\/آجل|آجل|اجل|التزام آجل|فاتورة آجلة|غير مدفوع|غير مسدد|شراء آجل)\]|^accrual$|^آجل$|^اجل$|مشتريات آجلة|مصاريف آجلة|\(آجل\/مستحق\)|\(آجل\)|\(غير مسدد\)/i.test(category + " " + description) || /(\bعلى الحساب\b|\bبالأجل\b|\bبالاجل\b).*(لم يسدد|غير مدفوع|غير مسدد)/i.test(description));
-
-    var cashExp = isAccrual ? 0 : exp;
-    balance = balance + inc - cashExp;
-    sheet.getRange(i + 2, 8).setValue(balance);
-  }
-  
-  updateEmployeeBalanceInSheet(ss, name, balance);
-}
-
-// دالة توليد كشف الحساب والتقارير المالية
-function generateReport(ss, filters) {
-  var name = String(filters.employee || "").trim();
-  var branch = String(filters.branch || "").trim();
-  
-  var rowsList = [];
-  var totalIncome = 0;
-  var totalExpense = 0;
-  var priorOpeningBalance = 0;
-  
-  var targetSheets = [];
-  if (name) {
-    var s = ss.getSheetByName(name);
-    if (s) targetSheets.push(s);
-  } else {
-    // إذا لم يحدد موظف، نبحث في كافة صفحات الموظفين
-    var allSheets = ss.getSheets();
-    for (var k = 0; k < allSheets.length; k++) {
-      var n = allSheets[k].getName();
-      if (["Users", "Balances", "Settings", "Dashboard"].indexOf(n) === -1) {
-        targetSheets.push(allSheets[k]);
-      }
-    }
-  }
-  
-  var filterStart = filters.startDate ? new Date(filters.startDate) : null;
-  var filterEnd = filters.endDate ? new Date(filters.endDate) : null;
-  if (filterEnd) filterEnd.setHours(23, 59, 59, 999);
-  
-  for (var sIdx = 0; sIdx < targetSheets.length; sIdx++) {
-    var curSheet = targetSheets[sIdx];
-    var data = curSheet.getDataRange().getValues();
-    var empName = curSheet.getName();
-    
-    for (var i = 1; i < data.length; i++) {
-      var rowId = data[i][0];
-      var rowDateStr = data[i][1];
-      var rowBranch = String(data[i][2]).trim();
-      var rowCategory = String(data[i][3]).trim();
-      var rowDesc = String(data[i][4]).trim();
-      var rowInc = parseFloat(data[i][5]) || 0;
-      var rowExp = parseFloat(data[i][6]) || 0;
-      var rowBal = parseFloat(data[i][7]) || 0;
-      var rowMonth = data[i][8] || "";
-      
-      var rowDate = new Date(rowDateStr);
-      
-      var isSet = /سداد|تسوية|دفع كاش|دفع نقد|دفعة نقدية|صرف كاش/i.test(rowCategory + " " + rowDesc);
-      var isAcc = isSet ? false : (/\[(مستحق\/آجل|آجل|اجل|التزام آجل|فاتورة آجلة|غير مدفوع|غير مسدد|شراء آجل)\]|^accrual$|^آجل$|^اجل$|مشتريات آجلة|مصاريف آجلة|\(آجل\/مستحق\)|\(آجل\)|\(غير مسدد\)/i.test(rowCategory + " " + rowDesc) || /(\bعلى الحساب\b|\bبالأجل\b|\bبالاجل\b).*(لم يسدد|غير مدفوع|غير مسدد)/i.test(rowDesc));
-      var cashExp = isAcc ? 0 : rowExp;
-
-      // إذا كان التاريخ قبل بداية الفترة، نضيفه للرصيد الافتتاحي بدقة
-      if (filterStart && rowDate < filterStart) {
-        if (!branch || rowBranch.toLowerCase() === branch.toLowerCase()) {
-          priorOpeningBalance += (rowInc - cashExp);
-        }
-        continue;
-      }
-      if (filterEnd && rowDate > filterEnd) continue;
-      if (branch && rowBranch.toLowerCase() !== branch.toLowerCase()) continue;
-      if (filters.type === "Income" && rowInc === 0) continue;
-      if (filters.type === "Expense" && rowExp === 0) continue;
-      
-      totalIncome += rowInc;
-      totalExpense += rowExp;
-      
-      rowsList.push({
-        id: rowId,
-        date: Utilities.formatDate(rowDate, Session.getScriptTimeZone(), "yyyy-MM-dd"),
-        branch: rowBranch,
-        category: rowCategory,
-        description: rowDesc,
-        income: rowInc,
-        expense: rowExp,
-        balance: rowBal,
-        targetMonth: rowMonth,
-        employee: empName
-      });
-    }
-  }
-  
-  // ترتيب العمليات حسب التاريخ تصاعدياً
-  rowsList.sort(function(a, b) {
-    return new Date(a.date) - new Date(b.date);
-  });
-  
-  return {
-    rows: rowsList,
-    openingBalance: priorOpeningBalance,
-    summary: {
-      totalIncome: totalIncome,
-      totalExpense: totalExpense,
-      netBalance: totalIncome - totalExpense
-    }
-  };
-}
-`;
+  const gasScriptCode = GOOGLE_APPS_SCRIPT_FULL_CODE;
 
   const handleCopyCode = () => {
     navigator.clipboard.writeText(gasScriptCode);
@@ -808,6 +120,7 @@ function generateReport(ss, filters) {
     const result = await gasService.addEmployee(name.trim());
     
     if (result.success) {
+      invalidateCanonicalData();
       setStatus({ type: 'success', message: 'تم إضافة الموظف بنجاح إلى قاعدة البيانات' });
       setName('');
       onRefresh();
@@ -818,11 +131,29 @@ function generateReport(ss, filters) {
     setLoading(false);
   };
 
+  const handleConfirmDeleteEmployee = async () => {
+    if (!pendingDeleteEmployee) return;
+    const empName = pendingDeleteEmployee;
+    setPendingDeleteEmployee(null);
+    setLoading(true);
+    setStatus(null);
+    const res = await gasService.deleteEmployee(empName);
+    if (res.success) {
+      invalidateCanonicalData();
+      setStatus({ type: 'success', message: `تم حذف الموظف (${empName}) بنجاح.` });
+      onRefresh();
+    } else {
+      setStatus({ type: 'error', message: `تعذر حذف الموظف (${empName}): ${res.error || 'خطأ غير معروف'}` });
+    }
+    setLoading(false);
+  };
+
   const handleExportEmployeeBalancesExcel = () => {
-    const fileName = `كشف_أرصدة_العهد_والموظفين_${new Date().toISOString().split('T')[0]}`;
+    const fileName = `كشف_أرصدة_العهد_والموظفين_${getKuwaitTodayISO()}`;
     
     const headers = [
-      'اسم الموظف المسؤول',
+      'اسم الموظف المسؤول / الحساب',
+      'التصنيف',
       'رصيد العهدة النقدية (د.ك)',
       'حالة العهدة (المركز المالي)',
       'تاريخ التحديث'
@@ -830,19 +161,23 @@ function generateReport(ss, filters) {
 
     const rows = filteredBalances.map(emp => {
       const bal = typeof emp.balance === 'number' ? emp.balance : (parseFloat(emp.balance) || 0);
-      let statusText = 'متوازن (صفر)';
-      if (bal > 0) statusText = 'مستحق للموظف (دائن)';
-      else if (bal < 0) statusText = 'مستحق على الموظف (مدين / عجز)';
+      const isSuspense = isSuspenseAccountName(emp.name);
+      let statusText = 'عهدة متوازنة (صفر)';
+      if (isSuspense) statusText = 'حساب وسيط / مقبوضات (خارج السيولة التشغيلية)';
+      else if (bal > 0) statusText = 'رصيد متوفر بالصندوق';
+      else if (bal < 0) statusText = 'مستحق للموظف (عجز تغذية)';
 
       return [
         emp.name,
+        isSuspense ? 'حساب وسيط / تسوية' : 'عهدة موظف',
         bal,
         statusText,
-        new Date().toLocaleDateString('ar-KW')
+        getKuwaitTodayISO()
       ];
     });
 
-    const totalBalances = filteredBalances.reduce((acc, emp) => {
+    const employeeOnly = filteredBalances.filter(e => !isSuspenseAccountName(e.name));
+    const totalBalances = employeeOnly.reduce((acc, emp) => {
       const b = typeof emp.balance === 'number' ? emp.balance : (parseFloat(emp.balance) || 0);
       return acc + b;
     }, 0);
@@ -851,17 +186,18 @@ function generateReport(ss, filters) {
       fileName,
       sheetName: 'أرصدة العهد المالي',
       reportTitle: 'كشف أرصدة العهد والذمم المالية للموظفين',
-      subtitle: `عدد الموظفين: ${filteredBalances.length} | تاريخ التصدير: ${new Date().toLocaleDateString('ar-KW')}`,
+      subtitle: `عدد العهد: ${employeeOnly.length} | تاريخ التصدير: ${getKuwaitTodayISO()}`,
       summaryCards: [
-        { label: 'إجمالي السيولة التراكمية بالعهد', value: formatKWD(totalBalances) },
-        { label: 'إجمالي الموظفين المسجلين', value: `${filteredBalances.length} موظف` },
+        { label: 'صافي أرصدة العهد البشرية (د.ك)', value: formatKWD(totalBalances) },
+        { label: 'إجمالي الحسابات المعروضة', value: `${filteredBalances.length} حساب` },
       ],
       headers,
       rows,
       totalsRow: [
-        'المجموع الإجمالي للعهد',
+        'المجموع الصافي للعهد البشرية',
+        '-',
         totalBalances,
-        totalBalances > 0 ? 'مستحقات موجبة' : totalBalances < 0 ? 'عجز كلي' : 'متوازن',
+        totalBalances > 0 ? 'رصيد متوفر' : totalBalances < 0 ? 'صافي عجز مستحق للموظفين' : 'متوازن',
         '-'
       ]
     });
@@ -973,22 +309,22 @@ function generateReport(ss, filters) {
                 <Key size={24} />
               </div>
               <div>
-                <h3 className="text-xl font-black text-white">إدارة الدخول عبر Excel</h3>
-                <p className="text-xs font-bold text-slate-400">إعداد صفحة الايميلات والباسورد</p>
+                <h3 className="text-xl font-black text-white">ربط قاعدة بيانات Google Sheets</h3>
+                <p className="text-xs font-bold text-slate-400">كود Google Apps Script المحدث (المصادقة عبر Firebase Auth)</p>
               </div>
             </div>
 
             <p className="text-xs text-slate-300 leading-relaxed">
-              لقد قمنا بربط نظام تسجيل الدخول بقاعدة البيانات الخاصة بك في جوجل شيت (Excel). 
-              سيقوم النظام بإنشاء ورقة عمل باسم <code className="bg-slate-950 px-2 py-1 rounded text-emerald-400 font-bold">Users</code> تلقائياً وتجهيز حساب الأدمن <code className="bg-slate-950 px-2 py-1 rounded text-emerald-400 font-bold">peter_naser@yahoo.com</code>.
+              تتم إدارة الدخول والصلاحيات بشكل آمن عبر Firebase Auth مع التحقق من الصلاحيات، ويقتصر هذا الكود على تشغيل قراءة وكتابة بيانات الشيت وفحص الصحة (<code className="bg-slate-950 px-2 py-1 rounded text-emerald-400 font-bold">action=health</code>) دون تخزين كلمات مرور نصية.
             </p>
 
             <div className="space-y-3">
               <div className="flex items-center justify-between text-xs font-black text-slate-400 px-1">
-                <span>الكود المطلوب إضافته في Google Apps Script:</span>
+                <span>الكود المعتمد لـ Google Apps Script:</span>
                 <button 
+                  type="button"
                   onClick={handleCopyCode}
-                  className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg transition-all active:scale-95"
+                  className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg transition-all active:scale-95 cursor-pointer"
                 >
                   {copied ? <Check size={14} /> : <Copy size={14} />}
                   {copied ? "تم النسخ!" : "نسخ الكود البرمجي"}
@@ -996,7 +332,7 @@ function generateReport(ss, filters) {
               </div>
 
               <div className="relative">
-                <pre className="bg-slate-950 p-4 rounded-2xl text-[10px] font-mono text-emerald-400 overflow-x-auto max-h-60 leading-relaxed border border-slate-800">
+                <pre className="bg-slate-950 p-4 rounded-2xl text-[10px] font-mono text-emerald-400 overflow-x-auto max-h-60 leading-relaxed border border-slate-800" dir="ltr">
                   {gasScriptCode}
                 </pre>
               </div>
@@ -1004,7 +340,7 @@ function generateReport(ss, filters) {
 
             <div className="p-4 bg-emerald-500/5 rounded-2xl border border-emerald-500/10">
               <span className="text-[10px] font-bold text-emerald-400 leading-relaxed block">
-                💡 بمجرد حفظ هذا الكود ونشره كـ (Web App)، يمكنك فتح ملف Excel وستجد ورقة عمل جديدة تسمى "Users" تتيح لك إضافة أي إيميل وباسورد وتحديد صلاحياته ليعمل في النظام فوراً!
+                احتفظ بنسخة من السكريبت السابق قبل اللصق، ثم انشر إصداراً جديداً بصلاحية Execute as: Me و Who has access: Anyone وانسخ رابط /exec إلى الإعدادات.
               </span>
             </div>
           </motion.div>
@@ -1150,19 +486,9 @@ function generateReport(ss, filters) {
                           </button>
 
                           <button 
-                            onClick={async () => {
-                              if (window.confirm(`هل أنت متأكد من حذف الموظف ${emp.name}؟ سيتم حذف كافة بياناته!`)) {
-                                setLoading(true);
-                                const res = await gasService.deleteEmployee(emp.name);
-                                if (res.success) {
-                                  onRefresh();
-                                } else {
-                                  alert('خطأ في الحذف: ' + res.error);
-                                }
-                                setLoading(false);
-                              }
-                            }}
-                            className="p-2 text-gray-400 hover:text-red-500 hover:bg-red-50 rounded-xl transition-all"
+                            type="button"
+                            onClick={() => setPendingDeleteEmployee(emp.name)}
+                            className="p-2 text-gray-400 hover:text-red-500 hover:bg-red-50 rounded-xl transition-all cursor-pointer"
                             title="حذف الموظف"
                           >
                             <Trash2 size={18} />
@@ -1316,6 +642,48 @@ function generateReport(ss, filters) {
                 >
                   {isSavingClosing ? <Loader2 size={16} className="animate-spin" /> : <Lock size={16} />}
                   <span>اعتماد وإغلاق الصندوق</span>
+                </button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Guarded Employee Delete Confirmation Modal */}
+      <AnimatePresence>
+        {pendingDeleteEmployee && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.95 }}
+              className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-rose-200 space-y-5"
+            >
+              <div className="flex items-start gap-3">
+                <div className="p-2.5 bg-rose-100 text-rose-700 rounded-2xl shrink-0">
+                  <AlertCircle size={22} />
+                </div>
+                <div className="space-y-1">
+                  <h3 className="text-base font-black text-slate-900">تأكيد حذف الموظف / العهدة</h3>
+                  <p className="text-xs font-medium text-slate-600 leading-relaxed">
+                    هل أنت متأكد من حذف <strong className="text-rose-700">{pendingDeleteEmployee}</strong>؟ سيؤدي هذا الإجراء إلى حذف ورقة العمل المرتبطة بهذا الحساب.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-3 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setPendingDeleteEmployee(null)}
+                  className="flex-1 min-h-[42px] bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-bold text-xs cursor-pointer"
+                >
+                  إلغاء
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmDeleteEmployee}
+                  className="flex-1 min-h-[42px] bg-rose-600 hover:bg-rose-700 text-white rounded-xl font-black text-xs cursor-pointer"
+                >
+                  تأكيد الحذف النهائي
                 </button>
               </div>
             </motion.div>

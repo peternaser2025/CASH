@@ -25,7 +25,9 @@ import {
   BarChart3,
   CalendarClock,
   Sparkles,
-  ArrowDownRight
+  ArrowDownRight,
+  X,
+  AlertCircle
 } from 'lucide-react';
 import { 
   ResponsiveContainer, 
@@ -38,7 +40,29 @@ import {
   Cell
 } from 'recharts';
 import { gasService } from '../services/gasService';
-import { formatKWD, isTransferType, matchBranch, parseReportRow, isAccrualType } from '../utils/format';
+import {
+  fetchCanonicalLedger,
+  CanonicalDataMeta,
+  invalidateCanonicalData,
+  subscribeDataVersion
+} from '../services/canonicalDataService';
+import {
+  formatKWD,
+  isTransferType,
+  matchBranch,
+  parseReportRow,
+  isAccrualType,
+  isSettlementTransactionType,
+  normalizeExcelDate
+} from '../utils/format';
+import {
+  getKuwaitTodayISO,
+  getKuwaitYearStartISO,
+  formatKuwaitDateTime,
+  hasMaxThreeDecimals,
+  dedupeStringList
+} from '../utils/kuwaitTime';
+import { toFils, toKWD } from '../utils/money';
 import { exportReportToExcel } from '../utils/excelExport';
 import VoucherModal, { VoucherData } from './VoucherModal';
 
@@ -68,9 +92,12 @@ interface AccrualLedgerProps {
 }
 
 export default function AccrualLedger({ branches, categories, employees, onRefresh }: AccrualLedgerProps) {
-  const todayStr = new Date().toISOString().split('T')[0];
-  const currentYear = new Date().getFullYear();
-  const defaultStartDate = `${currentYear}-01-01`;
+  const todayStr = getKuwaitTodayISO();
+  const defaultStartDate = getKuwaitYearStartISO();
+
+  const uniqueBranches = useMemo(() => dedupeStringList(branches), [branches]);
+  const uniqueCategories = useMemo(() => dedupeStringList(categories), [categories]);
+  const uniqueEmployees = useMemo(() => dedupeStringList(employees), [employees]);
 
   const [selectedBranch, setSelectedBranch] = useState<string>('All');
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
@@ -87,7 +114,11 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
   const [endDate, setEndDate] = useState<string>(todayStr);
   const [enableDateFilter, setEnableDateFilter] = useState<boolean>(true);
 
-  const [loading, setLoading] = useState<boolean>(false);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [fetchError, setFetchError] = useState<string | null>(null);
+  const [dataMeta, setDataMeta] = useState<CanonicalDataMeta | null>(null);
+  const [uiNotice, setUiNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
   const [items, setItems] = useState<AccrualItem[]>([]);
   const [settledHistory, setSettledHistory] = useState<Record<string, number>>({});
 
@@ -99,12 +130,17 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
   const [settlementNotes, setSettlementNotes] = useState<string>('');
   const [settling, setSettling] = useState<boolean>(false);
   const [settlementSuccess, setSettlementSuccess] = useState<string | null>(null);
+  const [settlementFormError, setSettlementFormError] = useState<string | null>(null);
 
-  // New Credit Purchase Modal State
+  // Guarded Bulk Settlement Modal State
+  const [isBulkConfirmOpen, setIsBulkConfirmOpen] = useState<boolean>(false);
+  const [bulkAuditReason, setBulkAuditReason] = useState<string>('');
+
+  // New Credit Purchase Modal State (no forced preselected branch/employee)
   const [isAddModalOpen, setIsAddModalOpen] = useState<boolean>(false);
   const [newItemData, setNewItemData] = useState({
-    branch: branches[0] || 'المكتب الرئيسي',
-    employee: employees[0] || 'إدارة',
+    branch: '',
+    employee: '',
     category: 'مشتريات',
     vendorName: '',
     amount: '',
@@ -113,6 +149,7 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
     type: 'Expense'
   });
   const [submittingNewItem, setSubmittingNewItem] = useState<boolean>(false);
+  const [addFormError, setAddFormError] = useState<string | null>(null);
 
   // Load saved local settlements
   const [activeVoucher, setActiveVoucher] = useState<VoucherData | null>(null);
@@ -127,234 +164,312 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
     }
   }, []);
 
-  // Fetch all transactions from Google Sheets and extract Accrued/Credit items
-  const fetchAccruals = async () => {
+  // Fetch all transactions from canonical data layer and extract Accrued/Credit items
+  const fetchAccruals = async (forceRefresh = false) => {
     setLoading(true);
+    setFetchError(null);
     try {
-      const reportData = await gasService.getReport({
-        startDate: enableDateFilter ? startDate : '2020-01-01',
-        endDate: enableDateFilter ? endDate : '2030-12-31'
+      const canonical = await fetchCanonicalLedger(
+        {
+          startDate: enableDateFilter ? startDate : '2020-01-01',
+          endDate: enableDateFilter ? endDate : '2035-12-31'
+        },
+        forceRefresh
+      );
+
+      setDataMeta(canonical.meta);
+
+      if (canonical.meta.source === 'unavailable') {
+        setFetchError(canonical.meta.error || 'تعذر الاتصال بمصدر البيانات حالياً');
+        setItems([]);
+        return;
+      }
+
+      const rawRows = canonical.rawRows || [];
+      const accruals: AccrualItem[] = [];
+      const sheetsSettlementsFils: Record<string, number> = {};
+      const keywordSettlements: { keyword: string; remainingFils: number }[] = [];
+
+      // Pass 1: Identify all settlement transactions in Google Sheets and map their payments
+      rawRows.forEach((rawRow: any) => {
+        const pRow = parseReportRow(rawRow);
+        const category = pRow.category.trim();
+        const description = (pRow.description || '').trim();
+        const expense = pRow.expense;
+
+        const isSettlement =
+          isSettlementTransactionType(pRow.type, category, description) ||
+          /سداد|تسوية|سداد مشتريات|تسوية التزامات|تسديد|دفعة من|صافي مدفوع/i.test(`${category} ${description}`);
+
+        if (isSettlement && expense > 0) {
+          const expFils = toFils(expense);
+          const refMatch = description.match(/ACCRUAL_REF:([^\s\]]+)/) || description.match(/REF:([^\s\]]+)/);
+          if (refMatch && refMatch[1]) {
+            const refId = refMatch[1];
+            sheetsSettlementsFils[refId] = (sheetsSettlementsFils[refId] || 0) + expFils;
+          }
+
+          keywordSettlements.push({
+            keyword: `${category} ${description}`.toLowerCase(),
+            remainingFils: expFils
+          });
+        }
       });
 
-      if (reportData && reportData.rows) {
-        const accruals: AccrualItem[] = [];
-        const sheetsSettlements: Record<string, number> = {};
-        const keywordSettlements: { keyword: string; amount: number }[] = [];
+      // Pass 2: Identify original Accrual / Deferred / Credit items (excluding settlements)
+      rawRows.forEach((rawRow: any, index: number) => {
+        const pRow = parseReportRow(rawRow);
+        const date = normalizeExcelDate(pRow.date) || pRow.date;
+        const branch = pRow.branch || 'عام';
 
-        // Pass 1: Identify all settlement transactions in Google Sheets and map their payments
-        reportData.rows.forEach((rawRow: any) => {
-          const pRow = parseReportRow(rawRow);
-          const category = pRow.category.trim();
-          const description = (pRow.description || '').trim();
-          const expense = pRow.expense;
+        if (selectedBranch && selectedBranch !== 'All' && selectedBranch !== 'الكل' && !matchBranch(branch, selectedBranch)) return;
 
-          const combined = `${category} ${description}`;
-          const isSettlement = /سداد|تسوية|سداد مشتريات|تسوية التزامات|تسديد|دفع|دفعت|تم دفع|تم السداد|تم تسديد|دفعة من|صافي مدفوع/i.test(combined);
+        const type = pRow.type;
+        const category = pRow.category;
+        const expense = pRow.expense;
+        const income = pRow.income;
+        const employee = pRow.employee;
+        const description = pRow.description;
 
-          if (isSettlement && expense > 0) {
-            // Extract embedded ACCRUAL_REF ID if present (supports row_*, ref_*, etc.)
-            const refMatch = description.match(/ACCRUAL_REF:([^\s\]]+)/) || description.match(/REF:([^\s\]]+)/);
-            if (refMatch && refMatch[1]) {
-              const refId = refMatch[1];
-              sheetsSettlements[refId] = (sheetsSettlements[refId] || 0) + expense;
-            }
+        if (isTransferType(type, category, description)) return;
 
-            keywordSettlements.push({
-              keyword: combined.toLowerCase(),
-              amount: expense
+        const combinedText = `${category} ${description}`;
+        const isSettlementRow =
+          isSettlementTransactionType(type, category, description) ||
+          /سداد|تسوية|سداد مشتريات|تسوية التزامات|تسديد|دفعة من|صافي مدفوع/i.test(combinedText) ||
+          /^دفع\s+/i.test(description) ||
+          /^سداد\s+/i.test(description);
+
+        if (isSettlementRow) return;
+
+        const isAccrued = isAccrualType(type, category, description);
+
+        if (isAccrued && (expense > 0 || income > 0)) {
+          const originalAmount = expense > 0 ? expense : income;
+          const originalFils = toFils(originalAmount);
+          const itemId = pRow.id ? `id_${pRow.id}` : `row_${index}_${date}_${originalAmount}`;
+
+          const isExplicitlyPaid = /تم السداد|مسدد|تم الدفع|مدفوع بالكامل|نقداً بالكامل|كاش مدفوع|مسددة/i.test(combinedText);
+
+          let paidFromSheetsFils = sheetsSettlementsFils[itemId] || 0;
+
+          if (paidFromSheetsFils === 0 && date) {
+            Object.keys(sheetsSettlementsFils).forEach(refKey => {
+              const amtStr = String(originalAmount);
+              if (refKey.includes(date) && refKey.includes(amtStr)) {
+                paidFromSheetsFils += sheetsSettlementsFils[refKey];
+              }
             });
           }
-        });
 
-        // Pass 2: Identify original Accrual / Deferred / Credit items (excluding settlements)
-        reportData.rows.forEach((rawRow: any, index: number) => {
-          const pRow = parseReportRow(rawRow);
-          const date = pRow.date;
-          const branch = pRow.branch || 'عام';
-          
-          if (selectedBranch && selectedBranch !== 'All' && selectedBranch !== 'الكل' && !matchBranch(branch, selectedBranch)) return;
+          if (paidFromSheetsFils === 0) {
+            const vendorLower = (employee || '').toLowerCase().trim();
+            const descLower = description.toLowerCase().trim();
 
-          const type = pRow.type;
-          const category = pRow.category;
-          const expense = pRow.expense;
-          const income = pRow.income;
-          const employee = pRow.employee;
-          const description = pRow.description;
-
-          // Skip transfers
-          if (isTransferType(type, category, description)) return;
-
-          const combinedText = `${category} ${description}`;
-
-          // IMPORTANT: Skip settlement rows (sadaad / taswaya / daf3) so paying a debt doesn't create a new debt!
-          const isSettlementRow = /سداد|تسوية|سداد مشتريات|تسوية التزامات|تسديد|دفعة من|صافي مدفوع/i.test(combinedText) ||
-                                  /^دفع\s+/i.test(description) ||
-                                  /^سداد\s+/i.test(description) ||
-                                  description.includes('سداد مستحقات') ||
-                                  description.includes('سداد آجل');
-          
-          if (isSettlementRow) return;
-
-          const isAccrued = isAccrualType(type, category, description);
-
-          if (isAccrued && (expense > 0 || income > 0)) {
-            const originalAmount = expense > 0 ? expense : income;
-            const itemId = pRow.id ? `id_${pRow.id}` : `row_${index}_${date}_${originalAmount}`;
-            
-            // Check if description explicitly states that this row is ALREADY paid/settled
-            const isExplicitlyPaid = /تم السداد|مسدد|تم الدفع|مدفوع بالكامل|نقداً بالكامل|كاش مدفوع|مسددة/i.test(combinedText);
-
-            // Sum paid amounts from both Google Sheets settlement rows and local storage memory
-            let paidFromSheets = sheetsSettlements[itemId] || 0;
-
-            if (paidFromSheets === 0) {
-              // Fallback 1: Match by ACCRUAL_REF key ending with date and amount (e.g., _2026-06-22_1210)
-              Object.keys(sheetsSettlements).forEach(refKey => {
-                const amtStr = String(originalAmount);
-                if ((date && refKey.includes(date) && refKey.includes(amtStr)) ||
-                    refKey.endsWith(`_${amtStr}`) ||
-                    refKey.endsWith(`_${amtStr}.000`)) {
-                  paidFromSheets += sheetsSettlements[refKey];
-                }
-              });
+            for (const ks of keywordSettlements) {
+              if (ks.remainingFils <= 0) continue;
+              if (
+                vendorLower.length > 3 &&
+                ks.keyword.includes(vendorLower) &&
+                descLower.length > 6 &&
+                ks.keyword.includes(descLower.slice(0, 15))
+              ) {
+                const neededFils = Math.max(0, originalFils - paidFromSheetsFils);
+                if (neededFils <= 0) break;
+                const allocFils = Math.min(neededFils, ks.remainingFils);
+                paidFromSheetsFils += allocFils;
+                ks.remainingFils -= allocFils;
+              }
             }
-
-            if (paidFromSheets === 0) {
-              const vendorLower = (employee || '').toLowerCase();
-              const descLower = description.toLowerCase();
-
-              keywordSettlements.forEach(ks => {
-                if ((vendorLower && vendorLower.length > 2 && ks.keyword.includes(vendorLower)) || 
-                    (descLower && descLower.length > 5 && ks.keyword.includes(descLower.slice(0, 15)))) {
-                  paidFromSheets += ks.amount;
-                }
-              });
-            }
-
-            const paidFromLocal = settledHistory[itemId] || (pRow.id ? settledHistory[`row_${index}_${date}_${originalAmount}`] : 0) || 0;
-            let paidAmount = Math.max(paidFromSheets, paidFromLocal);
-
-            if (isExplicitlyPaid) {
-              paidAmount = Math.max(paidAmount, originalAmount);
-            }
-
-            const remainingAmount = Math.max(0, originalAmount - paidAmount);
-
-            let status: 'Due' | 'PartiallyPaid' | 'Paid' = 'Due';
-            if (remainingAmount <= 0.001) {
-              status = 'Paid';
-            } else if (paidAmount > 0) {
-              status = 'PartiallyPaid';
-            }
-
-            // Extract vendor/creditor name if mentioned
-            let vendorName = employee || 'مورد / دائن غير مسمى';
-            const vendorMatch = description.match(/(?:المورد|الشركة|الدائن|اسم المورد):\s*([^\n,]+)/);
-            if (vendorMatch && vendorMatch[1]) {
-              vendorName = vendorMatch[1].trim();
-            }
-
-            accruals.push({
-              id: itemId,
-              rowIndex: index,
-              date,
-              branch,
-              employee,
-              category: category || 'آجل ومستحق',
-              description,
-              amount: originalAmount,
-              paidAmount,
-              remainingAmount,
-              status,
-              vendorName,
-              dueDate: date, // Default due date
-              type,
-              rawRow
-            });
           }
-        });
 
-        setItems(accruals);
-      }
-    } catch (err) {
+          const paidFromLocalFils = toFils(
+            settledHistory[itemId] || (pRow.id ? settledHistory[`row_${index}_${date}_${originalAmount}`] : 0) || 0
+          );
+          let paidFils = Math.max(paidFromSheetsFils, paidFromLocalFils);
+
+          if (isExplicitlyPaid) {
+            paidFils = Math.max(paidFils, originalFils);
+          }
+
+          // Cap paid amount at original liability to avoid negative balance drift
+          paidFils = Math.min(paidFils, originalFils);
+          const remainingFils = Math.max(0, originalFils - paidFils);
+
+          let status: 'Due' | 'PartiallyPaid' | 'Paid' = 'Due';
+          if (remainingFils === 0) {
+            status = 'Paid';
+          } else if (paidFils > 0) {
+            status = 'PartiallyPaid';
+          }
+
+          let vendorName = employee || 'مورد / دائن غير مسمى';
+          const vendorMatch = description.match(/(?:المورد|الشركة|الدائن|اسم المورد):\s*([^\n,]+)/);
+          if (vendorMatch && vendorMatch[1]) {
+            vendorName = vendorMatch[1].trim();
+          }
+
+          const dueDateMatch = description.match(/(?:تاريخ الاستحقاق):\s*(\d{4}-\d{2}-\d{2})/);
+          const extractedDueDate = dueDateMatch?.[1] || date;
+
+          accruals.push({
+            id: itemId,
+            rowIndex: index,
+            date,
+            branch,
+            employee,
+            category: category || 'آجل ومستحق',
+            description,
+            amount: toKWD(originalFils),
+            paidAmount: toKWD(paidFils),
+            remainingAmount: toKWD(remainingFils),
+            status,
+            vendorName,
+            dueDate: extractedDueDate,
+            type,
+            rawRow
+          });
+        }
+      });
+
+      setItems(accruals);
+    } catch (err: any) {
       console.error('Error fetching accruals:', err);
+      setFetchError(err?.message || 'حدث خطأ أثناء جلب وتدقيق الالتزامات الآجلة');
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    fetchAccruals();
+    fetchAccruals(false);
+    const unsub = subscribeDataVersion(() => fetchAccruals(false));
+    return unsub;
   }, [selectedBranch, settledHistory, startDate, endDate, enableDateFilter]);
 
-  // Bulk mark all currently visible items as settled
-  const handleBulkMarkAllAsPaid = () => {
-    if (!window.confirm('هل أنت متأكد من اعتبار كافة الحركات المسجلة المعروضة مسددة بالكامل؟')) return;
+  // Filter-ready helper moved below filteredItems
+
+  // Guarded Bulk Mark-All-Paid Confirmation
+  const confirmBulkMarkAllAsPaid = () => {
+    const targetItems = filteredItems.filter(i => toFils(i.remainingAmount) > 0);
+    if (targetItems.length === 0) {
+      setIsBulkConfirmOpen(false);
+      return;
+    }
+
     const updatedSettled = { ...settledHistory };
-    filteredItems.forEach(item => {
+    let totalFilsMarked = 0;
+    const affectedIds: string[] = [];
+
+    targetItems.forEach(item => {
       updatedSettled[item.id] = item.amount;
+      totalFilsMarked += toFils(item.remainingAmount);
+      affectedIds.push(item.id);
     });
+
     setSettledHistory(updatedSettled);
     localStorage.setItem('kwd_accrual_settlements', JSON.stringify(updatedSettled));
+
+    try {
+      const existingAudit = JSON.parse(localStorage.getItem('kwd_accrual_bulk_audit') || '[]');
+      const nextAudit = [
+        {
+          timestamp: formatKuwaitDateTime(new Date()),
+          count: targetItems.length,
+          totalKWD: toKWD(totalFilsMarked),
+          reason: bulkAuditReason.trim() || 'تسوية أرشيفية مجمعة للبنود المعروضة',
+          itemIds: affectedIds
+        },
+        ...(Array.isArray(existingAudit) ? existingAudit.slice(0, 49) : [])
+      ];
+      localStorage.setItem('kwd_accrual_bulk_audit', JSON.stringify(nextAudit));
+    } catch {}
+
+    setIsBulkConfirmOpen(false);
+    setBulkAuditReason('');
+    setUiNotice({
+      type: 'success',
+      text: `تم اعتبار ${targetItems.length} التزاماً بقيمة ${formatKWD(toKWD(totalFilsMarked))} د.ك مسددة في السجل المحلي مع توثيق عملية المراجعة.`
+    });
   };
 
   // Handle Settlement Submission
   const handleSettle = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedItemForSettlement) return;
+    setSettlementFormError(null);
 
-    if (!settlementEmployee) {
-      alert('يرجى تحديد الموظف / العهدة القائمة بالسداد لخصم المبلغ منها وتحديث رصيد الصندوق بنجاح');
+    if (!settlementEmployee.trim()) {
+      setSettlementFormError('يرجى تحديد الموظف / العهدة القائمة بالسداد لخصم المبلغ منها وتحديث الرصيد بدقة');
+      return;
+    }
+
+    if (!hasMaxThreeDecimals(settlementAmount)) {
+      setSettlementFormError('المبلغ يجب أن لا يتجاوز 3 خانات عشرية (فلس كويتي)');
       return;
     }
 
     const payVal = parseFloat(settlementAmount);
-    if (isNaN(payVal) || payVal <= 0) return;
+    const payFils = toFils(payVal);
+    const remFils = toFils(selectedItemForSettlement.remainingAmount);
+
+    if (isNaN(payVal) || payFils <= 0) {
+      setSettlementFormError('يرجى إدخال مبلغ سداد صحيح أكبر من صفر');
+      return;
+    }
+
+    if (payFils > remFils) {
+      setSettlementFormError(`المبلغ المدخل (${formatKWD(payVal)} د.ك) يتجاوز الرصيد المتبقي (${formatKWD(selectedItemForSettlement.remainingAmount)} د.ك)`);
+      return;
+    }
 
     setSettling(true);
     setSettlementSuccess(null);
 
     try {
-      // 1. Record payment transaction in Google Sheets
       const originalMonth = selectedItemForSettlement.date ? selectedItemForSettlement.date.slice(0, 7) : '';
-      const payingEmployee = settlementEmployee;
+      const payingEmployee = settlementEmployee.trim();
+      const normalizedPay = toKWD(payFils);
       const newPaymentTrans = {
-        date: new Date().toISOString().split('T')[0],
+        date: getKuwaitTodayISO(),
         type: 'Expense',
         branch: selectedItemForSettlement.branch,
         category: 'سداد مشتريات آجلة ومستحقات (تسوية التزامات)',
         employee: payingEmployee,
-        amount: payVal,
+        amount: normalizedPay,
+        linkedAccrualId: selectedItemForSettlement.id,
+        isSettlement: true,
         description: `[سداد مستحقات/آجل - ACCRUAL_REF:${selectedItemForSettlement.id}] [تخص شهر ${originalMonth}] سداد ${settlementMethod} للبند: [${selectedItemForSettlement.category}] - ${selectedItemForSettlement.description}. ${settlementNotes ? 'ملاحظة: ' + settlementNotes : ''}`
       };
 
       const res = await gasService.addTransaction(newPaymentTrans);
 
       if (res && res.success) {
-        // Update local settlement memory
-        const newPaidAmount = (selectedItemForSettlement.paidAmount || 0) + payVal;
+        const newPaidKWD = toKWD(toFils(selectedItemForSettlement.paidAmount || 0) + payFils);
         const updatedSettled = {
           ...settledHistory,
-          [selectedItemForSettlement.id]: newPaidAmount
+          [selectedItemForSettlement.id]: newPaidKWD
         };
 
         setSettledHistory(updatedSettled);
         localStorage.setItem('kwd_accrual_settlements', JSON.stringify(updatedSettled));
+        invalidateCanonicalData();
 
-        setSettlementSuccess(`تم تسديد مبلغ ${formatKWD(payVal)} KWD بنجاح وتسجيل عملية الصرف بالمستندات!`);
+        setSettlementSuccess(`تم تسديد مبلغ ${formatKWD(normalizedPay)} د.ك بنجاح وتسجيل عملية الصرف بالمستندات!`);
         setTimeout(() => {
           setSelectedItemForSettlement(null);
           setSettlementSuccess(null);
+          setSettlementFormError(null);
           setSettlementAmount('');
           setSettlementNotes('');
           onRefresh();
         }, 1500);
       } else {
-        alert('حدث خطأ أثناء حفظ عملية السداد: ' + (res.error || 'يرجى المحاولة لاحقاً'));
+        setSettlementFormError('حدث خطأ أثناء حفظ عملية السداد: ' + (res?.error || 'يرجى المحاولة لاحقاً'));
       }
     } catch (err) {
       console.error('Error settling accrual:', err);
-      alert('خطأ أثناء عملية السداد');
+      setSettlementFormError('تعذر الاتصال بخدمة الحفظ أثناء تنفيذ السداد');
     } finally {
       setSettling(false);
     }
@@ -363,27 +478,56 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
   // Add new Credit Purchase
   const handleAddNewCreditPurchase = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newItemData.amount || parseFloat(newItemData.amount) <= 0) return;
+    setAddFormError(null);
+
+    if (!newItemData.branch.trim()) {
+      setAddFormError('يرجى اختيار الفرع المعني بالالتزام');
+      return;
+    }
+    if (!newItemData.employee.trim()) {
+      setAddFormError('يرجى اختيار الموظف المسؤول عن المتابعة');
+      return;
+    }
+    if (!newItemData.vendorName.trim()) {
+      setAddFormError('يرجى إدخال اسم المورد أو الجهة الدائنة');
+      return;
+    }
+    if (!hasMaxThreeDecimals(newItemData.amount)) {
+      setAddFormError('المبلغ يجب أن يكون رقماً موجباً بحد أقصى 3 خانات عشرية (فلس)');
+      return;
+    }
+    const parsedAmt = parseFloat(newItemData.amount);
+    if (isNaN(parsedAmt) || toFils(parsedAmt) <= 0) {
+      setAddFormError('يرجى إدخال مبلغ إجمالي صحيح أكبر من صفر');
+      return;
+    }
+    if (!newItemData.description.trim()) {
+      setAddFormError('يرجى كتابة البيان والتفاصيل');
+      return;
+    }
 
     setSubmittingNewItem(true);
     try {
-      const fullDescription = `[مستحق/آجل] ${newItemData.description} ${newItemData.vendorName ? '- المورد/الدائن: ' + newItemData.vendorName : ''} ${newItemData.dueDate ? '- تاريخ الاستحقاق: ' + newItemData.dueDate : ''}`;
+      const fullDescription = `[مستحق/آجل] ${newItemData.description.trim()} ${newItemData.vendorName ? '- المورد/الدائن: ' + newItemData.vendorName.trim() : ''} ${newItemData.dueDate ? '- تاريخ الاستحقاق: ' + newItemData.dueDate : ''}`;
 
       const res = await gasService.addTransaction({
-        date: new Date().toISOString().split('T')[0],
+        date: getKuwaitTodayISO(),
         type: newItemData.type,
         branch: newItemData.branch,
         category: `${newItemData.category} (آجل/مستحق)`,
         employee: newItemData.employee,
-        amount: parseFloat(newItemData.amount),
+        vendorName: newItemData.vendorName.trim(),
+        amount: toKWD(toFils(parsedAmt)),
         description: fullDescription
       });
 
       if (res && res.success) {
+        invalidateCanonicalData();
         setIsAddModalOpen(false);
+        setAddFormError(null);
         setNewItemData({
-          branch: branches[0] || 'المكتب الرئيسي',
-          employee: employees[0] || 'إدارة',
+          branch: '',
+          employee: '',
           category: 'مشتريات',
           vendorName: '',
           amount: '',
@@ -391,13 +535,15 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
           dueDate: '',
           type: 'Expense'
         });
-        fetchAccruals();
+        setUiNotice({ type: 'success', text: 'تم تسجيل الفاتورة والالتزام الآجل بنجاح.' });
+        fetchAccruals(true);
         onRefresh();
       } else {
-        alert('فشل إضافة المشتريات الآجلة: ' + (res?.error || 'خطأ غير معروف'));
+        setAddFormError('فشل إضافة المشتريات الآجلة: ' + (res?.error || 'خطأ غير معروف'));
       }
-    } catch (e) {
+    } catch (e: any) {
       console.error('Error adding credit purchase:', e);
+      setAddFormError(e?.message || 'حدث خطأ أثناء الاتصال بالخادم');
     } finally {
       setSubmittingNewItem(false);
     }
@@ -430,14 +576,12 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
       if (selectedCategory !== 'All' && !item.category.includes(selectedCategory)) return false;
       if (statusFilter !== 'All' && item.status !== statusFilter) return false;
 
-      // Filter by Responsible Employee
       if (selectedEmployeeFilter !== 'All') {
         const selEmp = selectedEmployeeFilter.trim().toLowerCase();
         const itemEmp = (item.employee || '').trim().toLowerCase();
         if (itemEmp !== selEmp) return false;
       }
 
-      // Search Query matching Vendor, Responsible Employee, Category, Description, Branch, Amounts
       if (searchQuery.trim() !== '') {
         const q = searchQuery.toLowerCase().trim();
         const matchCat = item.category.toLowerCase().includes(q);
@@ -453,17 +597,16 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
       return true;
     });
 
-    // Apply Sorting according to selected field and order
     result.sort((a, b) => {
       let comparison = 0;
       if (sortField === 'date') {
-        const timeA = new Date(a.dueDate || a.date).getTime() || 0;
-        const timeB = new Date(b.dueDate || b.date).getTime() || 0;
+        const timeA = Date.parse(a.dueDate || a.date) || 0;
+        const timeB = Date.parse(b.dueDate || b.date) || 0;
         comparison = timeA - timeB;
       } else if (sortField === 'amount') {
-        comparison = a.amount - b.amount;
+        comparison = toFils(a.amount) - toFils(b.amount);
       } else if (sortField === 'remainingAmount') {
-        comparison = a.remainingAmount - b.remainingAmount;
+        comparison = toFils(a.remainingAmount) - toFils(b.remainingAmount);
       } else if (sortField === 'vendorName') {
         comparison = a.vendorName.localeCompare(b.vendorName, 'ar');
       }
@@ -474,31 +617,40 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
     return result;
   }, [items, selectedCategory, statusFilter, selectedEmployeeFilter, searchQuery, sortField, sortOrder]);
 
-  // Calculate totals with memoization
+  const dueVisibleSummary = useMemo(() => {
+    const dueRows = filteredItems.filter(i => toFils(i.remainingAmount) > 0);
+    const totalFils = dueRows.reduce((s, r) => s + toFils(r.remainingAmount), 0);
+    return { rows: dueRows, count: dueRows.length, totalKWD: toKWD(totalFils) };
+  }, [filteredItems]);
+
+  // Calculate KPI totals in integer Fils directly from filteredItems so KPIs, Table, and Excel always agree 100%
   const { totalAccruedLiabilities, totalPaidLiabilities, totalRemainingLiabilities, dueItemsCount } = useMemo(() => {
-    const total = items.reduce((sum, item) => sum + item.amount, 0);
-    const paid = items.reduce((sum, item) => sum + item.paidAmount, 0);
-    const remaining = items.reduce((sum, item) => sum + item.remainingAmount, 0);
-    const dueCount = items.filter(i => i.status !== 'Paid').length;
+    const totalFils = filteredItems.reduce((sum, item) => sum + toFils(item.amount), 0);
+    const paidFils = filteredItems.reduce((sum, item) => sum + toFils(item.paidAmount), 0);
+    const remainingFils = filteredItems.reduce((sum, item) => sum + toFils(item.remainingAmount), 0);
+    const dueCount = filteredItems.filter(i => toFils(i.remainingAmount) > 0 && i.status !== 'Paid').length;
 
     return {
-      totalAccruedLiabilities: total,
-      totalPaidLiabilities: paid,
-      totalRemainingLiabilities: remaining,
+      totalAccruedLiabilities: toKWD(totalFils),
+      totalPaidLiabilities: toKWD(paidFils),
+      totalRemainingLiabilities: toKWD(remainingFils),
       dueItemsCount: dueCount
     };
-  }, [items]);
+  }, [filteredItems]);
 
   const [timelineTab, setTimelineTab] = useState<'chart' | 'timeline' | 'vendors'>('chart');
 
-  // Cash planning & current month due commitments timeline logic
+  // Cash planning & current month due commitments timeline logic (Kuwait timezone + integer Fils)
   const cashPlanningData = useMemo(() => {
-    const now = new Date();
-    const curYear = now.getFullYear();
-    const curMonth = now.getMonth();
+    const kwToday = getKuwaitTodayISO();
+    const [curYearStr, curMonthStr, curDayStr] = kwToday.split('-');
+    const curYear = Number(curYearStr);
+    const curMonthIdx = Number(curMonthStr) - 1;
+    const curDay = Number(curDayStr);
 
-    const dueItems = items.filter(i => i.remainingAmount > 0);
+    const dueItems = items.filter(i => toFils(i.remainingAmount) > 0);
 
+    const weeklyFils = [0, 0, 0, 0];
     const weeklyDistribution = [
       { weekName: 'الأسبوع الأول (1-7)', shortLabel: 'الأسبوع 1', totalDue: 0, itemsCount: 0, color: '#f59e0b' },
       { weekName: 'الأسبوع الثاني (8-14)', shortLabel: 'الأسبوع 2', totalDue: 0, itemsCount: 0, color: '#ef4444' },
@@ -506,80 +658,84 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
       { weekName: 'الأسبوع الرابع واللاحق (22+)', shortLabel: 'الأسبوع 4+', totalDue: 0, itemsCount: 0, color: '#10b981' },
     ];
 
-    let currentMonthTotalDue = 0;
-    let next7DaysTotalDue = 0;
-    let overdueTotalDue = 0;
+    let currentMonthDueFils = 0;
+    let next7DaysDueFils = 0;
+    let overdueDueFils = 0;
 
-    const todayTs = new Date(curYear, curMonth, now.getDate()).getTime();
+    const todayTs = Date.UTC(curYear, curMonthIdx, curDay);
     const next7DaysTs = todayTs + 7 * 24 * 60 * 60 * 1000;
 
     dueItems.forEach(item => {
-      const itemDateStr = item.dueDate || item.date;
-      const itemDate = new Date(itemDateStr);
+      const itemDateStr = normalizeExcelDate(item.dueDate || item.date) || (item.dueDate || item.date);
+      const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(itemDateStr || '');
+      if (!m) return;
 
-      if (isNaN(itemDate.getTime())) return;
+      const itemYear = Number(m[1]);
+      const itemMonthIdx = Number(m[2]) - 1;
+      const itemDay = Number(m[3]);
+      const itemTs = Date.UTC(itemYear, itemMonthIdx, itemDay);
+      const remFils = toFils(item.remainingAmount);
 
-      const itemYear = itemDate.getFullYear();
-      const itemMonth = itemDate.getMonth();
-      const itemDay = itemDate.getDate();
-
-      const itemTs = new Date(itemYear, itemMonth, itemDay).getTime();
-
-      // Check overdue
       if (itemTs < todayTs) {
-        overdueTotalDue += item.remainingAmount;
+        overdueDueFils += remFils;
       }
 
-      // Check next 7 days
       if (itemTs >= todayTs && itemTs <= next7DaysTs) {
-        next7DaysTotalDue += item.remainingAmount;
+        next7DaysDueFils += remFils;
       }
 
-      // Check current month
-      if (itemYear === curYear && itemMonth === curMonth) {
-        currentMonthTotalDue += item.remainingAmount;
+      if (itemYear === curYear && itemMonthIdx === curMonthIdx) {
+        currentMonthDueFils += remFils;
 
         if (itemDay <= 7) {
-          weeklyDistribution[0].totalDue += item.remainingAmount;
+          weeklyFils[0] += remFils;
           weeklyDistribution[0].itemsCount += 1;
         } else if (itemDay <= 14) {
-          weeklyDistribution[1].totalDue += item.remainingAmount;
+          weeklyFils[1] += remFils;
           weeklyDistribution[1].itemsCount += 1;
         } else if (itemDay <= 21) {
-          weeklyDistribution[2].totalDue += item.remainingAmount;
+          weeklyFils[2] += remFils;
           weeklyDistribution[2].itemsCount += 1;
         } else {
-          weeklyDistribution[3].totalDue += item.remainingAmount;
+          weeklyFils[3] += remFils;
           weeklyDistribution[3].itemsCount += 1;
         }
       }
     });
 
-    // Chronological due items list
-    const sortedDueItems = [...dueItems].sort((a, b) => {
-      const dateA = a.dueDate || a.date;
-      const dateB = b.dueDate || b.date;
-      return new Date(dateA).getTime() - new Date(dateB).getTime();
+    weeklyDistribution.forEach((w, idx) => {
+      w.totalDue = toKWD(weeklyFils[idx]);
     });
 
-    // Vendor breakdown for due items
-    const vendorMap: Record<string, { vendorName: string; remainingAmount: number; count: number; branch: string }> = {};
+    const sortedDueItems = [...dueItems].sort((a, b) => {
+      const tsA = Date.parse(a.dueDate || a.date) || 0;
+      const tsB = Date.parse(b.dueDate || b.date) || 0;
+      return tsA - tsB;
+    });
+
+    const vendorMap: Record<string, { vendorName: string; remainingFils: number; count: number; branch: string }> = {};
     dueItems.forEach(item => {
       const v = item.vendorName || 'غير محدد';
       if (!vendorMap[v]) {
-        vendorMap[v] = { vendorName: v, remainingAmount: 0, count: 0, branch: item.branch };
+        vendorMap[v] = { vendorName: v, remainingFils: 0, count: 0, branch: item.branch };
       }
-      vendorMap[v].remainingAmount += item.remainingAmount;
+      vendorMap[v].remainingFils += toFils(item.remainingAmount);
       vendorMap[v].count += 1;
     });
 
     const topVendorsDue = Object.values(vendorMap)
-      .sort((a, b) => b.remainingAmount - a.remainingAmount);
+      .map(v => ({
+        vendorName: v.vendorName,
+        remainingAmount: toKWD(v.remainingFils),
+        count: v.count,
+        branch: v.branch
+      }))
+      .sort((a, b) => toFils(b.remainingAmount) - toFils(a.remainingAmount));
 
     return {
-      currentMonthTotalDue,
-      next7DaysTotalDue,
-      overdueTotalDue,
+      currentMonthTotalDue: toKWD(currentMonthDueFils),
+      next7DaysTotalDue: toKWD(next7DaysDueFils),
+      overdueTotalDue: toKWD(overdueDueFils),
       weeklyDistribution,
       sortedDueItems,
       topVendorsDue
@@ -587,6 +743,7 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
   }, [items]);
 
   const handleExportAccrualsExcel = () => {
+    if (loading || dataMeta?.source === 'unavailable') return;
     const fileName = `دفتر_المشتريات_والالتزامات_الآجلة_${selectedBranch}_${statusFilter}`;
 
     const headers = [
@@ -613,29 +770,28 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
       item.status === 'Paid' ? 'مسدد بالكامل' : item.status === 'PartiallyPaid' ? 'مسدد جزئياً' : 'غير مسدد (مستحق)'
     ]);
 
-    // Vendor Breakdown
-    const vendorMap: Record<string, { count: number; totalAmount: number; totalRemaining: number }> = {};
+    const vendorMap: Record<string, { count: number; totalAmountFils: number; totalRemainingFils: number }> = {};
     filteredItems.forEach(item => {
       const v = item.vendorName || 'غير محدد';
-      if (!vendorMap[v]) vendorMap[v] = { count: 0, totalAmount: 0, totalRemaining: 0 };
+      if (!vendorMap[v]) vendorMap[v] = { count: 0, totalAmountFils: 0, totalRemainingFils: 0 };
       vendorMap[v].count += 1;
-      vendorMap[v].totalAmount += item.amount;
-      vendorMap[v].totalRemaining += item.remainingAmount;
+      vendorMap[v].totalAmountFils += toFils(item.amount);
+      vendorMap[v].totalRemainingFils += toFils(item.remainingAmount);
     });
 
     const vendorRows = Object.entries(vendorMap).map(([vendor, stat]) => [
       vendor,
       stat.count,
-      stat.totalAmount,
-      stat.totalRemaining,
-      stat.totalRemaining === 0 ? 'مكتمل السداد' : 'يوجد مستحقات قائمة'
+      toKWD(stat.totalAmountFils),
+      toKWD(stat.totalRemainingFils),
+      stat.totalRemainingFils === 0 ? 'مكتمل السداد' : 'يوجد مستحقات قائمة'
     ]);
 
     exportReportToExcel({
       fileName,
       sheetName: 'دفتر المستحقات التفصيلي',
       reportTitle: 'دفتر المشتريات الآجلة والالتزامات المستحقة التفصيلي',
-      subtitle: `الفرع: ${selectedBranch} | الحالة: ${statusFilter} | تاريخ التصدير: ${new Date().toLocaleDateString('ar-KW')}`,
+      subtitle: `الفرع: ${selectedBranch} | الحالة: ${statusFilter} | تاريخ التصدير: ${formatKuwaitDateTime(new Date())}`,
       summaryCards: [
         { label: 'إجمالي المستحقات المسجلة', value: totalAccruedLiabilities },
         { label: 'إجمالي المسدد بالفعل', value: totalPaidLiabilities },
@@ -672,18 +828,39 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
     });
   };
 
+  const isDataUnavailable = loading || dataMeta?.source === 'unavailable';
+
   return (
-    <div className="space-y-8 pb-20">
+    <div className="space-y-6 md:space-y-8 pb-20 min-w-0 max-w-full overflow-x-hidden">
       
       {/* Header */}
-      <div className="flex flex-col md:flex-row md:items-end justify-between gap-6 border-b border-slate-200 pb-6 no-print">
-        <div className="space-y-2">
-          <div className="flex items-center gap-2">
+      <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 md:gap-6 border-b border-slate-200 pb-6 no-print min-w-0">
+        <div className="space-y-2 min-w-0">
+          <div className="flex items-center gap-2 flex-wrap">
             <span className="px-2.5 py-0.5 bg-amber-50 text-amber-800 text-xs font-bold rounded-md border border-amber-200">
               Accounts Payable & Accruals
             </span>
+            {dataMeta && (
+              <span className={`px-2.5 py-0.5 text-[11px] font-bold rounded-md border flex items-center gap-1.5 ${
+                dataMeta.source === 'google_sheets' || dataMeta.source === 'express_server'
+                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                  : dataMeta.source === 'cache'
+                  ? 'bg-amber-50 text-amber-800 border-amber-200'
+                  : 'bg-rose-50 text-rose-800 border-rose-200'
+              }`}>
+                <span className={`w-2 h-2 rounded-full ${
+                  dataMeta.source === 'google_sheets' || dataMeta.source === 'express_server'
+                    ? 'bg-emerald-500'
+                    : dataMeta.source === 'cache'
+                    ? 'bg-amber-500'
+                    : 'bg-rose-500'
+                }`} />
+                <span>{dataMeta.sourceLabelAr}</span>
+                <span className="bidi-ltr" dir="ltr">({dataMeta.rowCount} سجل • {formatKuwaitDateTime(dataMeta.asOf)})</span>
+              </span>
+            )}
           </div>
-          <h2 className="text-3xl font-black text-slate-900 tracking-tight">
+          <h2 className="text-[clamp(1.35rem,2.4vw,1.95rem)] font-black text-slate-900 tracking-tight leading-snug">
             دفتر المشتريات الآجلة والالتزامات المستحقة
           </h2>
           <p className="text-slate-500 font-medium text-xs leading-relaxed max-w-2xl">
@@ -691,10 +868,11 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
           <button
             onClick={() => window.print()}
-            className="flex items-center gap-2 px-5 py-2.5 bg-white border-2 border-slate-900 hover:bg-slate-900 hover:text-white text-slate-900 rounded-xl font-bold text-xs transition-all shadow-sm cursor-pointer"
+            disabled={isDataUnavailable}
+            className="flex items-center gap-2 px-4 min-h-[40px] bg-white border-2 border-slate-900 hover:bg-slate-900 hover:text-white disabled:opacity-40 disabled:pointer-events-none text-slate-900 rounded-xl font-bold text-xs transition-all shadow-sm cursor-pointer whitespace-nowrap"
           >
             <Printer size={16} />
             طباعة الكشف المعتمد
@@ -702,24 +880,29 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
 
           <button
             onClick={handleExportAccrualsExcel}
-            className="flex items-center gap-2 px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold text-xs transition-all shadow-sm cursor-pointer"
+            disabled={isDataUnavailable}
+            className="flex items-center gap-2 px-4 min-h-[40px] bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 disabled:pointer-events-none text-white rounded-xl font-bold text-xs transition-all shadow-sm cursor-pointer whitespace-nowrap"
           >
             <FileSpreadsheet size={16} />
             تصدير إلى إكسيل (Excel)
           </button>
 
           <button
-            onClick={() => setIsAddModalOpen(true)}
-            className="flex items-center gap-2 px-5 py-2.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl font-bold text-xs transition-all shadow-sm cursor-pointer"
+            onClick={() => {
+              setAddFormError(null);
+              setIsAddModalOpen(true);
+            }}
+            disabled={loading}
+            className="flex items-center gap-2 px-4 min-h-[40px] bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-white rounded-xl font-bold text-xs transition-all shadow-sm cursor-pointer whitespace-nowrap"
           >
             <Plus size={16} />
             إضافة مشتريات/مصاريف آجلة
           </button>
 
           <button
-            onClick={fetchAccruals}
+            onClick={() => fetchAccruals(true)}
             disabled={loading}
-            className="flex items-center gap-2 px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-bold text-xs transition-all cursor-pointer border border-slate-200"
+            className="flex items-center gap-2 px-4 min-h-[40px] bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-bold text-xs transition-all cursor-pointer border border-slate-200 whitespace-nowrap"
           >
             <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
             تحديث البيانات
@@ -727,24 +910,76 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
         </div>
       </div>
 
-      {/* Due Amounts Reminder Alert Banner */}
-      <div className="bg-gradient-to-r from-amber-500/10 via-amber-50 to-rose-50 border-2 border-amber-200 rounded-3xl p-6 shadow-sm space-y-4 relative overflow-hidden">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="flex items-start gap-3.5">
-            <div className="p-3 bg-amber-500 text-white rounded-2xl shadow-md shrink-0 mt-0.5">
-              <BadgeAlert size={22} className="animate-pulse" />
+      {/* Inline UI Notification Banner */}
+      {uiNotice && (
+        <div className={`p-4 rounded-2xl border-2 flex items-center justify-between gap-3 no-print ${
+          uiNotice.type === 'success' ? 'bg-emerald-50 border-emerald-200 text-emerald-900' : 'bg-rose-50 border-rose-200 text-rose-900'
+        }`}>
+          <div className="flex items-center gap-2.5 text-xs font-bold">
+            {uiNotice.type === 'success' ? <CheckCircle2 size={18} className="text-emerald-600 shrink-0" /> : <AlertCircle size={18} className="text-rose-600 shrink-0" />}
+            <span>{uiNotice.text}</span>
+          </div>
+          <button
+            onClick={() => setUiNotice(null)}
+            className="p-1.5 rounded-lg hover:bg-black/5 text-slate-500 cursor-pointer"
+            aria-label="إغلاق التنبيه"
+          >
+            <X size={16} />
+          </button>
+        </div>
+      )}
+
+      {/* Fetch Error Banner with Retry */}
+      {fetchError && (
+        <div className="p-5 bg-rose-50 border-2 border-rose-300 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 no-print">
+          <div className="flex items-center gap-3 text-rose-900">
+            <AlertTriangle size={20} className="text-rose-600 shrink-0" />
+            <div>
+              <p className="text-xs font-black">فشل تحميل سجل الالتزامات والمشتريات الآجلة</p>
+              <p className="text-xs font-medium text-rose-700">{fetchError}</p>
             </div>
-            <div className="space-y-1">
+          </div>
+          <button
+            onClick={() => fetchAccruals(true)}
+            className="px-4 min-h-[40px] bg-rose-600 hover:bg-rose-700 text-white rounded-xl font-bold text-xs flex items-center gap-2 cursor-pointer shrink-0"
+          >
+            <RefreshCw size={14} />
+            إعادة المحاولة
+          </button>
+        </div>
+      )}
+
+      {/* Due Amounts Reminder Alert Banner */}
+      <div className="bg-gradient-to-r from-amber-500/10 via-amber-50 to-rose-50 border-2 border-amber-200 rounded-3xl p-5 md:p-6 shadow-sm space-y-4 relative overflow-hidden">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3.5 min-w-0">
+            <div className="p-3 bg-amber-500 text-white rounded-2xl shadow-md shrink-0 mt-0.5">
+              <BadgeAlert size={22} className={loading ? '' : 'animate-pulse'} />
+            </div>
+            <div className="space-y-1 min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
                 <h3 className="text-base font-black text-slate-900">
                   تذكير عاجل بالمستحقات المالية والديون القائمة
                 </h3>
-                <span className="px-2.5 py-0.5 bg-emerald-100 text-emerald-800 rounded-full font-bold text-[10px] border border-emerald-200 flex items-center gap-1">
-                  <CheckCircle2 size={12} /> مربوط بالنظام و Google Sheets
+                <span className={`px-2.5 py-0.5 rounded-full font-bold text-[10px] border flex items-center gap-1 ${
+                  dataMeta?.source === 'google_sheets' || dataMeta?.source === 'express_server'
+                    ? 'bg-emerald-100 text-emerald-800 border-emerald-200'
+                    : dataMeta?.source === 'unavailable'
+                    ? 'bg-rose-100 text-rose-800 border-rose-200'
+                    : 'bg-amber-100 text-amber-800 border-amber-200'
+                }`}>
+                  <CheckCircle2 size={12} /> {dataMeta?.sourceLabelAr || 'وضع المزامنة'}
                 </span>
               </div>
               <p className="text-xs font-bold text-slate-600 leading-relaxed">
-                يوجد حالياً <strong className="text-amber-800 font-black">{dueItemsCount}</strong> فاتورة والتزام آجل قائم بقيمة متبقية <strong className="text-rose-700 font-mono font-black">{formatKWD(totalRemainingLiabilities)} د.ك</strong>. يتطلب متابعتها وتسديدها في مواعيدها.
+                {loading
+                  ? 'جاري تدقيق الفواتير والمستحقات القائمة...'
+                  : (
+                    <>
+                      يوجد حالياً <strong className="text-amber-800 font-black bidi-ltr" dir="ltr">{dueItemsCount}</strong> فاتورة والتزام آجل قائم بقيمة متبقية{' '}
+                      <strong className="text-rose-700 font-mono font-black bidi-ltr" dir="ltr">{formatKWD(totalRemainingLiabilities)} د.ك</strong>. يتطلب متابعتها وتسديدها في مواعيدها.
+                    </>
+                  )}
               </p>
             </div>
           </div>
@@ -752,7 +987,7 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
           <div className="flex items-center gap-2 shrink-0">
             <button
               onClick={() => setStatusFilter('Due')}
-              className="px-4 py-2.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl font-black text-xs transition-all shadow-md active:scale-95 cursor-pointer flex items-center gap-1.5"
+              className="px-4 min-h-[40px] bg-amber-600 hover:bg-amber-700 text-white rounded-xl font-black text-xs transition-all shadow-md active:scale-95 cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
             >
               <Filter size={14} />
               <span>عرض المستحقات القائمة فقط</span>
@@ -762,67 +997,79 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
       </div>
 
       {/* KPI Stats Banner */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-2">
-          <div className="flex justify-between items-center">
-            <span className="text-xs font-bold text-slate-500">إجمالي المستحقات المسجلة</span>
-            <div className="p-2 bg-amber-50 text-amber-600 rounded-lg border border-amber-100">
-              <ShieldAlert size={16} />
+      {loading && items.length === 0 ? (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          {[0, 1, 2, 3].map(idx => (
+            <div key={idx} className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-3 animate-pulse">
+              <div className="h-4 w-1/2 bg-slate-200 rounded" />
+              <div className="h-7 w-2/3 bg-slate-200 rounded" />
+              <div className="h-3 w-3/4 bg-slate-100 rounded" />
             </div>
-          </div>
-          <div>
-            <div className="text-2xl font-extrabold font-mono text-slate-900">
-              {formatKWD(totalAccruedLiabilities)} <span className="text-xs text-slate-400 font-sans">د.ك</span>
-            </div>
-            <p className="text-[11px] font-medium text-slate-400 mt-0.5">كافة الفواتير والمستحقات الآجلة</p>
-          </div>
+          ))}
         </div>
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-2 min-w-0">
+            <div className="flex justify-between items-center gap-2">
+              <span className="text-xs font-bold text-slate-500">إجمالي المستحقات المسجلة</span>
+              <div className="p-2 bg-amber-50 text-amber-600 rounded-lg border border-amber-100 shrink-0">
+                <ShieldAlert size={16} />
+              </div>
+            </div>
+            <div>
+              <div className="text-[clamp(1.25rem,2vw,1.6rem)] font-extrabold font-mono text-slate-900 bidi-ltr" dir="ltr">
+                {formatKWD(totalAccruedLiabilities)} <span className="text-xs text-slate-400 font-sans">د.ك</span>
+              </div>
+              <p className="text-[11px] font-medium text-slate-400 mt-0.5">كافة الفواتير والمستحقات الآجلة</p>
+            </div>
+          </div>
 
-        <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-2">
-          <div className="flex justify-between items-center">
-            <span className="text-xs font-bold text-slate-500">إجمالي المسدد بالفعل</span>
-            <div className="p-2 bg-emerald-50 text-emerald-600 rounded-lg border border-emerald-100">
-              <CheckCircle2 size={16} />
+          <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-2 min-w-0">
+            <div className="flex justify-between items-center gap-2">
+              <span className="text-xs font-bold text-slate-500">إجمالي المسدد بالفعل</span>
+              <div className="p-2 bg-emerald-50 text-emerald-600 rounded-lg border border-emerald-100 shrink-0">
+                <CheckCircle2 size={16} />
+              </div>
+            </div>
+            <div>
+              <div className="text-[clamp(1.25rem,2vw,1.6rem)] font-extrabold font-mono text-emerald-600 bidi-ltr" dir="ltr">
+                {formatKWD(totalPaidLiabilities)} <span className="text-xs text-emerald-500/70 font-sans">د.ك</span>
+              </div>
+              <p className="text-[11px] font-medium text-slate-400 mt-0.5">دفوعات التسديد المسجلة بالصندوق</p>
             </div>
           </div>
-          <div>
-            <div className="text-2xl font-extrabold font-mono text-emerald-600">
-              {formatKWD(totalPaidLiabilities)} <span className="text-xs text-emerald-500/70 font-sans">د.ك</span>
-            </div>
-            <p className="text-[11px] font-medium text-slate-400 mt-0.5">دفوعات التسديد المسجلة بالصندوق</p>
-          </div>
-        </div>
 
-        <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-2">
-          <div className="flex justify-between items-center">
-            <span className="text-xs font-bold text-slate-500">الرصيد المتبقي المستحق</span>
-            <div className="p-2 bg-rose-50 text-rose-600 rounded-lg border border-rose-100">
-              <Wallet size={16} />
+          <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-2 min-w-0">
+            <div className="flex justify-between items-center gap-2">
+              <span className="text-xs font-bold text-slate-500">الرصيد المتبقي المستحق</span>
+              <div className="p-2 bg-rose-50 text-rose-600 rounded-lg border border-rose-100 shrink-0">
+                <Wallet size={16} />
+              </div>
+            </div>
+            <div>
+              <div className="text-[clamp(1.25rem,2vw,1.6rem)] font-extrabold font-mono text-rose-600 bidi-ltr" dir="ltr">
+                {formatKWD(totalRemainingLiabilities)} <span className="text-xs text-rose-400 font-sans">د.ك</span>
+              </div>
+              <p className="text-[11px] font-medium text-slate-400 mt-0.5">المبلغ القائم والمطلوب سداده</p>
             </div>
           </div>
-          <div>
-            <div className="text-2xl font-extrabold font-mono text-rose-600">
-              {formatKWD(totalRemainingLiabilities)} <span className="text-xs text-rose-400 font-sans">د.ك</span>
-            </div>
-            <p className="text-[11px] font-medium text-slate-400 mt-0.5">المبلغ القائم والمطلوب سداده</p>
-          </div>
-        </div>
 
-        <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-2">
-          <div className="flex justify-between items-center">
-            <span className="text-xs font-bold text-slate-500">الفواتير القائمة المعلقة</span>
-            <div className="p-2 bg-slate-100 text-slate-700 rounded-lg border border-slate-200">
-              <Clock size={16} />
+          <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-2 min-w-0">
+            <div className="flex justify-between items-center gap-2">
+              <span className="text-xs font-bold text-slate-500">الفواتير القائمة المعلقة</span>
+              <div className="p-2 bg-slate-100 text-slate-700 rounded-lg border border-slate-200 shrink-0">
+                <Clock size={16} />
+              </div>
             </div>
-          </div>
-          <div>
-            <div className="text-2xl font-extrabold font-mono text-slate-900">
-              {dueItemsCount} <span className="text-xs text-slate-400 font-sans">فاتورة</span>
+            <div>
+              <div className="text-[clamp(1.25rem,2vw,1.6rem)] font-extrabold font-mono text-slate-900 bidi-ltr" dir="ltr">
+                {dueItemsCount} <span className="text-xs text-slate-400 font-sans">فاتورة</span>
+              </div>
+              <p className="text-[11px] font-medium text-slate-400 mt-0.5">تحتاج متابعة وتسديد</p>
             </div>
-            <p className="text-[11px] font-medium text-slate-400 mt-0.5">تحتاج متابعة وتسديد</p>
           </div>
         </div>
-      </div>
+      )}
 
       {/* Cash Planning & Due Commitments Timeline View Section */}
       <div className="bg-white border-2 border-slate-900 rounded-[2.5rem] p-6 md:p-8 shadow-md space-y-6 relative overflow-hidden no-print">
@@ -847,10 +1094,10 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
           </div>
 
           {/* Sub Tab Switches */}
-          <div className="flex items-center gap-1 bg-slate-100 p-1.5 rounded-2xl border border-slate-200/80 shrink-0 self-start lg:self-auto">
+          <div className="flex flex-wrap items-center gap-1 bg-slate-100 p-1.5 rounded-2xl border border-slate-200/80 shrink-0 self-start lg:self-auto">
             <button
               onClick={() => setTimelineTab('chart')}
-              className={`flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-black transition-all cursor-pointer ${
+              className={`flex items-center gap-1.5 px-4 min-h-[40px] rounded-xl text-xs font-black transition-all cursor-pointer ${
                 timelineTab === 'chart'
                   ? 'bg-amber-500 text-slate-950 shadow-sm'
                   : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/50'
@@ -862,7 +1109,7 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
 
             <button
               onClick={() => setTimelineTab('timeline')}
-              className={`flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-black transition-all cursor-pointer ${
+              className={`flex items-center gap-1.5 px-4 min-h-[40px] rounded-xl text-xs font-black transition-all cursor-pointer ${
                 timelineTab === 'timeline'
                   ? 'bg-amber-500 text-slate-950 shadow-sm'
                   : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/50'
@@ -874,7 +1121,7 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
 
             <button
               onClick={() => setTimelineTab('vendors')}
-              className={`flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-black transition-all cursor-pointer ${
+              className={`flex items-center gap-1.5 px-4 min-h-[40px] rounded-xl text-xs font-black transition-all cursor-pointer ${
                 timelineTab === 'vendors'
                   ? 'bg-amber-500 text-slate-950 shadow-sm'
                   : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/50'
@@ -888,38 +1135,38 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
 
         {/* Quick Summary Highlights for Cash Planning */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-          <div className="p-4 bg-amber-50/70 border border-amber-200/80 rounded-2xl flex items-center justify-between">
-            <div className="space-y-1">
+          <div className="p-4 bg-amber-50/70 border border-amber-200/80 rounded-2xl flex items-center justify-between gap-2 min-w-0">
+            <div className="space-y-1 min-w-0">
               <span className="text-[11px] font-extrabold text-amber-900">مستحقات الشهر الجاري:</span>
-              <p className="text-xl font-black font-mono text-amber-950">
+              <p className="text-xl font-black font-mono text-amber-950 bidi-ltr" dir="ltr">
                 {formatKWD(cashPlanningData.currentMonthTotalDue)} <span className="text-xs font-sans">د.ك</span>
               </p>
             </div>
-            <div className="p-2.5 bg-amber-500 text-white rounded-xl shadow-sm">
+            <div className="p-2.5 bg-amber-500 text-white rounded-xl shadow-sm shrink-0">
               <Calendar size={18} />
             </div>
           </div>
 
-          <div className="p-4 bg-rose-50/70 border border-rose-200/80 rounded-2xl flex items-center justify-between">
-            <div className="space-y-1">
+          <div className="p-4 bg-rose-50/70 border border-rose-200/80 rounded-2xl flex items-center justify-between gap-2 min-w-0">
+            <div className="space-y-1 min-w-0">
               <span className="text-[11px] font-extrabold text-rose-900">مستحقة الخصم (خلال 7 أيام):</span>
-              <p className="text-xl font-black font-mono text-rose-950">
+              <p className="text-xl font-black font-mono text-rose-950 bidi-ltr" dir="ltr">
                 {formatKWD(cashPlanningData.next7DaysTotalDue)} <span className="text-xs font-sans">د.ك</span>
               </p>
             </div>
-            <div className="p-2.5 bg-rose-600 text-white rounded-xl shadow-sm">
+            <div className="p-2.5 bg-rose-600 text-white rounded-xl shadow-sm shrink-0">
               <Clock size={18} />
             </div>
           </div>
 
-          <div className="p-4 bg-slate-900 text-white border border-slate-800 rounded-2xl flex items-center justify-between">
-            <div className="space-y-1">
+          <div className="p-4 bg-slate-900 text-white border border-slate-800 rounded-2xl flex items-center justify-between gap-2 min-w-0">
+            <div className="space-y-1 min-w-0">
               <span className="text-[11px] font-extrabold text-slate-300">مستحقات متأخرة واجبة السداد:</span>
-              <p className="text-xl font-black font-mono text-emerald-400">
+              <p className="text-xl font-black font-mono text-emerald-400 bidi-ltr" dir="ltr">
                 {formatKWD(cashPlanningData.overdueTotalDue)} <span className="text-xs font-sans text-slate-300">د.ك</span>
               </p>
             </div>
-            <div className="p-2.5 bg-emerald-500 text-slate-950 rounded-xl shadow-sm">
+            <div className="p-2.5 bg-emerald-500 text-slate-950 rounded-xl shadow-sm shrink-0">
               <ShieldAlert size={18} />
             </div>
           </div>
@@ -1029,11 +1276,12 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
 
                         <button
                           onClick={() => {
+                            setSettlementFormError(null);
                             setSelectedItemForSettlement(item);
                             setSettlementAmount(String(item.remainingAmount));
-                            setSettlementEmployee(employees.includes(item.employee) ? item.employee : '');
+                            setSettlementEmployee(uniqueEmployees.includes(item.employee) ? item.employee : '');
                           }}
-                          className="px-3 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-bold text-[11px] transition-all shadow-2xs flex items-center gap-1 cursor-pointer"
+                          className="px-3 min-h-[36px] bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-bold text-[11px] transition-all shadow-2xs flex items-center gap-1 cursor-pointer"
                         >
                           <CreditCard size={12} />
                           <span>تسديد الدفعة</span>
@@ -1149,7 +1397,7 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
               className="w-full bg-transparent font-bold text-xs text-slate-900 outline-none cursor-pointer"
             >
               <option value="All">كافة الموظفين / المسئولين</option>
-              {employees.map(emp => (
+              {uniqueEmployees.map(emp => (
                 <option key={emp} value={emp}>{emp}</option>
               ))}
             </select>
@@ -1175,7 +1423,7 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
           <div className="lg:col-span-2">
             <button
               onClick={() => setSortOrder(prev => (prev === 'asc' ? 'desc' : 'asc'))}
-              className="w-full h-full py-2.5 px-3 bg-slate-100 hover:bg-amber-50 text-slate-800 hover:text-amber-900 border border-slate-200 rounded-xl font-bold text-xs transition-all flex items-center justify-center gap-2 cursor-pointer shadow-sm active:scale-98"
+              className="w-full min-h-[40px] py-2.5 px-3 bg-slate-100 hover:bg-amber-50 text-slate-800 hover:text-amber-900 border border-slate-200 rounded-xl font-bold text-xs transition-all flex items-center justify-center gap-2 cursor-pointer shadow-sm active:scale-98"
               title="تغيير اتجاه الفرز (تصاعدي / تنازلي)"
             >
               <span>{sortOrder === 'desc' ? 'تنازلي (الأعلى/الأحدث)' : 'تصاعدي (الأقل/الأقدم)'}</span>
@@ -1187,7 +1435,7 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
         {/* Second Row: Secondary Filters (Branch, Status, Category) */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
           {/* Branch Filter */}
-          <div className="flex items-center gap-2 bg-slate-50 px-3.5 py-2 rounded-xl border border-slate-200 text-xs">
+          <div className="flex items-center gap-2 bg-slate-50 px-3.5 min-h-[40px] py-2 rounded-xl border border-slate-200 text-xs">
             <Building size={14} className="text-slate-500 shrink-0" />
             <span className="font-bold text-slate-500 shrink-0">الفرع:</span>
             <select
@@ -1196,14 +1444,14 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
               className="w-full bg-transparent font-bold text-slate-900 outline-none cursor-pointer"
             >
               <option value="All">كافة الفروع</option>
-              {branches.map(b => (
+              {uniqueBranches.map(b => (
                 <option key={b} value={b}>{b}</option>
               ))}
             </select>
           </div>
 
           {/* Status Filter */}
-          <div className="flex items-center gap-2 bg-slate-50 px-3.5 py-2 rounded-xl border border-slate-200 text-xs">
+          <div className="flex items-center gap-2 bg-slate-50 px-3.5 min-h-[40px] py-2 rounded-xl border border-slate-200 text-xs">
             <Clock size={14} className="text-slate-500 shrink-0" />
             <span className="font-bold text-slate-500 shrink-0">حالة السداد:</span>
             <select
@@ -1219,7 +1467,7 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
           </div>
 
           {/* Category Filter */}
-          <div className="flex items-center gap-2 bg-slate-50 px-3.5 py-2 rounded-xl border border-slate-200 text-xs">
+          <div className="flex items-center gap-2 bg-slate-50 px-3.5 min-h-[40px] py-2 rounded-xl border border-slate-200 text-xs">
             <Tag size={14} className="text-slate-500 shrink-0" />
             <span className="font-bold text-slate-500 shrink-0">التصنيف:</span>
             <select
@@ -1228,7 +1476,7 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
               className="w-full bg-transparent font-bold text-slate-900 outline-none cursor-pointer"
             >
               <option value="All">كافة التصنيفات</option>
-              {categories.map(c => (
+              {uniqueCategories.map(c => (
                 <option key={c} value={c}>{c}</option>
               ))}
             </select>
@@ -1238,7 +1486,7 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
         {/* Date Filter Controls Bar */}
         <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3 text-xs">
           <div className="flex flex-wrap items-center gap-3">
-            <label className="flex items-center gap-2 font-bold text-slate-700 cursor-pointer">
+            <label className="flex items-center gap-2 font-bold text-slate-700 cursor-pointer min-h-[40px]">
               <input
                 type="checkbox"
                 checked={enableDateFilter}
@@ -1255,18 +1503,20 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
                   <span className="font-bold text-slate-600 text-[11px]">من:</span>
                   <input
                     type="date"
+                    dir="ltr"
                     value={startDate}
                     onChange={e => setStartDate(e.target.value)}
-                    className="bg-white px-2 py-1 border border-slate-200 rounded-lg text-xs font-mono font-bold text-slate-900 outline-none cursor-pointer"
+                    className="bg-white px-2 py-1.5 min-h-[36px] border border-slate-200 rounded-lg text-xs font-mono font-bold text-slate-900 outline-none cursor-pointer bidi-ltr"
                   />
                 </div>
                 <div className="flex items-center gap-1.5 px-2 border-r border-slate-200">
                   <span className="font-bold text-slate-600 text-[11px]">إلى:</span>
                   <input
                     type="date"
+                    dir="ltr"
                     value={endDate}
                     onChange={e => setEndDate(e.target.value)}
-                    className="bg-white px-2 py-1 border border-slate-200 rounded-lg text-xs font-mono font-bold text-slate-900 outline-none cursor-pointer"
+                    className="bg-white px-2 py-1.5 min-h-[36px] border border-slate-200 rounded-lg text-xs font-mono font-bold text-slate-900 outline-none cursor-pointer bidi-ltr"
                   />
                 </div>
               </div>
@@ -1274,34 +1524,37 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
           </div>
 
           <button
-            onClick={handleBulkMarkAllAsPaid}
-            className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl transition-colors flex items-center gap-1.5 text-xs border border-slate-300 cursor-pointer shadow-sm"
-            title="اعتبار جميع الحركات المعروضة مسددة بالكامل كحركات قديمة"
+            onClick={() => setIsBulkConfirmOpen(true)}
+            disabled={isDataUnavailable || dueVisibleSummary.count === 0}
+            className="px-3.5 min-h-[40px] bg-slate-100 hover:bg-slate-200 disabled:opacity-40 disabled:pointer-events-none text-slate-700 font-bold rounded-xl transition-colors flex items-center gap-1.5 text-xs border border-slate-300 cursor-pointer shadow-sm"
+            title="معاينة واعتماد اعتبار جميع الحركات المعروضة مسددة بالكامل كحركات قديمة"
           >
             <CheckCircle2 size={14} className="text-emerald-600" />
-            <span>اعتبار المعروض مسدد بالكامل (تصفير السجلات القديمة)</span>
+            <span>اعتبار المعروض مسدد بالكامل ({dueVisibleSummary.count})</span>
           </button>
         </div>
       </div>
 
       {/* Main Accrual Ledger Table */}
-      <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-5 shadow-sm">
-        <div className="flex items-center justify-between border-b border-slate-100 pb-4">
-          <div>
+      <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-6 space-y-5 shadow-sm min-w-0">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
+          <div className="min-w-0">
             <h3 className="text-lg font-black text-slate-900">سجل الفواتير والمستحقات المكتشفة ({filteredItems.length})</h3>
             <p className="text-xs font-medium text-slate-500 mt-0.5">كشف تفصيلي بكافة المشتريات والمصاريف ذات الصبغة الآجلة والمستحقة (اضغط رأس العمود للفرز السريع)</p>
           </div>
-          <div className="flex items-center gap-2 no-print">
+          <div className="flex items-center gap-2 no-print flex-wrap">
             <button
               onClick={handleExportAccrualsExcel}
-              className="px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer"
+              disabled={isDataUnavailable}
+              className="px-3.5 min-h-[40px] bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
             >
               <FileSpreadsheet size={14} />
               تصدير إكسيل
             </button>
             <button
               onClick={() => window.print()}
-              className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold flex items-center gap-2 cursor-pointer transition-colors"
+              disabled={isDataUnavailable}
+              className="px-4 min-h-[40px] bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-white rounded-xl text-xs font-bold flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap"
             >
               <Printer size={14} />
               طباعة الكشف
@@ -1312,17 +1565,28 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
         {loading ? (
           <div className="py-16 text-center space-y-3">
             <RefreshCw size={28} className="animate-spin text-amber-500 mx-auto" />
-            <p className="font-bold text-xs text-slate-500">جاري جلب وتدقيق السجلات من Google Sheets...</p>
+            <p className="font-bold text-xs text-slate-500">جاري جلب وتدقيق السجلات من المصدر المعتمد...</p>
           </div>
-        ) : filteredItems.length === 0 ? (
+        ) : items.length === 0 ? (
           <div className="py-12 text-center space-y-2 bg-slate-50 rounded-xl border border-dashed border-slate-200">
             <BadgeAlert size={36} className="text-slate-300 mx-auto" />
-            <p className="font-bold text-slate-700 text-sm">لا توجد فواتير مستحقة أو مشتريات آجلة مطابقة للشروط والبحث</p>
-            <p className="text-xs font-medium text-slate-400">يمكنك تعديل معايير البحث أو زر إعادة ضبط الفلاتر بالأعلى.</p>
+            <p className="font-bold text-slate-700 text-sm">لا توجد التزامات أو مشتريات آجلة مسجلة ضمن الفترة المحددة</p>
+            <p className="text-xs font-medium text-slate-400">يمكنك إضافة فاتورة آجلة جديدة أو توسيع نطاق التاريخ.</p>
+          </div>
+        ) : filteredItems.length === 0 ? (
+          <div className="py-12 text-center space-y-3 bg-slate-50 rounded-xl border border-dashed border-slate-200">
+            <BadgeAlert size={36} className="text-slate-300 mx-auto" />
+            <p className="font-bold text-slate-700 text-sm">لا توجد فواتير مطابقة لمعايير التصفية والبحث الحالية</p>
+            <button
+              onClick={handleResetFilters}
+              className="px-4 min-h-[38px] bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-xl text-xs font-bold cursor-pointer"
+            >
+              إعادة ضبط الفلاتر وعرض الكل
+            </button>
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-right border-collapse border border-slate-200 rounded-xl overflow-hidden shadow-sm">
+          <div className="overflow-x-auto max-w-full rounded-xl border border-slate-200 shadow-sm">
+            <table className="w-full text-right border-collapse">
               <thead>
                 <tr className="bg-slate-900 text-slate-100 text-xs font-bold select-none">
                   <th 
@@ -1376,7 +1640,7 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
                 {filteredItems.map(item => {
                   return (
                     <tr key={item.id} className="hover:bg-slate-50 transition-colors">
-                      <td className="px-4 py-3 font-mono text-slate-600">
+                      <td className="px-4 py-3 font-mono text-slate-600 bidi-ltr whitespace-nowrap" dir="ltr">
                         {item.date}
                       </td>
 
@@ -1398,29 +1662,29 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
                         <p className="text-xs font-medium text-slate-700 leading-snug">{item.description}</p>
                       </td>
 
-                      <td className="px-4 py-3 text-center font-mono font-bold text-slate-900">
+                      <td className="px-4 py-3 text-center font-mono font-bold text-slate-900 bidi-ltr whitespace-nowrap" dir="ltr">
                         {formatKWD(item.amount)}
                       </td>
 
-                      <td className="px-4 py-3 text-center font-mono font-bold text-emerald-600">
+                      <td className="px-4 py-3 text-center font-mono font-bold text-emerald-600 bidi-ltr whitespace-nowrap" dir="ltr">
                         {formatKWD(item.paidAmount)}
                       </td>
 
-                      <td className="px-4 py-3 text-center font-mono font-extrabold text-rose-600 bg-rose-50/20">
+                      <td className="px-4 py-3 text-center font-mono font-extrabold text-rose-600 bg-rose-50/20 bidi-ltr whitespace-nowrap" dir="ltr">
                         {formatKWD(item.remainingAmount)}
                       </td>
 
                       <td className="px-4 py-3 text-center">
                         {item.status === 'Paid' ? (
-                          <span className="inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-50 text-emerald-700 border border-emerald-200/80 rounded-md text-[11px] font-bold">
+                          <span className="inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-50 text-emerald-700 border border-emerald-200/80 rounded-md text-[11px] font-bold whitespace-nowrap">
                             <CheckCircle2 size={12} /> مسدد بالكامل
                           </span>
                         ) : item.status === 'PartiallyPaid' ? (
-                          <span className="inline-flex items-center gap-1 px-2.5 py-1 bg-blue-50 text-blue-700 border border-blue-200/80 rounded-md text-[11px] font-bold">
+                          <span className="inline-flex items-center gap-1 px-2.5 py-1 bg-blue-50 text-blue-700 border border-blue-200/80 rounded-md text-[11px] font-bold whitespace-nowrap">
                             <Clock size={12} /> مسدد جزئياً
                           </span>
                         ) : (
-                          <span className="inline-flex items-center gap-1 px-2.5 py-1 bg-amber-50 text-amber-800 border border-amber-200/80 rounded-md text-[11px] font-bold">
+                          <span className="inline-flex items-center gap-1 px-2.5 py-1 bg-amber-50 text-amber-800 border border-amber-200/80 rounded-md text-[11px] font-bold whitespace-nowrap">
                             <AlertTriangle size={12} /> غير مسدد
                           </span>
                         )}
@@ -1445,43 +1709,29 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
                               });
                               setIsVoucherModalOpen(true);
                             }}
-                            className="px-2 py-1.5 bg-slate-100 hover:bg-slate-900 hover:text-white text-slate-700 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1"
+                            className="px-2.5 min-h-[36px] bg-slate-100 hover:bg-slate-900 hover:text-white text-slate-700 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1 whitespace-nowrap"
                             title="معاينة وطباعة سند الصرف / الفاتورة"
                           >
                             <Printer size={12} />
                             <span>سند</span>
                           </button>
 
-                          {item.remainingAmount > 0 && (
+                          {item.remainingAmount > 0 && item.status !== 'Paid' ? (
                             <button
                               onClick={() => {
+                                setSettlementFormError(null);
                                 setSelectedItemForSettlement(item);
                                 setSettlementAmount(String(item.remainingAmount));
-                                setSettlementEmployee(employees.includes(item.employee) ? item.employee : '');
+                                setSettlementEmployee(uniqueEmployees.includes(item.employee) ? item.employee : '');
                               }}
-                              className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold shadow-sm transition-all cursor-pointer flex items-center gap-1"
+                              className="px-3 min-h-[36px] bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold shadow-sm transition-all cursor-pointer flex items-center gap-1 whitespace-nowrap"
                               title="تسديد المبلغ واختيار العهدة لخصم القيمة منها وتحديث الرصيد"
                             >
                               <CreditCard size={13} />
                               <span>تسديد الدفعة</span>
                             </button>
-                          )}
-
-                          {item.status !== 'Paid' ? (
-                            <button
-                              onClick={() => {
-                                setSelectedItemForSettlement(item);
-                                setSettlementAmount(String(item.remainingAmount));
-                                setSettlementEmployee(employees.includes(item.employee) ? item.employee : '');
-                              }}
-                              className="px-2.5 py-1.5 bg-slate-100 hover:bg-emerald-50 text-slate-700 hover:text-emerald-700 border border-slate-200 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1"
-                              title="تسديد المبلغ واختيار العهدة لتسجيل الخصم"
-                            >
-                              <Check size={13} />
-                              <span>مسددة</span>
-                            </button>
                           ) : (
-                            <span className="text-emerald-600 text-[11px] font-bold inline-flex items-center gap-1">
+                            <span className="text-emerald-600 text-[11px] font-bold inline-flex items-center gap-1 whitespace-nowrap">
                               <CheckCircle2 size={13} /> مكتمل
                             </span>
                           )}
@@ -1519,11 +1769,11 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
       <AnimatePresence>
         {selectedItemForSettlement && (
           <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-gray-900/60 backdrop-blur-sm">
-            <motion.div 
+              <motion.div 
               initial={{ scale: 0.95, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}
               exit={{ scale: 0.95, opacity: 0 }}
-              className="bg-white border-2 border-gray-900 rounded-[2.5rem] max-w-lg w-full p-8 space-y-6 shadow-2xl relative overflow-hidden"
+              className="bg-white border-2 border-gray-900 rounded-[2.5rem] max-w-lg w-full max-h-[90vh] overflow-y-auto p-6 sm:p-8 space-y-5 shadow-2xl relative"
             >
               <div className="flex items-center justify-between border-b border-gray-100 pb-4">
                 <div className="flex items-center gap-3">
@@ -1536,12 +1786,22 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
                   </div>
                 </div>
                 <button
-                  onClick={() => setSelectedItemForSettlement(null)}
-                  className="text-gray-400 hover:text-gray-600 font-black text-lg"
+                  onClick={() => {
+                    setSelectedItemForSettlement(null);
+                    setSettlementFormError(null);
+                  }}
+                  className="text-gray-400 hover:text-gray-600 font-black text-lg p-2 cursor-pointer"
                 >
                   ✕
                 </button>
               </div>
+
+              {settlementFormError && (
+                <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-xl text-xs font-bold text-rose-800 flex items-start gap-2">
+                  <AlertCircle size={16} className="text-rose-600 shrink-0 mt-0.5" />
+                  <span>{settlementFormError}</span>
+                </div>
+              )}
 
               {settlementSuccess ? (
                 <div className="p-6 bg-emerald-50 border border-emerald-200 rounded-2xl text-center space-y-3">
@@ -1551,16 +1811,16 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
               ) : (
                 <form onSubmit={handleSettle} className="space-y-4">
                   <div className="p-4 bg-gray-50 rounded-2xl border border-gray-200 space-y-2 text-xs">
-                    <div className="flex justify-between items-center">
+                    <div className="flex justify-between items-center gap-2">
                       <span className="font-black text-gray-900">البند: {selectedItemForSettlement.category}</span>
-                      <span className="px-2 py-0.5 bg-amber-100 text-amber-800 rounded font-bold text-[10px]">
+                      <span className="px-2 py-0.5 bg-amber-100 text-amber-800 rounded font-bold text-[10px] bidi-ltr" dir="ltr">
                         شهر {selectedItemForSettlement.date.slice(0, 7)}
                       </span>
                     </div>
                     <p className="text-gray-600 font-bold">المورد / الجهة: {selectedItemForSettlement.vendorName}</p>
-                    <div className="flex justify-between items-center font-mono pt-1 border-t border-gray-200 text-gray-700 font-bold">
-                      <span>إجمالي الدين: {formatKWD(selectedItemForSettlement.amount)} د.ك</span>
-                      <span className="text-rose-600">المتبقي المطلوب: {formatKWD(selectedItemForSettlement.remainingAmount)} د.ك</span>
+                    <div className="flex justify-between items-center font-mono pt-1 border-t border-gray-200 text-gray-700 font-bold gap-2">
+                      <span className="bidi-ltr" dir="ltr">إجمالي الدين: {formatKWD(selectedItemForSettlement.amount)} د.ك</span>
+                      <span className="text-rose-600 bidi-ltr" dir="ltr">المتبقي المطلوب: {formatKWD(selectedItemForSettlement.remainingAmount)} د.ك</span>
                     </div>
                   </div>
 
@@ -1574,10 +1834,10 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
                       required
                       value={settlementEmployee}
                       onChange={e => setSettlementEmployee(e.target.value)}
-                      className="w-full px-4 py-3 bg-white border border-emerald-300 rounded-xl font-black text-xs text-gray-900 outline-none focus:border-emerald-600 shadow-sm cursor-pointer"
+                      className="w-full px-4 min-h-[42px] bg-white border border-emerald-300 rounded-xl font-black text-xs text-gray-900 outline-none focus:border-emerald-600 shadow-sm cursor-pointer"
                     >
                       <option value="">-- اختر الموظف / العهدة القائمة بالسداد --</option>
-                      {employees.map(emp => (
+                      {uniqueEmployees.map(emp => (
                         <option key={emp} value={emp}>{emp}</option>
                       ))}
                     </select>
@@ -1587,60 +1847,62 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
                   </div>
 
                   <div className="space-y-2">
-                    <div className="flex justify-between items-center">
+                    <div className="flex justify-between items-center gap-2">
                       <label className="block text-xs font-black text-gray-700">المبلغ المراد تسديده الآن (د.ك)</label>
                       <span className="text-[11px] font-bold text-slate-500">اختر سداد سريع أو أدخل مبلغ:</span>
                     </div>
 
                     {/* Quick Payment Preset Buttons */}
-                    <div className="grid grid-cols-3 gap-2 pb-1">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pb-1">
                       <button
                         type="button"
-                        onClick={() => setSettlementAmount(selectedItemForSettlement.remainingAmount.toString())}
-                        className="py-1.5 px-2 bg-emerald-100 hover:bg-emerald-200 text-emerald-900 border border-emerald-300 rounded-lg text-[11px] font-black transition-all text-center cursor-pointer"
+                        onClick={() => setSettlementAmount(selectedItemForSettlement.remainingAmount.toFixed(3))}
+                        className="py-2 px-2 min-h-[38px] bg-emerald-100 hover:bg-emerald-200 text-emerald-900 border border-emerald-300 rounded-lg text-[11px] font-black transition-all text-center cursor-pointer"
                       >
                         كامل المتبقي ({formatKWD(selectedItemForSettlement.remainingAmount)})
                       </button>
                       <button
                         type="button"
-                        onClick={() => setSettlementAmount((Math.round(selectedItemForSettlement.remainingAmount * 0.5 * 1000) / 1000).toString())}
-                        className="py-1.5 px-2 bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 rounded-lg text-[11px] font-bold transition-all text-center cursor-pointer"
+                        onClick={() => setSettlementAmount(toKWD(Math.round(toFils(selectedItemForSettlement.remainingAmount) * 0.5)).toFixed(3))}
+                        className="py-2 px-2 min-h-[38px] bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 rounded-lg text-[11px] font-bold transition-all text-center cursor-pointer"
                       >
-                        النصف 50% ({formatKWD(selectedItemForSettlement.remainingAmount * 0.5)})
+                        النصف 50% ({formatKWD(toKWD(Math.round(toFils(selectedItemForSettlement.remainingAmount) * 0.5)))})
                       </button>
                       <button
                         type="button"
-                        onClick={() => setSettlementAmount((Math.round(selectedItemForSettlement.remainingAmount * 0.25 * 1000) / 1000).toString())}
-                        className="py-1.5 px-2 bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 rounded-lg text-[11px] font-bold transition-all text-center cursor-pointer"
+                        onClick={() => setSettlementAmount(toKWD(Math.round(toFils(selectedItemForSettlement.remainingAmount) * 0.25)).toFixed(3))}
+                        className="py-2 px-2 min-h-[38px] bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 rounded-lg text-[11px] font-bold transition-all text-center cursor-pointer"
                       >
-                        الربع 25% ({formatKWD(selectedItemForSettlement.remainingAmount * 0.25)})
+                        الربع 25% ({formatKWD(toKWD(Math.round(toFils(selectedItemForSettlement.remainingAmount) * 0.25)))})
                       </button>
                     </div>
 
                     <input
                       type="number"
                       step="0.001"
+                      min="0.001"
+                      dir="ltr"
                       required
                       max={selectedItemForSettlement.remainingAmount}
                       value={settlementAmount}
                       onChange={e => setSettlementAmount(e.target.value)}
-                      className="w-full px-5 py-3 bg-gray-50 border border-gray-300 rounded-2xl font-mono text-xl font-black text-center text-emerald-600 outline-none focus:border-emerald-500 shadow-inner"
+                      className="w-full px-5 py-3 bg-gray-50 border border-gray-300 rounded-2xl font-mono text-xl font-black text-center text-emerald-600 outline-none focus:border-emerald-500 shadow-inner bidi-ltr"
                     />
                   </div>
 
                   {/* Dynamic Math Preview for Partial Payments */}
                   {(() => {
                     const payVal = parseFloat(settlementAmount) || 0;
-                    const remainingAfter = Math.max(0, selectedItemForSettlement.remainingAmount - payVal);
+                    const remFilsAfter = Math.max(0, toFils(selectedItemForSettlement.remainingAmount) - toFils(payVal));
                     return (
                       <div className="p-3 bg-amber-50/70 border border-amber-200/80 rounded-xl space-y-1 text-xs font-bold text-amber-900">
                         <div className="flex justify-between">
                           <span>المسدد في هذه العملية:</span>
-                          <span className="font-mono font-extrabold text-emerald-700">{formatKWD(payVal)} د.ك</span>
+                          <span className="font-mono font-extrabold text-emerald-700 bidi-ltr" dir="ltr">{formatKWD(payVal)} د.ك</span>
                         </div>
                         <div className="flex justify-between border-t border-amber-200/60 pt-1">
                           <span>المتبقي في السجل بعد السداد:</span>
-                          <span className="font-mono font-extrabold text-rose-700">{formatKWD(remainingAfter)} د.ك</span>
+                          <span className="font-mono font-extrabold text-rose-700 bidi-ltr" dir="ltr">{formatKWD(toKWD(remFilsAfter))} د.ك</span>
                         </div>
                       </div>
                     );
@@ -1654,7 +1916,7 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
                           key={m}
                           type="button"
                           onClick={() => setSettlementMethod(m)}
-                          className={`py-2 rounded-xl font-black text-xs transition-all border cursor-pointer ${
+                          className={`min-h-[40px] py-2 rounded-xl font-black text-xs transition-all border cursor-pointer ${
                             settlementMethod === m ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-gray-50 text-gray-700 border-gray-200'
                           }`}
                         >
@@ -1671,7 +1933,7 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
                       placeholder="رقم الفاتورة أو وصل الاستلام..."
                       value={settlementNotes}
                       onChange={e => setSettlementNotes(e.target.value)}
-                      className="w-full px-4 py-2.5 bg-gray-50 border border-gray-300 rounded-xl font-bold text-xs outline-none focus:border-emerald-500"
+                      className="w-full px-4 min-h-[40px] py-2.5 bg-gray-50 border border-gray-300 rounded-xl font-bold text-xs outline-none focus:border-emerald-500"
                     />
                   </div>
 
@@ -1686,13 +1948,85 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
                   <button
                     type="submit"
                     disabled={settling}
-                    className="w-full py-3.5 bg-emerald-600 hover:bg-emerald-700 text-white font-black rounded-2xl text-base shadow-lg transition-all flex items-center justify-center gap-2 cursor-pointer"
+                    className="w-full min-h-[44px] py-3.5 bg-emerald-600 hover:bg-emerald-700 text-white font-black rounded-2xl text-base shadow-lg transition-all flex items-center justify-center gap-2 cursor-pointer"
                   >
                     {settling ? <RefreshCw size={18} className="animate-spin" /> : <Send size={18} />}
                     تأكيد وتسجيل التسديد بالصندوق
                   </button>
                 </form>
               )}
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Guarded Bulk Mark-All-Paid Preview & Confirmation Modal */}
+      <AnimatePresence>
+        {isBulkConfirmOpen && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-gray-900/60 backdrop-blur-sm">
+            <motion.div
+              initial={{ scale: 0.95, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.95, opacity: 0 }}
+              className="bg-white border-2 border-slate-900 rounded-3xl max-w-lg w-full max-h-[90vh] overflow-y-auto p-6 space-y-4 shadow-2xl"
+            >
+              <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="p-2.5 bg-amber-100 text-amber-700 rounded-xl">
+                    <AlertTriangle size={20} />
+                  </div>
+                  <div>
+                    <h3 className="text-base font-black text-slate-900">تأكيد ومراجعة تصفير الالتزامات المعروضة</h3>
+                    <p className="text-xs text-slate-500 font-medium">إجراء أرشيفي محلي لا يحذف أو يعدّل أي بيانات في Google Sheets</p>
+                  </div>
+                </div>
+                <button
+                  onClick={() => setIsBulkConfirmOpen(false)}
+                  className="p-1.5 text-slate-400 hover:text-slate-600 cursor-pointer"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+
+              <div className="p-4 bg-amber-50 border border-amber-200 rounded-2xl space-y-2 text-xs">
+                <div className="flex justify-between font-bold text-slate-700">
+                  <span>عدد البنود المستحقة التي سيتم اعتبارها مسددة:</span>
+                  <span className="font-mono font-black text-amber-800 bidi-ltr" dir="ltr">{dueVisibleSummary.count} بند</span>
+                </div>
+                <div className="flex justify-between font-bold text-slate-700 border-t border-amber-200/70 pt-2">
+                  <span>إجمالي القيمة المتبقية المتأثرة:</span>
+                  <span className="font-mono font-black text-rose-700 bidi-ltr" dir="ltr">{formatKWD(dueVisibleSummary.totalKWD)} د.ك</span>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-xs font-black text-slate-700">سبب أو مرجع التصفير المجمع (توثيق التدقيق)</label>
+                <input
+                  type="text"
+                  placeholder="مثال: تسوية فواتير سابقة تمت مطابقتها يدوياً..."
+                  value={bulkAuditReason}
+                  onChange={e => setBulkAuditReason(e.target.value)}
+                  className="w-full px-4 min-h-[40px] bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold outline-none focus:border-amber-500"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setIsBulkConfirmOpen(false)}
+                  className="px-4 min-h-[40px] bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold cursor-pointer"
+                >
+                  إلغاء
+                </button>
+                <button
+                  type="button"
+                  onClick={confirmBulkMarkAllAsPaid}
+                  disabled={dueVisibleSummary.count === 0}
+                  className="px-5 min-h-[40px] bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-black cursor-pointer"
+                >
+                  اعتماد وتوثيق ({dueVisibleSummary.count})
+                </button>
+              </div>
             </motion.div>
           </div>
         )}
@@ -1706,7 +2040,7 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
               initial={{ scale: 0.95, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}
               exit={{ scale: 0.95, opacity: 0 }}
-              className="bg-white border-2 border-gray-900 rounded-[2.5rem] max-w-xl w-full p-8 space-y-6 shadow-2xl relative overflow-hidden"
+              className="bg-white border-2 border-gray-900 rounded-[2.5rem] max-w-xl w-full max-h-[90vh] overflow-y-auto p-6 sm:p-8 space-y-5 shadow-2xl relative"
             >
               <div className="flex items-center justify-between border-b border-gray-100 pb-4">
                 <div className="flex items-center gap-3">
@@ -1719,47 +2053,61 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
                   </div>
                 </div>
                 <button
-                  onClick={() => setIsAddModalOpen(false)}
-                  className="text-gray-400 hover:text-gray-600 font-black text-lg"
+                  onClick={() => {
+                    setIsAddModalOpen(false);
+                    setAddFormError(null);
+                  }}
+                  className="text-gray-400 hover:text-gray-600 font-black text-lg p-2 cursor-pointer"
                 >
                   ✕
                 </button>
               </div>
 
+              {addFormError && (
+                <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-xl text-xs font-bold text-rose-800 flex items-start gap-2">
+                  <AlertCircle size={16} className="text-rose-600 shrink-0 mt-0.5" />
+                  <span>{addFormError}</span>
+                </div>
+              )}
+
               <form onSubmit={handleAddNewCreditPurchase} className="space-y-4">
-                <div className="grid grid-cols-2 gap-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div className="space-y-1">
                     <label className="text-xs font-black text-gray-700">الفرع</label>
                     <select
+                      required
                       value={newItemData.branch}
                       onChange={e => setNewItemData({ ...newItemData, branch: e.target.value })}
-                      className="w-full px-4 py-2.5 bg-gray-50 border border-gray-300 rounded-xl font-bold text-xs"
+                      className="w-full px-4 min-h-[40px] bg-gray-50 border border-gray-300 rounded-xl font-bold text-xs"
                     >
-                      {branches.map(b => <option key={b} value={b}>{b}</option>)}
+                      <option value="">-- اختر الفرع --</option>
+                      {uniqueBranches.map(b => <option key={b} value={b}>{b}</option>)}
                     </select>
                   </div>
 
                   <div className="space-y-1">
                     <label className="text-xs font-black text-gray-700">الموظف المسؤول</label>
                     <select
+                      required
                       value={newItemData.employee}
                       onChange={e => setNewItemData({ ...newItemData, employee: e.target.value })}
-                      className="w-full px-4 py-2.5 bg-gray-50 border border-gray-300 rounded-xl font-bold text-xs"
+                      className="w-full px-4 min-h-[40px] bg-gray-50 border border-gray-300 rounded-xl font-bold text-xs"
                     >
-                      {employees.map(e => <option key={e} value={e}>{e}</option>)}
+                      <option value="">-- اختر الموظف المسؤول --</option>
+                      {uniqueEmployees.map(e => <option key={e} value={e}>{e}</option>)}
                     </select>
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div className="space-y-1">
                     <label className="text-xs font-black text-gray-700">التصنيف الرئيسي</label>
                     <select
                       value={newItemData.category}
                       onChange={e => setNewItemData({ ...newItemData, category: e.target.value })}
-                      className="w-full px-4 py-2.5 bg-gray-50 border border-gray-300 rounded-xl font-bold text-xs"
+                      className="w-full px-4 min-h-[40px] bg-gray-50 border border-gray-300 rounded-xl font-bold text-xs"
                     >
-                      {categories.map(c => <option key={c} value={c}>{c}</option>)}
+                      {uniqueCategories.map(c => <option key={c} value={c}>{c}</option>)}
                     </select>
                   </div>
 
@@ -1771,22 +2119,37 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
                       placeholder="شركة..."
                       value={newItemData.vendorName}
                       onChange={e => setNewItemData({ ...newItemData, vendorName: e.target.value })}
-                      className="w-full px-4 py-2.5 bg-gray-50 border border-gray-300 rounded-xl font-bold text-xs"
+                      className="w-full px-4 min-h-[40px] bg-gray-50 border border-gray-300 rounded-xl font-bold text-xs"
                     />
                   </div>
                 </div>
 
-                <div className="space-y-1">
-                  <label className="text-xs font-black text-gray-700">المبلغ الإجمالي بالدين (د.ك)</label>
-                  <input
-                    type="number"
-                    step="0.001"
-                    required
-                    placeholder="0.000"
-                    value={newItemData.amount}
-                    onChange={e => setNewItemData({ ...newItemData, amount: e.target.value })}
-                    className="w-full px-5 py-3 bg-gray-50 border border-gray-300 rounded-2xl font-mono text-xl font-black text-amber-600"
-                  />
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="space-y-1">
+                    <label className="text-xs font-black text-gray-700">المبلغ الإجمالي بالدين (د.ك)</label>
+                    <input
+                      type="number"
+                      step="0.001"
+                      min="0.001"
+                      dir="ltr"
+                      required
+                      placeholder="0.000"
+                      value={newItemData.amount}
+                      onChange={e => setNewItemData({ ...newItemData, amount: e.target.value })}
+                      className="w-full px-5 py-3 bg-gray-50 border border-gray-300 rounded-2xl font-mono text-xl font-black text-amber-600 bidi-ltr"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-xs font-black text-gray-700">تاريخ الاستحقاق (اختياري)</label>
+                    <input
+                      type="date"
+                      dir="ltr"
+                      value={newItemData.dueDate}
+                      onChange={e => setNewItemData({ ...newItemData, dueDate: e.target.value })}
+                      className="w-full px-4 min-h-[46px] bg-gray-50 border border-gray-300 rounded-2xl font-mono text-xs font-bold text-slate-900 bidi-ltr"
+                    />
+                  </div>
                 </div>
 
                 <div className="space-y-1">
@@ -1804,7 +2167,7 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
                 <button
                   type="submit"
                   disabled={submittingNewItem}
-                  className="w-full py-4 bg-amber-600 hover:bg-amber-700 text-white font-black rounded-2xl text-base shadow-lg transition-all flex items-center justify-center gap-2 cursor-pointer"
+                  className="w-full min-h-[44px] py-4 bg-amber-600 hover:bg-amber-700 text-white font-black rounded-2xl text-base shadow-lg transition-all flex items-center justify-center gap-2 cursor-pointer"
                 >
                   {submittingNewItem ? <RefreshCw size={18} className="animate-spin" /> : <Plus size={18} />}
                   حفظ الفاتورة بالآجل

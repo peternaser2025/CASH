@@ -34,10 +34,12 @@ import {
 import { 
   formatKWD, 
   isTransferType, 
+  isExcludedFromOperatingExpense,
   getEffectiveDueMonth, 
   formatMonthLabelAr 
 } from '../../utils/format';
 import { toFils, toKWD } from '../../utils/money';
+import { getKuwaitTodayISO, formatKuwaitDateLabel, formatSafePercentage } from '../../utils/kuwaitTime';
 import { exportReportToExcel } from '../../utils/excelExport';
 import { ComputedReportRow } from './ReportTable';
 
@@ -68,9 +70,9 @@ export default function ReportAnalytics({
   const [typeFilter, setTypeFilter] = useState<'all' | 'cash' | 'accrual' | 'explicit'>('all');
   const [sortBy, setSortBy] = useState<'month_desc' | 'month_asc' | 'amount_desc'>('month_desc');
 
-  // Filtered expense rows (excluding custody transfers which are internal funds movement)
+  // Filtered operating expense rows (excluding custody transfers, payable settlements, and closings)
   const expenseRows = useMemo(() => {
-    return computedRows.filter(r => r.expense > 0 && !isTransferType(r.type, r.category));
+    return computedRows.filter(r => r.expense > 0 && !isExcludedFromOperatingExpense(r.type, r.category, r.description));
   }, [computedRows]);
 
   // Total expense in report
@@ -239,10 +241,10 @@ export default function ReportAnalytics({
     ];
 
     exportReportToExcel({
-      fileName: `كشف_المصاريف_حسب_شهور_الاستحقاق_${new Date().toISOString().slice(0, 10)}.xlsx`,
+      fileName: `كشف_المصاريف_حسب_شهور_الاستحقاق_${getKuwaitTodayISO()}.xlsx`,
       sheetName: 'شهور الاستحقاق',
       reportTitle: 'كشف تحليلي شامل: المصاريف حسب شهور الاستحقاق (دون حذف أو اختصار)',
-      subtitle: `تاريخ التصدير: ${new Date().toLocaleDateString('ar-KW')} - عدد الحركات: ${expenseRows.length} - التطابق المحاسبي: 100%`,
+      subtitle: `تاريخ التصدير: ${formatKuwaitDateLabel()} - عدد الحركات: ${expenseRows.length} - التطابق المحاسبي: 100%`,
       summaryCards: [
         { label: 'إجمالي المصاريف الموزعة', value: `${formatKWD(toKWD(totalAllocatedExpenseFils))} د.ك` },
         { label: 'المصاريف النقدية المسددة', value: `${formatKWD(toKWD(totalAllocatedCashFils))} د.ك` },
@@ -274,7 +276,7 @@ export default function ReportAnalytics({
                     computedRows.reduce((acc: Record<string, number>, row) => {
                       const cat = String(row.category || 'غير مصنف');
                       const type = String(row.type || '');
-                      if (isTransferType(type, cat)) return acc;
+                      if (isExcludedFromOperatingExpense(type, cat, row.description)) return acc;
                       const expense = row.expense || 0;
                       if (expense > 0) acc[cat] = (acc[cat] || 0) + expense;
                       return acc;
@@ -301,12 +303,15 @@ export default function ReportAnalytics({
           </div>
         </div>
 
-        <div className="p-8 bg-white">
-          <div className="flex items-center gap-3 mb-8">
-            <div className="p-2 bg-blue-50 text-blue-600 rounded-xl border border-blue-100">
-              <BarChart3 size={20} />
+        <div className="p-5 sm:p-8 bg-white min-w-0">
+          <div className="flex items-center justify-between gap-3 mb-6">
+            <div className="flex items-center gap-3">
+              <div className="p-2 bg-blue-50 text-blue-600 rounded-xl border border-blue-100">
+                <BarChart3 size={20} />
+              </div>
+              <h3 className="text-xs font-black text-gray-900">المصروفات حسب الفرع (د.ك)</h3>
             </div>
-            <h3 className="text-[10px] font-black text-gray-900 uppercase tracking-[0.3em]">المصروفات حسب الفرع</h3>
+            <span className="text-[11px] font-bold text-slate-500">الوحدة: دينار كويتي (د.ك)</span>
           </div>
           <div className="h-[300px] w-full">
             <ResponsiveContainer width="100%" height="100%">
@@ -315,18 +320,23 @@ export default function ReportAnalytics({
                   const branch = String(row.branch || 'عام');
                   const type = String(row.type || '');
                   const cat = String(row.category || '');
-                  if (isTransferType(type, cat)) return acc;
+                  if (isExcludedFromOperatingExpense(type, cat, row.description)) return acc;
                   const expense = row.expense || 0;
-                  if (expense > 0) acc[branch] = (acc[branch] || 0) + expense;
+                  if (expense > 0) acc[branch] = toKWD(toFils(acc[branch] || 0) + toFils(expense));
                   return acc;
                 }, {} as Record<string, number>)
               ).map(([name, value]) => ({ name, value }))}>
                 <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f3f4f6" />
-                <XAxis dataKey="name" axisLine={false} tickLine={false} tick={{ fontSize: 9, fontWeight: 'bold' }} />
-                <YAxis axisLine={false} tickLine={false} tick={{ fontSize: 9, fontWeight: 'bold' }} />
+                <XAxis dataKey="name" axisLine={false} tickLine={false} tick={{ fontSize: 10, fontWeight: 'bold' }} />
+                <YAxis
+                  axisLine={false}
+                  tickLine={false}
+                  tick={{ fontSize: 10, fontWeight: 'bold' }}
+                  tickFormatter={(v) => `${v} د.ك`}
+                />
                 <Tooltip 
-                  formatter={(value: number) => formatKWD(value)}
-                  contentStyle={{ borderRadius: '16px', border: '2px solid #111827', fontWeight: 'bold', fontSize: '10px' }}
+                  formatter={(value: number) => `${formatKWD(value)} د.ك`}
+                  contentStyle={{ borderRadius: '16px', border: '2px solid #111827', fontWeight: 'bold', fontSize: '11px' }}
                 />
                 <Bar dataKey="value" fill="#111827" radius={[4, 4, 0, 0]} />
               </BarChart>
@@ -349,7 +359,7 @@ export default function ReportAnalytics({
             {(Object.entries(
               computedRows.reduce((acc: Record<string, { current: number; accruals: number }>, row) => {
                 const branch = String(row.branch || 'عام');
-                if (isTransferType(row.type, row.category)) return acc;
+                if (isExcludedFromOperatingExpense(row.type, row.category, row.description)) return acc;
                 
                 const expense = row.expense || 0;
                 if (expense === 0) return acc;
@@ -382,7 +392,7 @@ export default function ReportAnalytics({
                 </div>
               </div>
             ))}
-            {computedRows.filter(r => r.expense > 0 && !isTransferType(r.type, r.category)).length === 0 && (
+            {computedRows.filter(r => r.expense > 0 && !isExcludedFromOperatingExpense(r.type, r.category, r.description)).length === 0 && (
               <p className="text-xs text-slate-400 italic text-center py-4">لا توجد مصروفات مسجلة</p>
             )}
           </div>
@@ -439,9 +449,7 @@ export default function ReportAnalytics({
               const totalAmount = toKWD(group.totalFils);
               const cashAmount = toKWD(group.cashFils);
               const accrualAmount = toKWD(group.accrualFils);
-              const percent = totalAllocatedExpenseFils > 0 
-                ? ((group.totalFils / totalAllocatedExpenseFils) * 100).toFixed(1)
-                : '0';
+              const percent = formatSafePercentage(group.totalFils, totalAllocatedExpenseFils);
 
               return (
                 <div 
@@ -460,7 +468,7 @@ export default function ReportAnalytics({
                         <span className="text-amber-700 font-bold">آجل: {formatKWD(accrualAmount)}</span>
                       )}
                     </div>
-                    <span className="text-slate-400 font-bold">{percent}% ({group.rows.length} حركة)</span>
+                    <span className="text-slate-400 font-bold"><span className="bidi-ltr">{percent}</span> (<span className="bidi-ltr">{group.rows.length}</span> حركة)</span>
                   </div>
                 </div>
               );
@@ -615,12 +623,13 @@ export default function ReportAnalytics({
               </div>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               {/* Sort Selector */}
               <select
+                aria-label="ترتيب شهور الاستحقاق"
                 value={sortBy}
                 onChange={(e) => setSortBy(e.target.value as any)}
-                className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-bold text-slate-800 outline-none cursor-pointer"
+                className="min-h-[40px] bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-bold text-slate-800 outline-none cursor-pointer"
               >
                 <option value="month_desc">الأحدث استحقاقاً أولاً</option>
                 <option value="month_asc">الأقدم استحقاقاً أولاً</option>
@@ -628,14 +637,16 @@ export default function ReportAnalytics({
               </select>
 
               <button
+                type="button"
                 onClick={expandAll}
-                className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold transition-all cursor-pointer"
+                className="min-h-[40px] px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap"
               >
                 توسيع الكل
               </button>
               <button
+                type="button"
                 onClick={collapseAll}
-                className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold transition-all cursor-pointer"
+                className="min-h-[40px] px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap"
               >
                 طي الكل
               </button>
@@ -650,9 +661,7 @@ export default function ReportAnalytics({
             const groupTotal = toKWD(group.totalFils);
             const groupCash = toKWD(group.cashFils);
             const groupAccrual = toKWD(group.accrualFils);
-            const percentOfTotal = totalAllocatedExpenseFils > 0
-              ? ((group.totalFils / totalAllocatedExpenseFils) * 100).toFixed(1)
-              : '0';
+            const percentOfTotal = formatSafePercentage(group.totalFils, totalAllocatedExpenseFils);
 
             const explicitCount = group.rows.filter(r => r.hasExplicitTag).length;
 
@@ -701,7 +710,7 @@ export default function ReportAnalytics({
                       <div className="flex items-baseline gap-1.5">
                         <span className="font-mono text-base font-black text-slate-950">{formatKWD(groupTotal)}</span>
                         <span className="text-xs font-bold text-slate-600">د.ك</span>
-                        <span className="text-[10px] font-black text-slate-400">({percentOfTotal}%)</span>
+                        <span className="text-[10px] font-black text-slate-400 bidi-ltr">({percentOfTotal})</span>
                       </div>
                     </div>
 

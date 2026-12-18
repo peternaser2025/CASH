@@ -23,13 +23,15 @@ import {
   Loader2,
   TrendingUp,
   Gauge,
-  FileDown
+  FileDown,
+  AlertCircle,
+  Clock
 } from 'lucide-react';
-import { gasService } from '../services/gasService';
 import { EmployeeBalance } from '../types';
 import VoucherModal, { VoucherData } from './VoucherModal';
 import { exportElementToPDF } from '../utils/pdfExport';
 import { 
+  ApprovalStatus,
   getCompanyProfile, 
   getPrintDisplayOptions, 
   PrintDisplayOptions,
@@ -45,9 +47,25 @@ import {
   isArabicSearchMatch, 
   isTransferType, 
   isAccrualType, 
+  isSettlementTransactionType,
   extractTransferParties, 
   matchBranch 
 } from '../utils/format';
+import {
+  CanonicalDataMeta,
+  fetchCanonicalLedger,
+  splitCustodiesAndSuspense,
+  subscribeDataVersion
+} from '../services/canonicalDataService';
+import {
+  dedupeStringList,
+  formatKuwaitDateTime,
+  formatSafePercentage,
+  getKuwaitMonthStartISO,
+  getKuwaitTodayISO,
+  hasMaxThreeDecimals
+} from '../utils/kuwaitTime';
+import { toFils, toKWD } from '../utils/money';
 
 interface SettlementsManagerProps {
   balances: EmployeeBalance[];
@@ -65,22 +83,28 @@ export default function SettlementsManager({
   employees,
   onRefresh
 }: SettlementsManagerProps) {
-  const [selectedEmployee, setSelectedEmployee] = useState<string>(employees[0] || '');
-  const [startDate, setStartDate] = useState<string>(() => {
-    const d = new Date();
-    d.setDate(1); // First day of current month
-    return d.toISOString().split('T')[0];
-  });
-  const [endDate, setEndDate] = useState<string>(() => new Date().toISOString().split('T')[0]);
+  const uniqueEmployees = useMemo(() => dedupeStringList(employees), [employees]);
+  const uniqueBranches = useMemo(() => dedupeStringList(branches), [branches]);
+  const { employeeCustodies, suspenseFunds } = useMemo(
+    () => splitCustodiesAndSuspense(balances),
+    [balances]
+  );
+
+  const [selectedEmployee, setSelectedEmployee] = useState<string>(uniqueEmployees[0] || '');
+  const [startDate, setStartDate] = useState<string>(() => getKuwaitMonthStartISO());
+  const [endDate, setEndDate] = useState<string>(() => getKuwaitTodayISO());
   
   const [loading, setLoading] = useState(false);
   const [reportRows, setReportRows] = useState<any[]>([]);
+  const [dataMeta, setDataMeta] = useState<CanonicalDataMeta | null>(null);
   const [actualCashCount, setActualCashCount] = useState<string>('');
   const [settlementNotes, setSettlementNotes] = useState<string>('');
-  const [companyName, setCompanyName] = useState<string>('شركة دار السلام للتجارة العامة والمقاولات');
-  const [companyProfile, setCompanyProfile] = useState<CompanyPrintProfile>(getCompanyProfile());
-  const [printOptions, setPrintOptions] = useState<PrintDisplayOptions>(getPrintDisplayOptions());
+  const [companyProfile, setCompanyProfile] = useState<CompanyPrintProfile>(() => getCompanyProfile());
+  const [companyName, setCompanyName] = useState<string>(() => getCompanyProfile().companyNameAr || '');
+  const [printOptions, setPrintOptions] = useState<PrintDisplayOptions>(() => getPrintDisplayOptions());
+  const [approvalStatus, setApprovalStatus] = useState<ApprovalStatus>('draft');
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [uiNotice, setUiNotice] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
 
   // Print mode and visible sections toggle
   const [printMode, setPrintMode] = useState<PrintMode>('all');
@@ -97,24 +121,37 @@ export default function SettlementsManager({
   const [isVoucherModalOpen, setIsVoucherModalOpen] = useState(false);
 
   useEffect(() => {
-    if (employees.length > 0 && !selectedEmployee) {
-      setSelectedEmployee(employees[0]);
+    if (uniqueEmployees.length > 0 && (!selectedEmployee || !uniqueEmployees.includes(selectedEmployee))) {
+      setSelectedEmployee(uniqueEmployees[0]);
     }
-  }, [employees, selectedEmployee]);
+  }, [uniqueEmployees, selectedEmployee]);
 
-  const loadEmployeeData = async () => {
+  const loadEmployeeData = async (forceRefresh: boolean = false) => {
     if (!selectedEmployee) return;
     setLoading(true);
+    setUiNotice(null);
     try {
-      const data = await gasService.getReport({
-        employee: selectedEmployee,
-        startDate,
-        endDate
-      }, true);
-      
-      setReportRows(data?.rows || []);
-    } catch (e) {
+      const result = await fetchCanonicalLedger(
+        {
+          employee: selectedEmployee,
+          startDate,
+          endDate
+        },
+        forceRefresh
+      );
+      setReportRows(result.rawRows || []);
+      setDataMeta(result.meta);
+    } catch (e: any) {
       console.error('Failed to load settlement data:', e);
+      setDataMeta({
+        source: 'unavailable',
+        sourceLabelAr: 'تعذر التحميل',
+        rowCount: 0,
+        asOf: formatKuwaitDateTime(),
+        asOfIso: new Date().toISOString(),
+        version: 0,
+        error: e?.message || 'تعذر تحميل بيانات جرد العهدة حالياً.'
+      });
     } finally {
       setLoading(false);
     }
@@ -122,9 +159,24 @@ export default function SettlementsManager({
 
   useEffect(() => {
     if (selectedEmployee) {
-      loadEmployeeData();
+      loadEmployeeData(true);
     }
   }, [selectedEmployee, startDate, endDate]);
+
+  useEffect(() => {
+    return subscribeDataVersion(() => {
+      if (selectedEmployee) {
+        loadEmployeeData(true);
+      }
+    });
+  }, [selectedEmployee, startDate, endDate]);
+
+  const effectiveProfile = useMemo<CompanyPrintProfile>(() => ({
+    ...companyProfile,
+    companyNameAr: companyName.trim() || companyProfile.companyNameAr
+  }), [companyProfile, companyName]);
+
+  const cashCountInvalid = actualCashCount !== '' && !hasMaxThreeDecimals(actualCashCount);
 
   // Current balance from employee balances list
   const currentEmployeeBalance = useMemo(() => {
@@ -132,12 +184,15 @@ export default function SettlementsManager({
     return found ? found.balance : 0;
   }, [balances, selectedEmployee]);
 
-  // Categorize and compute deep settlement analytics
+  // Categorize and compute deep settlement analytics in exact integer Fils
   const settlementStats = useMemo(() => {
-    let totalFeeding = 0; // Total cash inflows / feeding
-    let totalExpenses = 0; // Total cash expenses
-    let expenseByCategory: { [cat: string]: number } = {};
-    let expenseByBranch: { [branch: string]: { amount: number; count: number } } = {};
+    let totalFeedingFils = 0; // Total cash inflows / feeding
+    let totalExpensesFils = 0; // Total cash outflows from custody (operating + settlements + outgoing transfers, excluding unpaid accruals)
+    let totalSettlementPaymentsFils = 0;
+    let settlementPaymentsCount = 0;
+    let totalUnpaidAccrualsFils = 0;
+    const expenseByCategoryFils: { [cat: string]: number } = {};
+    const expenseByBranchFils: { [branch: string]: { fils: number; count: number } } = {};
     
     // Transfers Analysis
     const incomingTransfers: Array<{
@@ -158,7 +213,7 @@ export default function SettlementsManager({
       type: string;
     }> = [];
 
-    // Detailed Itemized Purchases / Expenses
+    // Detailed Itemized Purchases / Operating Expenses
     const purchasesList: Array<{
       index: number;
       date: string;
@@ -176,18 +231,20 @@ export default function SettlementsManager({
       const type = row.type;
       const cat = row.category;
       const desc = row.description;
-      const inc = row.income;
-      const exp = row.expense;
+      const incFils = toFils(row.income);
+      const expFils = toFils(row.expense);
+      const inc = toKWD(incFils);
+      const exp = toKWD(expFils);
       const branch = row.branch || 'المركز الرئيسي';
       const emp = row.employee || selectedEmployee;
       
-      const isSettlement = type === 'Settlement' || (rawRow && rawRow.isSettlement) || /سداد|تسوية/i.test(cat + " " + desc);
+      const isSettlement = isSettlementTransactionType(type, cat, desc) || Boolean(rawRow && rawRow.isSettlement);
       const isAccrual = isSettlement ? false : isAccrualType(type, cat, desc);
       const isTransfer = isTransferType(type, cat, desc);
 
       // INCOMING CASH FLOWS (تغذية عهدة، استلام مبالغ، إيراد)
-      if (inc > 0) {
-        totalFeeding += inc;
+      if (incFils > 0) {
+        totalFeedingFils += incFils;
 
         const { fromWhom } = extractTransferParties(desc, cat, selectedEmployee, true);
 
@@ -201,12 +258,26 @@ export default function SettlementsManager({
         });
       }
 
-      // OUTGOING EXPENSES & TRANSFERS (مصروفات، مشتريات، تحويلات صادرة)
-      if (exp > 0) {
-        totalExpenses += exp;
+      // OUTGOING CASH FLOWS & ACCRUALS
+      if (expFils > 0) {
+        if (isAccrual) {
+          totalUnpaidAccrualsFils += expFils;
+          purchasesList.push({
+            index: idx + 1,
+            date,
+            branch,
+            category: cat,
+            description: desc,
+            amount: exp,
+            isAccrual: true,
+            type
+          });
+          return;
+        }
+
+        totalExpensesFils += expFils;
 
         if (isTransfer) {
-          // Outflow transfer to another employee/branch or back to treasury
           const { toWhom } = extractTransferParties(desc, cat, selectedEmployee, false);
 
           outgoingTransfers.push({
@@ -217,18 +288,18 @@ export default function SettlementsManager({
             refNo: `TR-OUT-${String(idx + 1).padStart(4, '0')}`,
             type: 'تحويل صادر'
           });
+        } else if (isSettlement) {
+          totalSettlementPaymentsFils += expFils;
+          settlementPaymentsCount += 1;
         } else {
-          // Group by category
-          expenseByCategory[cat] = (expenseByCategory[cat] || 0) + exp;
+          expenseByCategoryFils[cat] = (expenseByCategoryFils[cat] || 0) + expFils;
 
-          // Group by branch
-          if (!expenseByBranch[branch]) {
-            expenseByBranch[branch] = { amount: 0, count: 0 };
+          if (!expenseByBranchFils[branch]) {
+            expenseByBranchFils[branch] = { fils: 0, count: 0 };
           }
-          expenseByBranch[branch].amount += exp;
-          expenseByBranch[branch].count += 1;
+          expenseByBranchFils[branch].fils += expFils;
+          expenseByBranchFils[branch].count += 1;
 
-          // Regular purchase / operating expense item
           purchasesList.push({
             index: idx + 1,
             date,
@@ -236,24 +307,41 @@ export default function SettlementsManager({
             category: cat,
             description: desc,
             amount: exp,
-            isAccrual,
+            isAccrual: false,
             type
           });
         }
       }
     });
 
-    const calculatedBookBalance = currentEmployeeBalance;
-    const actualCash = parseFloat(actualCashCount) || 0;
-    const variance = actualCashCount !== '' ? actualCash - calculatedBookBalance : 0;
+    const expenseByCategory: { [cat: string]: number } = {};
+    Object.entries(expenseByCategoryFils).forEach(([k, v]) => {
+      expenseByCategory[k] = toKWD(v);
+    });
 
-    const totalIncomingTransfers = incomingTransfers.reduce((acc, t) => acc + t.amount, 0);
-    const totalOutgoingTransfers = outgoingTransfers.reduce((acc, t) => acc + t.amount, 0);
-    const totalItemizedPurchases = purchasesList.reduce((acc, p) => acc + p.amount, 0);
+    const expenseByBranch: { [branch: string]: { amount: number; count: number } } = {};
+    Object.entries(expenseByBranchFils).forEach(([k, v]) => {
+      expenseByBranch[k] = { amount: toKWD(v.fils), count: v.count };
+    });
+
+    const bookFils = toFils(currentEmployeeBalance);
+    const calculatedBookBalance = toKWD(bookFils);
+    const hasValidCount = actualCashCount !== '' && hasMaxThreeDecimals(actualCashCount);
+    const actualCashFils = hasValidCount ? toFils(actualCashCount) : 0;
+    const actualCash = toKWD(actualCashFils);
+    const variance = hasValidCount ? toKWD(actualCashFils - bookFils) : 0;
+
+    const totalIncomingTransfers = toKWD(incomingTransfers.reduce((acc, t) => acc + toFils(t.amount), 0));
+    const totalOutgoingTransfers = toKWD(outgoingTransfers.reduce((acc, t) => acc + toFils(t.amount), 0));
+    const cashPurchasesFils = purchasesList.reduce((acc, p) => acc + (p.isAccrual ? 0 : toFils(p.amount)), 0);
+    const totalItemizedPurchases = toKWD(cashPurchasesFils);
 
     return {
-      totalFeeding,
-      totalExpenses,
+      totalFeeding: toKWD(totalFeedingFils),
+      totalExpenses: toKWD(totalExpensesFils),
+      totalSettlementPayments: toKWD(totalSettlementPaymentsFils),
+      settlementPaymentsCount,
+      totalUnpaidAccruals: toKWD(totalUnpaidAccrualsFils),
       expenseByCategory,
       expenseByBranch,
       incomingTransfers,
@@ -265,8 +353,8 @@ export default function SettlementsManager({
       calculatedBookBalance,
       actualCash,
       variance,
-      hasCount: actualCashCount !== '',
-      expenseCount: purchasesList.length + outgoingTransfers.length
+      hasCount: hasValidCount,
+      expenseCount: purchasesList.length + outgoingTransfers.length + settlementPaymentsCount
     };
   }, [reportRows, currentEmployeeBalance, actualCashCount, selectedEmployee]);
 
@@ -319,10 +407,10 @@ export default function SettlementsManager({
     // Step 1: Physical cash count input (30%)
     const hasCount = settlementStats.hasCount;
     // Step 2: Variance & Balance Reconciliation (30%)
-    const isExactMatch = hasCount && Math.abs(settlementStats.variance) < 0.001;
-    const hasVariance = hasCount && Math.abs(settlementStats.variance) >= 0.001;
+    const isExactMatch = hasCount && toFils(settlementStats.variance) === 0;
+    const hasVariance = hasCount && toFils(settlementStats.variance) !== 0;
     // Step 3: Audit of Invoices & Transfers (25%)
-    const hasTransactions = reportRows.length > 0 || settlementStats.totalExpenses > 0 || settlementStats.calculatedBookBalance === 0;
+    const hasTransactions = reportRows.length > 0 || settlementStats.totalExpenses > 0 || toFils(settlementStats.calculatedBookBalance) === 0;
     // Step 4: Management decision & notes (15%)
     const hasNotes = settlementNotes.trim().length > 0;
 
@@ -337,10 +425,10 @@ export default function SettlementsManager({
     // Custody Utilization / Liquidation Rate (المصروفات المنفذة مقابل إجمالي العهدة المتاحة)
     const totalInflow = settlementStats.totalFeeding > 0 
       ? settlementStats.totalFeeding 
-      : (settlementStats.totalExpenses + Math.max(0, settlementStats.calculatedBookBalance));
+      : toKWD(toFils(settlementStats.totalExpenses) + Math.max(0, toFils(settlementStats.calculatedBookBalance)));
     
     const liquidationRate = totalInflow > 0 
-      ? Math.min(100, Math.round((settlementStats.totalExpenses / totalInflow) * 100)) 
+      ? Math.min(100, Math.round((toFils(settlementStats.totalExpenses) / toFils(totalInflow)) * 100)) 
       : 0;
 
     const steps = [
@@ -431,33 +519,36 @@ export default function SettlementsManager({
   const [pdfLoading, setPdfLoading] = useState(false);
 
   const handleExportPDF = async () => {
+    if (loading) return;
     const el = document.getElementById('printable-settlement-report');
     if (!el) {
-      alert('لم يتم العثور على محضر الجرد والتصفية للتحميل');
+      setUiNotice({ type: 'error', text: 'لم يتم العثور على محضر الجرد والتصفية للتحميل.' });
       return;
     }
 
     setPdfLoading(true);
+    setUiNotice(null);
     try {
       const cleanEmp = (selectedEmployee || 'عام').replace(/[/\\?%*:|"<>]/g, '_');
       const filename = `محضر_جرد_وتصفية_عهدة_${cleanEmp}_${startDate}_${endDate}.pdf`;
       await exportElementToPDF(el, {
         filename,
-        orientation: 'portrait',
+        orientation: printOptions.paperSize === 'A4-landscape' ? 'landscape' : 'portrait',
         margins: 'narrow',
         scale: 100
       });
+      setUiNotice({ type: 'success', text: 'تم تجهيز وتنزيل ملف PDF بنجاح.' });
     } catch (err) {
       console.error('Error generating Settlement PDF:', err);
-      if (window.confirm('تعذر التحميل المباشر لملف PDF. هل تود فتح نافذة الطباعة للحفظ بصيغة PDF فوراً؟')) {
-        window.print();
-      }
+      setUiNotice({ type: 'error', text: 'تعذر التحميل المباشر لملف PDF، سيتم فتح نافذة الطباعة لحفظه كملف PDF.' });
+      setTimeout(() => window.print(), 200);
     } finally {
       setPdfLoading(false);
     }
   };
 
   const handlePrint = (mode: PrintMode = 'all') => {
+    if (loading) return;
     setPrintMode(mode);
     setTimeout(() => {
       window.print();
@@ -465,6 +556,7 @@ export default function SettlementsManager({
   };
 
   const exportSettlementCSV = () => {
+    if (loading) return;
     const headers = ['م', 'التاريخ', 'الفرع المستفيد', 'التصنيف المحاسبي', 'البيان وتفاصيل الفاتورة / المورد', 'المبلغ (د.ك)', 'النوع'];
     const rows = settlementStats.purchasesList.map((p, i) => [
       i + 1,
@@ -492,45 +584,65 @@ export default function SettlementsManager({
     link.click();
   };
 
+  const isUnavailable = dataMeta?.source === 'unavailable';
+
   return (
-    <div className="space-y-8" dir="rtl">
+    <div className="space-y-8 min-w-0 max-w-full overflow-x-hidden" dir="rtl">
       {/* Top Banner - Hidden on print */}
-      <div className="no-print bg-gradient-to-r from-slate-900 via-slate-800 to-slate-900 text-white p-6 sm:p-8 rounded-3xl border border-slate-700 shadow-xl flex flex-col lg:flex-row items-start lg:items-center justify-between gap-6">
-        <div className="flex items-center gap-4">
+      <div className="no-print bg-gradient-to-r from-slate-900 via-slate-800 to-slate-900 text-white p-5 sm:p-8 rounded-3xl border border-slate-700 shadow-xl flex flex-col lg:flex-row items-start lg:items-center justify-between gap-6">
+        <div className="flex items-start sm:items-center gap-4 min-w-0">
           <div className="p-3.5 bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 rounded-2xl shrink-0">
             <FileCheck2 size={30} />
           </div>
-          <div>
-            <div className="flex items-center gap-2">
-              <span className="px-2.5 py-0.5 bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 rounded-full text-[10px] font-black uppercase tracking-wider">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="px-2.5 py-0.5 bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 rounded-lg text-[11px] font-black tracking-wider">
                 قسم الرقابة والتدقيق المالي الشامل
               </span>
-              <span className="text-xs text-slate-400 font-bold">• تدقيق الفروع والتحويلات والمشتريات</span>
+              <span className="text-xs text-slate-300 font-bold">• تدقيق الفروع والتحويلات والمشتريات</span>
             </div>
-            <h1 className="text-xl sm:text-2xl font-black mt-1">محاضر جرد وتصفية وتسوية العهدة النقدية</h1>
-            <p className="text-xs text-slate-300 font-bold mt-1">
-              تقرير جرد تفصيلي معتمد: توزيع المصروفات بالفروع، كشف تحويلات العهد (لمن ومن أين)، وسجل تفصيلي للمشتريات
+            <h1 className="text-xl sm:text-2xl font-black mt-1 break-words">محاضر جرد وتصفية وتسوية العهدة النقدية</h1>
+            <p className="text-xs text-slate-300 font-bold mt-1 leading-relaxed">
+              تقرير جرد تفصيلي: توزيع المصروفات بالفروع، كشف تحويلات العهد (لمن ومن أين)، وسجل تفصيلي للمشتريات
             </p>
+            {dataMeta && (
+              <div className="flex flex-wrap items-center gap-2 mt-2 text-[11px] text-slate-300">
+                <span className="px-2 py-0.5 rounded-lg bg-slate-800 border border-slate-700 font-bold">
+                  المصدر: {dataMeta.sourceLabelAr}
+                </span>
+                <span className="px-2 py-0.5 rounded-lg bg-slate-800 border border-slate-700 font-mono bidi-ltr">
+                  {dataMeta.rowCount} حركة
+                </span>
+                <span className="px-2 py-0.5 rounded-lg bg-slate-800 border border-slate-700 flex items-center gap-1">
+                  <Clock size={12} className="text-emerald-400" />
+                  <span>آخر تحديث (الكويت):</span>
+                  <span className="bidi-ltr font-mono">{dataMeta.asOf}</span>
+                </span>
+              </div>
+            )}
           </div>
         </div>
 
         {/* Action Buttons */}
         <div className="flex flex-wrap items-center gap-2.5 w-full lg:w-auto">
           <button
+            type="button"
             onClick={() => {
-              loadEmployeeData();
+              loadEmployeeData(true);
               onRefresh();
             }}
             disabled={loading}
-            className="flex-1 sm:flex-initial flex items-center justify-center gap-2 px-3.5 py-2.5 bg-slate-800 hover:bg-slate-700 active:scale-95 text-slate-200 text-xs font-black rounded-xl border border-slate-600 transition-all cursor-pointer"
+            className="min-h-[40px] flex-1 sm:flex-initial flex items-center justify-center gap-2 px-3.5 py-2 bg-slate-800 hover:bg-slate-700 active:scale-95 text-slate-200 text-xs font-black rounded-xl border border-slate-600 transition-all cursor-pointer disabled:opacity-50 whitespace-nowrap"
           >
             <RefreshCw size={14} className={loading ? 'animate-spin text-emerald-400' : ''} />
             <span>تحديث</span>
           </button>
 
           <button
+            type="button"
             onClick={exportSettlementCSV}
-            className="flex-1 sm:flex-initial flex items-center justify-center gap-2 px-3.5 py-2.5 bg-slate-800 hover:bg-slate-700 active:scale-95 text-slate-200 text-xs font-black rounded-xl border border-slate-600 transition-all cursor-pointer"
+            disabled={loading || isUnavailable}
+            className="min-h-[40px] flex-1 sm:flex-initial flex items-center justify-center gap-2 px-3.5 py-2 bg-slate-800 hover:bg-slate-700 active:scale-95 text-slate-200 text-xs font-black rounded-xl border border-slate-600 transition-all cursor-pointer disabled:opacity-50 whitespace-nowrap"
           >
             <Download size={14} />
             <span>تصدير Excel</span>
@@ -538,10 +650,11 @@ export default function SettlementsManager({
 
           {/* Dedicated PDF Export Button */}
           <button
+            type="button"
             onClick={handleExportPDF}
-            disabled={pdfLoading}
-            className="flex-1 sm:flex-initial flex items-center justify-center gap-2 px-4 py-2.5 bg-rose-600 hover:bg-rose-500 active:scale-95 text-white text-xs font-black rounded-xl shadow-lg shadow-rose-600/20 transition-all cursor-pointer disabled:opacity-60"
-            title="تصدير محضر الجرد والتصفية بصيغة PDF معتمدة ومطورة للطباعة"
+            disabled={pdfLoading || loading || isUnavailable}
+            className="min-h-[40px] flex-1 sm:flex-initial flex items-center justify-center gap-2 px-4 py-2 bg-rose-600 hover:bg-rose-500 active:scale-95 text-white text-xs font-black rounded-xl shadow-lg shadow-rose-600/20 transition-all cursor-pointer disabled:opacity-50 whitespace-nowrap"
+            title="تصدير محضر الجرد والتصفية بصيغة PDF للطباعة"
           >
             {pdfLoading ? (
               <Loader2 size={14} className="animate-spin text-white" />
@@ -552,18 +665,22 @@ export default function SettlementsManager({
           </button>
 
           {/* Quick Print Menu */}
-          <div className="flex items-center gap-1 bg-emerald-600 rounded-xl p-1 shadow-lg shadow-emerald-600/20">
+          <div className="flex flex-wrap items-center gap-1 bg-emerald-600 rounded-xl p-1 shadow-lg shadow-emerald-600/20">
             <button
+              type="button"
+              disabled={loading || isUnavailable}
               onClick={() => handlePrint('all')}
-              className="flex items-center justify-center gap-1.5 px-3 py-1.5 bg-emerald-500 hover:bg-emerald-400 active:scale-95 text-white text-xs font-black rounded-lg transition-all cursor-pointer"
+              className="min-h-[38px] flex items-center justify-center gap-1.5 px-3 py-1.5 bg-emerald-500 hover:bg-emerald-400 active:scale-95 text-white text-xs font-black rounded-lg transition-all cursor-pointer disabled:opacity-50 whitespace-nowrap"
               title="طباعة التقرير الشامل بكل الملاحق"
             >
               <Printer size={15} />
               <span>طباعة المحضر الشامل</span>
             </button>
             <button
+              type="button"
+              disabled={loading || isUnavailable}
               onClick={() => handlePrint('summary')}
-              className="px-2 py-1.5 text-[11px] font-black text-emerald-100 hover:text-white hover:bg-emerald-700/50 rounded-lg transition-all"
+              className="min-h-[38px] px-2.5 py-1.5 text-[11px] font-black text-emerald-100 hover:text-white hover:bg-emerald-700/50 rounded-lg transition-all disabled:opacity-50 whitespace-nowrap"
               title="طباعة الملخص التنفيذي صفحة واحدة"
             >
               ملخص صفحة واحدة
@@ -572,56 +689,88 @@ export default function SettlementsManager({
         </div>
       </div>
 
+      {/* Inline Error / Notice Banner */}
+      {(dataMeta?.error || uiNotice) && (
+        <div className={`no-print p-4 rounded-2xl border flex flex-wrap items-center justify-between gap-3 text-xs font-bold ${
+          dataMeta?.error || uiNotice?.type === 'error'
+            ? 'bg-rose-50 border-rose-200 text-rose-900'
+            : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+        }`}>
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertCircle size={18} className="shrink-0" />
+            <span>{dataMeta?.error || uiNotice?.text}</span>
+          </div>
+          {dataMeta?.error && (
+            <button
+              type="button"
+              onClick={() => loadEmployeeData(true)}
+              className="min-h-[40px] px-3.5 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl font-black cursor-pointer"
+            >
+              إعادة المحاولة
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Filter & Control Bar - Hidden on print */}
-      <div className="no-print bg-white p-6 rounded-3xl border border-slate-200 shadow-sm space-y-6">
+      <div className="no-print bg-white p-5 sm:p-6 rounded-3xl border border-slate-200 shadow-sm space-y-6">
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           {/* Employee Selector */}
-          <div>
+          <div className="min-w-0">
             <label className="block text-xs font-black text-slate-700 mb-2">الموظف المسؤول عن العهدة</label>
             <div className="relative">
               <User className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400" size={16} />
               <select
                 value={selectedEmployee}
                 onChange={(e) => setSelectedEmployee(e.target.value)}
-                className="w-full bg-slate-50 border border-slate-200 rounded-xl pr-10 pl-4 py-2.5 text-xs text-slate-800 font-bold focus:outline-none focus:border-emerald-500 transition-all cursor-pointer"
+                aria-label="الموظف المسؤول عن العهدة"
+                className="w-full min-h-[42px] bg-slate-50 border border-slate-200 rounded-xl pr-10 pl-4 py-2.5 text-xs text-slate-800 font-bold focus:outline-none focus:border-emerald-500 transition-all cursor-pointer"
               >
-                {employees.map(emp => (
-                  <option key={emp} value={emp}>{emp}</option>
-                ))}
+                {uniqueEmployees.length === 0 ? (
+                  <option value="">لا يوجد موظفون مسجلون</option>
+                ) : (
+                  uniqueEmployees.map(emp => (
+                    <option key={emp} value={emp}>{emp}</option>
+                  ))
+                )}
               </select>
             </div>
           </div>
 
           {/* Start Date */}
-          <div>
+          <div className="min-w-0">
             <label className="block text-xs font-black text-slate-700 mb-2">من تاريخ</label>
             <div className="relative">
               <Calendar className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400" size={16} />
               <input
                 type="date"
+                dir="ltr"
                 value={startDate}
                 onChange={(e) => setStartDate(e.target.value)}
-                className="w-full bg-slate-50 border border-slate-200 rounded-xl pr-10 pl-4 py-2 text-xs text-slate-800 font-bold focus:outline-none focus:border-emerald-500 transition-all"
+                aria-label="من تاريخ"
+                className="w-full min-h-[42px] bg-slate-50 border border-slate-200 rounded-xl pr-10 pl-4 py-2 text-xs text-slate-800 font-bold focus:outline-none focus:border-emerald-500 transition-all bidi-ltr"
               />
             </div>
           </div>
 
           {/* End Date */}
-          <div>
+          <div className="min-w-0">
             <label className="block text-xs font-black text-slate-700 mb-2">إلى تاريخ</label>
             <div className="relative">
               <Calendar className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400" size={16} />
               <input
                 type="date"
+                dir="ltr"
                 value={endDate}
                 onChange={(e) => setEndDate(e.target.value)}
-                className="w-full bg-slate-50 border border-slate-200 rounded-xl pr-10 pl-4 py-2 text-xs text-slate-800 font-bold focus:outline-none focus:border-emerald-500 transition-all"
+                aria-label="إلى تاريخ"
+                className="w-full min-h-[42px] bg-slate-50 border border-slate-200 rounded-xl pr-10 pl-4 py-2 text-xs text-slate-800 font-bold focus:outline-none focus:border-emerald-500 transition-all bidi-ltr"
               />
             </div>
           </div>
 
           {/* Actual Cash Count Input */}
-          <div>
+          <div className="min-w-0">
             <label className="block text-xs font-black text-slate-700 mb-2">
               الجرد الفعلي (النقد الموجود بالخزينة)
             </label>
@@ -630,35 +779,65 @@ export default function SettlementsManager({
               <input
                 type="number"
                 step="0.001"
+                dir="ltr"
                 placeholder="أدخل النقد الفعلي (د.ك)"
                 value={actualCashCount}
                 onChange={(e) => setActualCashCount(e.target.value)}
-                className="w-full bg-emerald-50/50 border border-emerald-200 rounded-xl pr-10 pl-4 py-2 text-xs text-emerald-900 font-black focus:outline-none focus:border-emerald-500 transition-all"
+                aria-label="الجرد الفعلي بالنقد"
+                className={`w-full min-h-[42px] border rounded-xl pr-10 pl-4 py-2 text-xs font-black focus:outline-none transition-all bidi-ltr ${
+                  cashCountInvalid
+                    ? 'bg-rose-50 border-rose-400 text-rose-900'
+                    : 'bg-emerald-50/50 border-emerald-200 text-emerald-900 focus:border-emerald-500'
+                }`}
               />
             </div>
+            {cashCountInvalid && (
+              <p className="text-[11px] font-bold text-rose-600 mt-1">يرجى إدخال مبلغ صحيح بحد أقصى 3 منازل عشرية (فلس)</p>
+            )}
           </div>
         </div>
 
-        {/* Company Name & Settlement Notes */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2 border-t border-slate-100">
-          <div>
+        {/* Company Name, Approval Workflow & Settlement Notes */}
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-4 pt-2 border-t border-slate-100">
+          <div className="min-w-0">
             <label className="block text-xs font-black text-slate-700 mb-1.5">اسم المنشأة في الترويسة المطبوعة</label>
             <input
               type="text"
               value={companyName}
               onChange={(e) => setCompanyName(e.target.value)}
-              className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2 text-xs text-slate-800 font-bold focus:outline-none focus:border-emerald-500"
+              placeholder="مرتبط بهوية المنشأة في الإعدادات"
+              className="w-full min-h-[40px] bg-slate-50 border border-slate-200 rounded-xl px-4 py-2 text-xs text-slate-800 font-bold focus:outline-none focus:border-emerald-500"
             />
           </div>
 
-          <div className="md:col-span-2">
+          <div className="min-w-0">
+            <label className="block text-xs font-black text-slate-700 mb-1.5">حالة اعتماد المحضر والختم الرسمي</label>
+            <select
+              value={approvalStatus}
+              onChange={(e) => {
+                const next = e.target.value as ApprovalStatus;
+                setApprovalStatus(next);
+                if (next !== 'approved' && printOptions.showStamp) {
+                  setPrintOptions({ ...printOptions, showStamp: false, watermark: 'draft' });
+                }
+              }}
+              aria-label="حالة اعتماد المحضر"
+              className="w-full min-h-[40px] bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs text-slate-900 font-black focus:outline-none focus:border-emerald-500 cursor-pointer"
+            >
+              <option value="draft">مسودة أولية (بدون ختم أو ترقيم رسمي)</option>
+              <option value="pending_approval">قيد المراجعة والاعتماد المالي</option>
+              <option value="approved">معتمد رسمياً (يفعّل الختم والترقيم)</option>
+            </select>
+          </div>
+
+          <div className="md:col-span-2 min-w-0">
             <label className="block text-xs font-black text-slate-700 mb-1.5">قرار وملاحظات رئيس الحسابات والمدير المالي</label>
             <input
               type="text"
               placeholder="مثال: تم تدقيق كافة الفواتير ومطابقتها مع السندات الأصلية وإبراء ذمة الموظف عن الفترة المذكورة."
               value={settlementNotes}
               onChange={(e) => setSettlementNotes(e.target.value)}
-              className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2 text-xs text-slate-800 font-bold focus:outline-none focus:border-emerald-500"
+              className="w-full min-h-[40px] bg-slate-50 border border-slate-200 rounded-xl px-4 py-2 text-xs text-slate-800 font-bold focus:outline-none focus:border-emerald-500"
             />
           </div>
         </div>
@@ -812,89 +991,110 @@ export default function SettlementsManager({
             </div>
           </div>
 
-          {/* Quick Custody Switcher Pills */}
+          {/* Quick Custody Switcher (Human Employee Custodies separated from Suspense/Clearing) */}
           <div className="flex items-center gap-1.5 flex-wrap">
             <span className="text-[11px] font-black text-slate-500 ml-1">التبديل السريع بين العهد:</span>
-            {balances.slice(0, 6).map(b => (
+            {(employeeCustodies.length > 0 ? employeeCustodies : balances).slice(0, 6).map(b => (
               <button
+                type="button"
                 key={b.name}
                 onClick={() => setSelectedEmployee(b.name)}
-                className={`px-2.5 py-1 rounded-xl text-[11px] font-black transition-all cursor-pointer border ${
+                className={`min-h-[36px] px-2.5 py-1 rounded-xl text-[11px] font-black transition-all cursor-pointer border ${
                   selectedEmployee === b.name
                     ? 'bg-slate-900 text-white border-slate-900 shadow-sm'
                     : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-200'
                 }`}
               >
-                {b.name} ({b.balance.toFixed(0)} د.ك)
+                {b.name} (<span className="bidi-ltr">{b.balance.toFixed(3)}</span> د.ك)
               </button>
             ))}
+            {suspenseFunds.length > 0 && (
+              <span className="text-[10px] font-bold text-slate-400 mr-1">
+                ({suspenseFunds.length} حساب وسيط مفصول)
+              </span>
+            )}
           </div>
         </div>
       </div>
 
+      {/* Loading Skeleton while data fetches */}
+      {loading && (
+        <div className="no-print bg-white p-6 rounded-3xl border border-slate-200 shadow-sm space-y-4 animate-pulse">
+          <div className="h-5 w-48 bg-slate-200 rounded-lg" />
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="h-24 bg-slate-100 rounded-2xl" />
+            <div className="h-24 bg-slate-100 rounded-2xl" />
+            <div className="h-24 bg-slate-100 rounded-2xl" />
+            <div className="h-24 bg-slate-100 rounded-2xl" />
+          </div>
+        </div>
+      )}
+
       {/* Summary KPI Cards - High Level Financial Metrics (Hidden on print) */}
+      {!loading && (
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 no-print">
         {/* Total Expenses */}
-        <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm flex items-center justify-between">
-          <div>
-            <p className="text-[11px] font-black text-slate-400">إجمالي الفواتير والمصروفات</p>
-            <p className="text-xl font-black text-rose-600 mt-1 font-mono">
+        <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm flex items-center justify-between min-w-0">
+          <div className="min-w-0">
+            <p className="text-[11px] font-black text-slate-400">إجمالي المنصرف النقدي من العهدة</p>
+            <p className="text-xl font-black text-rose-600 mt-1 font-mono bidi-ltr">
               {settlementStats.totalExpenses.toFixed(3)} <span className="text-xs">د.ك</span>
             </p>
             <p className="text-[10px] text-slate-400 font-bold mt-0.5">
-              {settlementStats.purchasesList.length} مشتريات • {settlementStats.outgoingTransfers.length} تحويلات صادرة
+              {settlementStats.purchasesList.length} فواتير ومصاريف • {settlementStats.outgoingTransfers.length} تحويلات صادرة
+              {settlementStats.settlementPaymentsCount > 0 ? ` • ${settlementStats.settlementPaymentsCount} سداد مستحقات (${settlementStats.totalSettlementPayments.toFixed(3)} د.ك)` : ''}
             </p>
           </div>
-          <div className="p-3 bg-rose-50 text-rose-600 rounded-2xl">
+          <div className="p-3 bg-rose-50 text-rose-600 rounded-2xl shrink-0">
             <ArrowDownLeft size={22} />
           </div>
         </div>
 
         {/* Total Inflows / Feedings */}
-        <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm flex items-center justify-between">
-          <div>
+        <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm flex items-center justify-between min-w-0">
+          <div className="min-w-0">
             <p className="text-[11px] font-black text-slate-400">إجمالي التغذيات المستلمة</p>
-            <p className="text-xl font-black text-emerald-600 mt-1 font-mono">
+            <p className="text-xl font-black text-emerald-600 mt-1 font-mono bidi-ltr">
               {settlementStats.totalFeeding.toFixed(3)} <span className="text-xs">د.ك</span>
             </p>
             <p className="text-[10px] text-slate-400 font-bold mt-0.5">
               {settlementStats.incomingTransfers.length} حركات استلام وتغذية
             </p>
           </div>
-          <div className="p-3 bg-emerald-50 text-emerald-600 rounded-2xl">
+          <div className="p-3 bg-emerald-50 text-emerald-600 rounded-2xl shrink-0">
             <ArrowUpRight size={22} />
           </div>
         </div>
 
         {/* Book Balance */}
-        <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm flex items-center justify-between">
-          <div>
+        <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm flex items-center justify-between min-w-0">
+          <div className="min-w-0">
             <p className="text-[11px] font-black text-slate-400">الرصيد الدفتري الحالي</p>
-            <p className="text-xl font-black text-slate-900 mt-1 font-mono">
+            <p className="text-xl font-black text-slate-900 mt-1 font-mono bidi-ltr">
               {settlementStats.calculatedBookBalance.toFixed(3)} <span className="text-xs">د.ك</span>
             </p>
             <p className="text-[10px] text-emerald-600 font-bold mt-0.5">المستحق بالعهدة</p>
           </div>
-          <div className="p-3 bg-slate-100 text-slate-700 rounded-2xl">
+          <div className="p-3 bg-slate-100 text-slate-700 rounded-2xl shrink-0">
             <ClipboardList size={22} />
           </div>
         </div>
 
         {/* Variance Status */}
-        <div className={`p-5 rounded-2xl border shadow-sm flex items-center justify-between ${
+        <div className={`p-5 rounded-2xl border shadow-sm flex items-center justify-between min-w-0 ${
           !settlementStats.hasCount 
             ? 'bg-slate-50 border-slate-200' 
-            : Math.abs(settlementStats.variance) < 0.001 
+            : toFils(settlementStats.variance) === 0 
               ? 'bg-emerald-50/70 border-emerald-200' 
               : settlementStats.variance < 0 
                 ? 'bg-rose-50 border-rose-200' 
                 : 'bg-amber-50 border-amber-200'
         }`}>
-          <div>
+          <div className="min-w-0">
             <p className="text-[11px] font-black text-slate-600">نتيجة الجرد والمطابقة</p>
             {!settlementStats.hasCount ? (
               <p className="text-sm font-black text-slate-500 mt-1">بانتظار إدخال الجرد الفعلي</p>
-            ) : Math.abs(settlementStats.variance) < 0.001 ? (
+            ) : toFils(settlementStats.variance) === 0 ? (
               <div>
                 <p className="text-lg font-black text-emerald-700 mt-0.5">مطابقة تامة 100% ✅</p>
                 <p className="text-[10px] text-emerald-600 font-bold">لا توجد أي فروق نقدية</p>
@@ -902,23 +1102,23 @@ export default function SettlementsManager({
             ) : settlementStats.variance < 0 ? (
               <div>
                 <p className="text-lg font-black text-rose-700 mt-0.5 font-mono">
-                  عجز نقدي: {Math.abs(settlementStats.variance).toFixed(3)} د.ك
+                  عجز نقدي: <span className="bidi-ltr">{Math.abs(settlementStats.variance).toFixed(3)}</span> د.ك
                 </p>
                 <p className="text-[10px] text-rose-600 font-bold">النقد الفعلي أقل من الدفتري</p>
               </div>
             ) : (
               <div>
                 <p className="text-lg font-black text-amber-700 mt-0.5 font-mono">
-                  زيادة نقدية: {settlementStats.variance.toFixed(3)} د.ك
+                  زيادة نقدية: <span className="bidi-ltr">{settlementStats.variance.toFixed(3)}</span> د.ك
                 </p>
                 <p className="text-[10px] text-amber-600 font-bold">النقد الفعلي أكثر من الدفتري</p>
               </div>
             )}
           </div>
-          <div className="p-3 rounded-2xl bg-white/80 shadow-sm">
+          <div className="p-3 rounded-2xl bg-white/80 shadow-sm shrink-0">
             {!settlementStats.hasCount ? (
               <Coins size={22} className="text-slate-400" />
-            ) : Math.abs(settlementStats.variance) < 0.001 ? (
+            ) : toFils(settlementStats.variance) === 0 ? (
               <CheckCircle2 size={22} className="text-emerald-600" />
             ) : (
               <AlertTriangle size={22} className={settlementStats.variance < 0 ? 'text-rose-600' : 'text-amber-600'} />
@@ -926,6 +1126,7 @@ export default function SettlementsManager({
           </div>
         </div>
       </div>
+      )}
 
       {/* ========================================================================= */}
       {/* OFFICIAL SETTLEMENT FORM - HIGH PRECISION PRINTABLE & PREVIEW CONTAINER */}
@@ -937,13 +1138,15 @@ export default function SettlementsManager({
           onPrint={() => handlePrint('all')}
           onExportPDF={handleExportPDF}
           pdfLoading={pdfLoading}
+          disabled={loading || isUnavailable}
+          approvalStatus={approvalStatus}
           onOpenSettings={() => setIsSettingsOpen(true)}
           allowThermal={false}
         />
       </div>
 
-      <div id="printable-settlement-report" className="bg-white rounded-3xl border border-slate-200 shadow-md p-8 sm:p-12 print:border-none print:shadow-none print:p-2 space-y-8 relative">
-        <PrintWatermark type={printOptions.watermark} />
+      <div id="printable-settlement-report" className="bg-white rounded-3xl border border-slate-200 shadow-md p-5 sm:p-10 print:border-none print:shadow-none print:p-2 space-y-8 relative min-w-0 max-w-full">
+        <PrintWatermark type={approvalStatus === 'approved' ? printOptions.watermark : 'draft'} />
         
         <style dangerouslySetInnerHTML={{ __html: `
           @media print {
@@ -952,8 +1155,8 @@ export default function SettlementsManager({
               display: none !important;
             }
             @page {
-              margin: ${printOptions.margins === 'narrow' ? '8mm' : printOptions.margins === 'wide' ? '20mm' : '12mm'};
-              size: ${printOptions.paperSize === 'A4-landscape' ? 'A4 landscape' : printOptions.paperSize === 'A5' ? 'A5' : 'A4 portrait'};
+              margin: 12mm;
+              size: ${printOptions.paperSize === 'A4-landscape' ? 'A4 landscape' : printOptions.paperSize === 'A5-portrait' ? 'A5 portrait' : 'A4 portrait'};
             }
             #printable-settlement-report {
               font-size: ${printOptions.fontSize === 'compact' ? '11px' : printOptions.fontSize === 'large' ? '14px' : '12.5px'};
@@ -978,25 +1181,27 @@ export default function SettlementsManager({
         <PrintHeader
           documentTitleAr="محضر جرد وتصفية وتسوية عهدة نقدية"
           documentTitleEn="PETTY CASH RECONCILIATION & AUDIT STATEMENT"
-          documentNumber={`SET-${Date.now().toString().slice(-6)}`}
-          date={new Date().toISOString().split('T')[0]}
-          profile={companyProfile}
+          documentNumber={approvalStatus === 'approved' ? `SET-${endDate.replace(/-/g, '')}` : undefined}
+          date={getKuwaitTodayISO()}
+          profile={effectiveProfile}
+          approvalStatus={approvalStatus}
           showQRCode={printOptions.showQRCode}
           showLetterhead={printOptions.showLetterhead}
           qrPayload={JSON.stringify({
-            org: companyProfile.companyNameAr,
+            org: effectiveProfile.companyNameAr,
             doc: 'SETTLEMENT',
             emp: selectedEmployee,
             dt1: startDate,
             dt2: endDate,
             book: settlementStats.calculatedBookBalance,
-            act: settlementStats.actualCash
+            act: settlementStats.actualCash,
+            status: approvalStatus
           })}
           extraMeta={[
             { label: 'أمين ومسؤول العهدة', value: selectedEmployee || 'كافة العهد' },
             { label: 'فترة الجرد والتدقيق', value: `من ${startDate} إلى ${endDate}` },
             { label: 'الرصيد الدفتري المتبقي', value: `${settlementStats.calculatedBookBalance.toFixed(3)} د.ك` },
-            { label: 'حالة المطابقة', value: settlementStats.hasCount ? (Math.abs(settlementStats.variance) < 0.001 ? 'مطابق تماماً' : settlementStats.variance < 0 ? 'يوجد عجز' : 'يوجد فائض') : 'جرد معلق' }
+            { label: 'حالة المطابقة', value: settlementStats.hasCount ? (toFils(settlementStats.variance) === 0 ? 'مطابق تماماً' : settlementStats.variance < 0 ? 'يوجد عجز' : 'يوجد فائض') : 'جرد معلق' }
           ]}
         />
 
@@ -1008,12 +1213,22 @@ export default function SettlementsManager({
           </div>
           <div>
             <span className="block text-slate-400 font-black">فترة التسوية والجرد:</span>
-            <span className="font-bold text-slate-900 font-mono">{startDate} إلى {endDate}</span>
+            <span className="font-bold text-slate-900 font-mono bidi-ltr">{startDate} — {endDate}</span>
           </div>
           <div>
-            <span className="block text-slate-400 font-black">حالة التدقيق:</span>
-            <span className="font-black text-emerald-700 bg-emerald-100/80 px-2.5 py-0.5 rounded-md inline-block mt-0.5">
-              جاهز للاعتماد والمصادقة
+            <span className="block text-slate-400 font-black">حالة التدقيق والاعتماد:</span>
+            <span className={`font-black px-2.5 py-0.5 rounded-md inline-block mt-0.5 ${
+              approvalStatus === 'approved'
+                ? 'text-emerald-700 bg-emerald-100/80'
+                : approvalStatus === 'pending_approval'
+                ? 'text-blue-700 bg-blue-100/80'
+                : 'text-amber-800 bg-amber-100/80'
+            }`}>
+              {approvalStatus === 'approved'
+                ? 'معتمد رسمياً'
+                : approvalStatus === 'pending_approval'
+                ? 'قيد المراجعة والاعتماد'
+                : 'مسودة قيد التدقيق'}
             </span>
           </div>
           <div>
@@ -1027,14 +1242,14 @@ export default function SettlementsManager({
           <div className="flex items-center justify-between">
             <h3 className="text-sm font-black text-slate-900 flex items-center gap-2">
               <Layers size={17} className="text-emerald-600" />
-              <span>أولاً: ملخص المصروفات حسب التصنيف المحاسبي</span>
+              <span>أولاً: ملخص المصروفات التشغيلية حسب التصنيف المحاسبي (النقدي المسدد)</span>
             </h3>
             <span className="text-[11px] font-bold text-slate-500 font-mono no-print">
-              إجمالي: {settlementStats.totalExpenses.toFixed(3)} د.ك
+              إجمالي: <span className="bidi-ltr">{settlementStats.totalItemizedPurchases.toFixed(3)}</span> د.ك
             </span>
           </div>
 
-          <div className="border border-slate-200 rounded-2xl overflow-hidden">
+          <div className="border border-slate-200 rounded-2xl overflow-x-auto">
             <table className="w-full text-right text-xs">
               <thead className="bg-slate-100/80 text-slate-700 font-black border-b border-slate-200">
                 <tr>
@@ -1047,31 +1262,31 @@ export default function SettlementsManager({
               <tbody className="divide-y divide-slate-100 text-slate-800 font-bold">
                 {Object.entries(settlementStats.expenseByCategory).map(([cat, amtVal], idx) => {
                   const amt = typeof amtVal === 'number' ? amtVal : parseFloat(String(amtVal)) || 0;
-                  const pct = settlementStats.totalExpenses > 0 ? (amt / settlementStats.totalExpenses) * 100 : 0;
+                  const pctStr = formatSafePercentage(amt, settlementStats.totalItemizedPurchases, 1);
                   return (
                     <tr key={cat} className="hover:bg-slate-50/60">
-                      <td className="p-3 text-slate-400 font-mono">{idx + 1}</td>
+                      <td className="p-3 text-slate-400 font-mono bidi-ltr">{idx + 1}</td>
                       <td className="p-3 font-black text-slate-900">{cat}</td>
-                      <td className="p-3 text-left font-mono font-black text-rose-600">{amt.toFixed(3)}</td>
-                      <td className="p-3 text-left font-mono text-slate-500">{pct.toFixed(1)}%</td>
+                      <td className="p-3 text-left font-mono font-black text-rose-600 bidi-ltr">{amt.toFixed(3)}</td>
+                      <td className="p-3 text-left font-mono text-slate-500 bidi-ltr">{pctStr}</td>
                     </tr>
                   );
                 })}
                 {Object.keys(settlementStats.expenseByCategory).length === 0 && (
                   <tr>
                     <td colSpan={4} className="p-4 text-center text-slate-400">
-                      لا توجد فواتير أو مصروفات مسجلة خلال الفترة المحددة
+                      لا توجد فواتير أو مصروفات تشغيلية نقدية خلال الفترة المحددة
                     </td>
                   </tr>
                 )}
               </tbody>
               <tfoot className="bg-slate-50 font-black border-t border-slate-200 text-slate-900">
                 <tr>
-                  <td colSpan={2} className="p-3 font-black">إجمالي المصروفات المقبولة دفترياً:</td>
-                  <td className="p-3 text-left font-mono text-sm text-rose-600 font-black">
-                    {settlementStats.totalExpenses.toFixed(3)} د.ك
+                  <td colSpan={2} className="p-3 font-black">إجمالي المصروفات التشغيلية النقدية:</td>
+                  <td className="p-3 text-left font-mono text-sm text-rose-600 font-black bidi-ltr">
+                    {settlementStats.totalItemizedPurchases.toFixed(3)} د.ك
                   </td>
-                  <td className="p-3 text-left font-mono">100%</td>
+                  <td className="p-3 text-left font-mono bidi-ltr">{settlementStats.totalItemizedPurchases > 0 ? '100%' : '—'}</td>
                 </tr>
               </tfoot>
             </table>
@@ -1084,14 +1299,14 @@ export default function SettlementsManager({
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-black text-slate-900 flex items-center gap-2">
                 <Building size={17} className="text-blue-600" />
-                <span>ثانياً: توزيع المصروفات والمشتريات على الفروع ومراكز التكلفة (أي فرع)</span>
+                <span>ثانياً: توزيع المصروفات والمشتريات التشغيلية على الفروع ومراكز التكلفة</span>
               </h3>
               <span className="text-[11px] font-bold text-slate-500 font-mono no-print">
                 {Object.keys(settlementStats.expenseByBranch).length} فروع مستفيدة
               </span>
             </div>
 
-            <div className="border border-slate-200 rounded-2xl overflow-hidden">
+            <div className="border border-slate-200 rounded-2xl overflow-x-auto">
               <table className="w-full text-right text-xs">
                 <thead className="bg-blue-50/80 text-blue-950 font-black border-b border-blue-100">
                   <tr>
@@ -1104,35 +1319,35 @@ export default function SettlementsManager({
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-slate-800 font-bold">
                   {(Object.entries(settlementStats.expenseByBranch) as [string, { amount: number; count: number }][]).map(([brName, data], idx) => {
-                    const pct = settlementStats.totalExpenses > 0 ? (data.amount / settlementStats.totalExpenses) * 100 : 0;
+                    const pctStr = formatSafePercentage(data.amount, settlementStats.totalItemizedPurchases, 1);
                     return (
                       <tr key={brName} className="hover:bg-slate-50/60">
-                        <td className="p-3 text-slate-400 font-mono">{idx + 1}</td>
+                        <td className="p-3 text-slate-400 font-mono bidi-ltr">{idx + 1}</td>
                         <td className="p-3 font-black text-slate-900 flex items-center gap-2">
                           <Building size={14} className="text-blue-500" />
                           <span>{brName}</span>
                         </td>
-                        <td className="p-3 text-center font-mono">{data.count} فاتورة</td>
-                        <td className="p-3 text-left font-mono font-black text-rose-600">{data.amount.toFixed(3)}</td>
-                        <td className="p-3 text-left font-mono text-slate-500">{pct.toFixed(1)}%</td>
+                        <td className="p-3 text-center font-mono bidi-ltr">{data.count} فاتورة</td>
+                        <td className="p-3 text-left font-mono font-black text-rose-600 bidi-ltr">{data.amount.toFixed(3)}</td>
+                        <td className="p-3 text-left font-mono text-slate-500 bidi-ltr">{pctStr}</td>
                       </tr>
                     );
                   })}
                   {Object.keys(settlementStats.expenseByBranch).length === 0 && (
                     <tr>
                       <td colSpan={5} className="p-4 text-center text-slate-400">
-                        لا توجد مصروفات مسجلة على أي فرع في هذه الفترة
+                        لا توجد مصروفات تشغيلية نقدية مسجلة على أي فرع في هذه الفترة
                       </td>
                     </tr>
                   )}
                 </tbody>
                 <tfoot className="bg-slate-50 font-black border-t border-slate-200 text-slate-900">
                   <tr>
-                    <td colSpan={3} className="p-3 font-black">إجمالي المصروفات الموزعة على الفروع:</td>
-                    <td className="p-3 text-left font-mono text-sm text-rose-600 font-black">
-                      {settlementStats.totalExpenses.toFixed(3)} د.ك
+                    <td colSpan={3} className="p-3 font-black">إجمالي المصروفات التشغيلية الموزعة على الفروع:</td>
+                    <td className="p-3 text-left font-mono text-sm text-rose-600 font-black bidi-ltr">
+                      {settlementStats.totalItemizedPurchases.toFixed(3)} د.ك
                     </td>
-                    <td className="p-3 text-left font-mono">100%</td>
+                    <td className="p-3 text-left font-mono bidi-ltr">{settlementStats.totalItemizedPurchases > 0 ? '100%' : '—'}</td>
                   </tr>
                 </tfoot>
               </table>
@@ -1415,17 +1630,18 @@ export default function SettlementsManager({
                 <select
                   value={selectedBranchFilter}
                   onChange={(e) => setSelectedBranchFilter(e.target.value)}
-                  className="bg-white border border-slate-200 rounded-xl px-3 py-1.5 text-xs text-slate-800 font-bold focus:outline-none focus:border-amber-500 shadow-sm cursor-pointer"
+                  aria-label="تصفية الفواتير حسب الفرع"
+                  className="min-h-[40px] bg-white border border-slate-200 rounded-xl px-3 py-1.5 text-xs text-slate-800 font-bold focus:outline-none focus:border-amber-500 shadow-sm cursor-pointer"
                 >
                   <option value="all">كافة الفروع المستفيدة</option>
-                  {branches.map(b => (
+                  {uniqueBranches.map(b => (
                     <option key={b} value={b}>{b}</option>
                   ))}
                 </select>
               </div>
             </div>
 
-            <div className="border border-slate-200 rounded-2xl overflow-hidden max-h-[500px] overflow-y-auto print:max-h-none shadow-sm">
+            <div className="border border-slate-200 rounded-2xl overflow-x-auto max-h-[500px] overflow-y-auto print:max-h-none shadow-sm">
               <table className="w-full text-right text-xs">
                 <thead className="bg-slate-100/90 text-slate-800 font-black border-b border-slate-200 sticky top-0 backdrop-blur-sm">
                   <tr>
@@ -1532,10 +1748,10 @@ export default function SettlementsManager({
             </div>
             <div>
               <span className="text-slate-400 font-bold block mb-1">3. الفروق النقدية الناتجة عن الجرد:</span>
-              <span className={`font-mono text-xl font-black ${
+              <span className={`font-mono text-xl font-black bidi-ltr ${
                 !settlementStats.hasCount 
                   ? 'text-slate-500' 
-                  : Math.abs(settlementStats.variance) < 0.001 
+                  : toFils(settlementStats.variance) === 0 
                     ? 'text-emerald-400' 
                     : settlementStats.variance < 0 
                       ? 'text-rose-400' 
@@ -1558,8 +1774,9 @@ export default function SettlementsManager({
         {printOptions.showSignatures && (
           <div className="pt-4 border-t-2 border-dashed border-slate-300">
             <PrintSignatures
-              profile={companyProfile}
-              showStamp={printOptions.showStamp}
+              profile={effectiveProfile}
+              approvalStatus={approvalStatus}
+              showStamp={printOptions.showStamp && approvalStatus === 'approved'}
               preparedBy={`أمين ومسؤول العهدة (${selectedEmployee || 'المسؤول'})`}
               auditedBy="رئيس الحسابات والتدقيق المالي"
               approvedBy="اعتماد المدير المالي العام"
@@ -1581,7 +1798,10 @@ export default function SettlementsManager({
       <PrintSettingsModal
         isOpen={isSettingsOpen}
         onClose={() => setIsSettingsOpen(false)}
-        onSaved={(p) => setCompanyProfile(p)}
+        onSaved={(p) => {
+          setCompanyProfile(p);
+          setCompanyName(p.companyNameAr);
+        }}
       />
     </div>
   );
