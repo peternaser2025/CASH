@@ -132,6 +132,47 @@ export function isSuspenseAccountName(name: string | undefined | null): boolean 
 }
 
 /**
+ * Splits custodian accounts into human Employee Custodies vs Clearing/Suspense accounts
+ * (e.g. 'حساب وسيط/مقبوضات') and computes accurate positive liquidity totals.
+ */
+export function splitCustodiesAndSuspense<T extends { name: string; balance: number }>(balances: T[]) {
+  const employeeCustodies: T[] = [];
+  const suspenseFunds: T[] = [];
+
+  let positiveLiquidityFils = 0;
+  let negativeCustodyFils = 0;
+  let netFils = 0;
+
+  const roundKwd = (fils: number) => Math.round(fils) / 1000;
+  const toFilsLocal = (v: number) => Math.round((Number(v) || 0) * 1000);
+
+  for (const b of balances) {
+    const fils = toFilsLocal(b.balance);
+    const entry = { ...b, balance: roundKwd(fils) };
+    netFils += fils;
+
+    if (isSuspenseAccountName(entry.name)) {
+      suspenseFunds.push(entry);
+    } else {
+      employeeCustodies.push(entry);
+      if (fils > 0) {
+        positiveLiquidityFils += fils;
+      } else if (fils < 0) {
+        negativeCustodyFils += Math.abs(fils);
+      }
+    }
+  }
+
+  return {
+    employeeCustodies,
+    suspenseFunds,
+    totalPositiveLiquidityKWD: roundKwd(positiveLiquidityFils),
+    totalNegativeCustodyKWD: roundKwd(negativeCustodyFils),
+    netPositionKWD: roundKwd(netFils)
+  };
+}
+
+/**
  * Safe percentage formatting that prevents dividing by zero or displaying 100% on 0 revenue.
  */
 export function formatSafePercentage(numerator: number, denominator: number, decimals: number = 1): string {

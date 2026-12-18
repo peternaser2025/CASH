@@ -18,7 +18,9 @@ import {
   CalendarCheck2,
   TrendingDown,
   Coins,
-  Layers
+  Layers,
+  Scale,
+  ArrowRightLeft
 } from 'lucide-react';
 import { gasService } from '../services/gasService';
 import {
@@ -29,6 +31,12 @@ import {
 import { EmployeeBalance } from '../types';
 import { parseReportRow, formatKWD, matchBranch, isTransferType, isAccrualType, isSettlementTransactionType, isExcludedFromOperatingExpense, isArabicSearchMatch, normalizeExcelDate } from '../utils/format';
 import { toFils, toKWD } from '../utils/money';
+import {
+  FundDayRecord,
+  FundExpenseItem,
+  computeDailyFundPositions,
+  buildDailyFundBridge
+} from '../utils/fundJournalMath';
 import {
   getKuwaitTodayISO,
   getKuwaitMonthStartISO,
@@ -52,6 +60,8 @@ import VoucherModal, { VoucherData } from './VoucherModal';
 import BranchMultiColumnJournal from './journal/BranchMultiColumnJournal';
 import CashierDailyClosingJournal from './journal/CashierDailyClosingJournal';
 
+export type { FundExpenseItem, FundDayRecord };
+
 interface DailyJournalProps {
   balances: EmployeeBalance[];
   branches: string[];
@@ -59,44 +69,6 @@ interface DailyJournalProps {
   employees: string[];
   onRefresh?: () => void;
   onViewReport?: (employeeName: string) => void;
-}
-
-export interface FundExpenseItem {
-  id: string | number | null;
-  date: string;
-  category: string;
-  description: string;
-  amount: number;
-  branch: string;
-  type: string;
-  isTransfer: boolean;
-  isAccrual: boolean;
-}
-
-export interface FundDayRecord {
-  employee: string;
-  branch: string;
-  // رصيد أول اليوم: ما كان في ذمة الصندوق قبل بدء هذا اليوم
-  openingBalance: number;
-  // ما استلمه الصندوق اليوم (مقبوضات / تغذية عهدة واردة)
-  todayIncome: number;
-  // صرف إيه اليوم: إجمالي ما صرفه هذا الصندوق في هذا اليوم
-  todaySpent: number;
-  // بنود الصرف والمصروفات بالتفصيل
-  spentItems: FundExpenseItem[];
-  // ما استلمه اليوم بالتفصيل
-  incomeItems: FundExpenseItem[];
-  // عليه إيه: رصيد العهدة المستحقة القائمة في ذمة الصندوق بنهاية هذا اليوم
-  // closingBalance = openingBalance + todayIncome - todaySpent
-  closingBalance: number;
-  // مبالغ مشتريات والتزامات آجلة مسجلة على عهدته
-  unpaidAccruals: number;
-  // عدد حركات الصرف في هذا اليوم
-  spentCount: number;
-  // هل قام بالصرف في هذا اليوم
-  hasSpentToday: boolean;
-  // هل كان هناك حركة (صرف أو وارد) في هذا اليوم
-  hasActivityToday: boolean;
 }
 
 export default function DailyJournal({
@@ -117,6 +89,7 @@ export default function DailyJournal({
   const [selectedBranch, setSelectedBranch] = useState<string>('all');
   const [selectedEmployee, setSelectedEmployee] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | 'spent' | 'owing' | 'inactive'>('all');
+  const [fundScopeFilter, setFundScopeFilter] = useState<'all' | 'dashboard_custody'>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
 
   const uniqueBranches = useMemo(() => dedupeStringList(branches), [branches]);
@@ -124,8 +97,8 @@ export default function DailyJournal({
   // Expansion state for accordion rows (to show what each fund spent)
   const [expandedEmployees, setExpandedEmployees] = useState<Record<string, boolean>>({});
 
-  // Data states
-  const [loading, setLoading] = useState(false);
+  // Data states (initialized loading=true so initial render never flashes 0.000)
+  const [loading, setLoading] = useState(true);
   const [allRows, setAllRows] = useState<any[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [pdfError, setPdfError] = useState<string | null>(null);
@@ -218,176 +191,28 @@ export default function DailyJournal({
     return Array.from(set).sort((a, b) => a.localeCompare(b, 'ar'));
   }, [balances, employees, parsedRows]);
 
-  // CORE COMPUTATION:
-  // For the selected date, compute for EVERY single fund:
-  // 1. openingBalance: what was in their custody before this date (prior transactions)
-  // 2. todaySpent (صرف إيه): total spent on selectedDate + detailed list of items spent
-  // 3. todayIncome (الوارد): total received on selectedDate
-  // 4. closingBalance (عليه إيه): balance remaining on their custody at end of selectedDate
+  // CORE COMPUTATION (delegated to pure accounting helper so operating expenses NEVER include transfers/settlements)
   const allFundRecords = useMemo<FundDayRecord[]>(() => {
-    const recordsMap = new Map<string, FundDayRecord>();
-
-    // Initialize an entry for EVERY fund in the organization
-    allKnownFundNames.forEach(empName => {
-      // Guess branch from balances or transactions
-      let branch = 'المركز الرئيسي';
-      const bObj = balances.find(b => b.name.trim().toLowerCase() === empName.toLowerCase());
-      if (bObj && (bObj as any).branch) {
-        branch = (bObj as any).branch;
-      }
-
-      recordsMap.set(empName, {
-        employee: empName,
-        branch,
-        openingBalance: 0,
-        todayIncome: 0,
-        todaySpent: 0,
-        spentItems: [],
-        incomeItems: [],
-        closingBalance: 0,
-        unpaidAccruals: 0,
-        spentCount: 0,
-        hasSpentToday: false,
-        hasActivityToday: false
-      });
-    });
-
-    // Group transactions by date relative to selectedDate
-    parsedRows.forEach(row => {
-      const emp = (row.employee || 'عام').trim();
-      if (!emp || emp === 'عام') return;
-
-      if (!recordsMap.has(emp)) {
-        recordsMap.set(emp, {
-          employee: emp,
-          branch: row.branch || 'المركز الرئيسي',
-          openingBalance: 0,
-          todayIncome: 0,
-          todaySpent: 0,
-          spentItems: [],
-          incomeItems: [],
-          closingBalance: 0,
-          unpaidAccruals: 0,
-          spentCount: 0,
-          hasSpentToday: false,
-          hasActivityToday: false
-        });
-      }
-
-      const rec = recordsMap.get(emp)!;
-      if (row.branch && (!rec.branch || rec.branch === 'المركز الرئيسي')) {
-        rec.branch = row.branch;
-      }
-
-      const rowDate = normalizeExcelDate(row.date);
-      const targetDate = normalizeExcelDate(selectedDate);
-      const isTransfer = isTransferType(row.type, row.category, row.description);
-      const isSettlement = isSettlementTransactionType(row.type, row.category, row.description);
-      const isAccrual = isSettlement ? false : isAccrualType(row.type, row.category, row.description);
-
-      // 1. Transaction occurred BEFORE selectedDate => contributes to openingBalance
-      if (rowDate && targetDate && rowDate < targetDate) {
-        if (isTransfer) {
-          rec.openingBalance = toKWD(toFils(rec.openingBalance) + toFils(row.income) - toFils(row.expense));
-        } else if (!isAccrual) {
-          rec.openingBalance = toKWD(toFils(rec.openingBalance) + toFils(row.income) - toFils(row.expense));
-        }
-      } 
-      // 2. Transaction occurred ON selectedDate => current day's activity
-      else if (rowDate && targetDate && rowDate === targetDate) {
-        rec.hasActivityToday = true;
-
-        if (isTransfer) {
-          if (row.income > 0) {
-            rec.todayIncome = toKWD(toFils(rec.todayIncome) + toFils(row.income));
-            rec.incomeItems.push({
-              id: row.id,
-              date: row.date,
-              category: row.category,
-              description: row.description,
-              amount: row.income,
-              branch: row.branch,
-              type: row.type,
-              isTransfer: true,
-              isAccrual: false
-            });
-          }
-          if (row.expense > 0) {
-            rec.todaySpent = toKWD(toFils(rec.todaySpent) + toFils(row.expense));
-            rec.spentCount += 1;
-            rec.hasSpentToday = true;
-            rec.spentItems.push({
-              id: row.id,
-              date: row.date,
-              category: row.category,
-              description: row.description,
-              amount: row.expense,
-              branch: row.branch,
-              type: row.type,
-              isTransfer: true,
-              isAccrual: false
-            });
-          }
-        } else if (isAccrual) {
-          rec.unpaidAccruals = toKWD(toFils(rec.unpaidAccruals) + toFils(row.expense));
-        } else {
-          // Cash income
-          if (row.income > 0) {
-            rec.todayIncome = toKWD(toFils(rec.todayIncome) + toFils(row.income));
-            rec.incomeItems.push({
-              id: row.id,
-              date: row.date,
-              category: row.category,
-              description: row.description,
-              amount: row.income,
-              branch: row.branch,
-              type: row.type,
-              isTransfer: false,
-              isAccrual: false
-            });
-          }
-          // Cash expense (operating OR payable settlement)
-          if (row.expense > 0) {
-            rec.todaySpent = toKWD(toFils(rec.todaySpent) + toFils(row.expense));
-            rec.spentCount += 1;
-            rec.hasSpentToday = true;
-            rec.spentItems.push({
-              id: row.id,
-              date: row.date,
-              category: isSettlement ? `${row.category || 'سداد مستحقات'} (سداد آجل)` : row.category,
-              description: row.description,
-              amount: row.expense,
-              branch: row.branch,
-              type: row.type,
-              isTransfer: false,
-              isAccrual: false
-            });
-          }
-        }
-      }
-      // Transactions AFTER selectedDate are strictly ignored to reflect historical reality
-    });
-
-    // Compute closing balance (عليه إيه) for every fund
-    const list: FundDayRecord[] = [];
-    recordsMap.forEach(rec => {
-      // عليه إيه = رصيد أول اليوم + ما استلمه اليوم - ما صرفه اليوم
-      rec.closingBalance = toKWD(toFils(rec.openingBalance) + toFils(rec.todayIncome) - toFils(rec.todaySpent));
-      list.push(rec);
-    });
-
-    // Sort: funds that spent today first, then by total spent descending, then by remaining balance
-    return list.sort((a, b) => {
-      if (a.hasSpentToday && !b.hasSpentToday) return -1;
-      if (!a.hasSpentToday && b.hasSpentToday) return 1;
-      if (b.todaySpent !== a.todaySpent) return b.todaySpent - a.todaySpent;
-      return b.closingBalance - a.closingBalance;
+    return computeDailyFundPositions({
+      fundNames: allKnownFundNames,
+      parsedRows,
+      selectedDate,
+      balances
     });
   }, [allKnownFundNames, parsedRows, selectedDate, balances]);
+
+  // Unfiltered scope/expense bridge for selectedDate (reconciles directly with Cashier, Matrix, and Dashboard)
+  const allScopeBridge = useMemo(() => {
+    return buildDailyFundBridge(allFundRecords, balances);
+  }, [allFundRecords, balances]);
 
   // Apply user filters
   const filteredFundRecords = useMemo(() => {
     return allFundRecords.filter(rec => {
+      // Scope filter
+      if (fundScopeFilter === 'dashboard_custody' && rec.scope !== 'dashboard_custody') {
+        return false;
+      }
       // Branch filter
       if (selectedBranch !== 'all' && !matchBranch(rec.branch, selectedBranch)) {
         return false;
@@ -401,10 +226,12 @@ export default function DailyJournal({
       if (statusFilter === 'owing' && rec.closingBalance <= 0) return false;
       if (statusFilter === 'inactive' && rec.hasActivityToday) return false;
 
-      // Search query (matches fund name, branch, or spent/income item descriptions/categories/amounts)
+      // Search query (matches fund name, branch, or spent/transfer/income item descriptions/categories/amounts)
       if (searchQuery.trim()) {
         const activityTexts = [
           ...rec.spentItems.map(i => `${i.category} ${i.description} ${i.amount} ${i.branch || ''}`),
+          ...rec.transferOutItems.map(i => `${i.category} ${i.description} ${i.amount} ${i.branch || ''}`),
+          ...rec.settlementItems.map(i => `${i.category} ${i.description} ${i.amount} ${i.branch || ''}`),
           ...rec.incomeItems.map(i => `${i.category} ${i.description} ${i.amount} ${i.branch || ''}`)
         ].join(' ');
         if (!isArabicSearchMatch(searchQuery, rec.employee, rec.branch, activityTexts)) {
@@ -414,47 +241,101 @@ export default function DailyJournal({
 
       return true;
     });
-  }, [allFundRecords, selectedBranch, selectedEmployee, statusFilter, searchQuery]);
+  }, [allFundRecords, fundScopeFilter, selectedBranch, selectedEmployee, statusFilter, searchQuery]);
 
   // Aggregate Top Daily Metrics using exact integer fils
   const dailyTotals = useMemo(() => {
     let totalOpeningFils = 0;
+    let totalOperatingIncomeFils = 0;
+    let totalTransfersInFils = 0;
     let totalIncomeFils = 0;
     let totalSpentFils = 0;
+    let totalTransfersOutFils = 0;
+    let totalSettlementsFils = 0;
+    let totalCashOutFils = 0;
     let totalClosingFils = 0;
     let totalAccrualsFils = 0;
     let fundsSpentCount = 0;
     let totalSpentTransactions = 0;
+    let transferOutCount = 0;
+    let settlementCount = 0;
 
     filteredFundRecords.forEach(rec => {
       totalOpeningFils += toFils(rec.openingBalance);
+      totalOperatingIncomeFils += toFils(rec.todayOperatingIncome);
+      totalTransfersInFils += toFils(rec.todayTransfersIn);
       totalIncomeFils += toFils(rec.todayIncome);
       totalSpentFils += toFils(rec.todaySpent);
+      totalTransfersOutFils += toFils(rec.todayTransfersOut);
+      totalSettlementsFils += toFils(rec.todaySettlements);
+      totalCashOutFils += toFils(rec.totalCashOut);
       totalClosingFils += toFils(rec.closingBalance);
       totalAccrualsFils += toFils(rec.unpaidAccruals);
       if (rec.hasSpentToday) {
         fundsSpentCount += 1;
         totalSpentTransactions += rec.spentCount;
       }
+      transferOutCount += rec.transferOutCount;
+      settlementCount += rec.settlementCount;
     });
 
     return {
       totalOpening: toKWD(totalOpeningFils),
+      totalOperatingIncome: toKWD(totalOperatingIncomeFils),
+      totalTransfersIn: toKWD(totalTransfersInFils),
       totalIncome: toKWD(totalIncomeFils),
       totalSpent: toKWD(totalSpentFils),
+      totalTransfersOut: toKWD(totalTransfersOutFils),
+      totalSettlements: toKWD(totalSettlementsFils),
+      totalCashOut: toKWD(totalCashOutFils),
       totalClosing: toKWD(totalClosingFils),
       totalAccruals: toKWD(totalAccrualsFils),
       fundsSpentCount,
       totalSpentTransactions,
+      transferOutCount,
+      settlementCount,
       totalFunds: filteredFundRecords.length
     };
   }, [filteredFundRecords]);
 
-  // All single expense transactions on this day (for the detailed transactions section)
+  // Bridge for current filtered scope (matches what's displayed on screen)
+  const filteredBridge = useMemo(() => {
+    return buildDailyFundBridge(filteredFundRecords, balances);
+  }, [filteredFundRecords, balances]);
+
+  // Operating expense items ONLY on this day (matches Cashier & Matrix)
   const allTodaySpentItems = useMemo(() => {
     const items: (FundExpenseItem & { employee: string })[] = [];
     filteredFundRecords.forEach(rec => {
       rec.spentItems.forEach(item => {
+        items.push({
+          ...item,
+          employee: rec.employee
+        });
+      });
+    });
+    return items.sort((a, b) => b.amount - a.amount);
+  }, [filteredFundRecords]);
+
+  // Outgoing transfers separated from operating expenses
+  const allTodayTransferOutItems = useMemo(() => {
+    const items: (FundExpenseItem & { employee: string })[] = [];
+    filteredFundRecords.forEach(rec => {
+      rec.transferOutItems.forEach(item => {
+        items.push({
+          ...item,
+          employee: rec.employee
+        });
+      });
+    });
+    return items.sort((a, b) => b.amount - a.amount);
+  }, [filteredFundRecords]);
+
+  // Settlements / Fund closings separated from operating expenses
+  const allTodaySettlementItems = useMemo(() => {
+    const items: (FundExpenseItem & { employee: string })[] = [];
+    filteredFundRecords.forEach(rec => {
+      rec.settlementItems.forEach(item => {
         items.push({
           ...item,
           employee: rec.employee
@@ -768,10 +649,12 @@ export default function DailyJournal({
     const summaryHeaders = [
       'م',
       'الصندوق / أمين العهدة',
+      'نطاق الحساب',
       'الفرع التابع',
       'رصيد أول اليوم (د.ك)',
       'الوارد والتغذية اليوم (+)',
-      'ما صرفه اليوم (صرف إيه) (-)',
+      'مصروفات التشغيل (صرف إيه) (-)',
+      'تحويلات عهد صادرة (مستبعدة) (-)',
       'ما عليه بنهاية اليوم (عليه إيه) (د.ك)',
       'التزامات آجلة',
       'عدد حركات الصرف',
@@ -780,13 +663,16 @@ export default function DailyJournal({
 
     const summaryRows = filteredFundRecords.map((rec, idx) => {
       const status = rec.closingBalance > 0 ? 'عهدة قائمة في ذمته' : (rec.closingBalance < 0 ? 'مستحق له (دائن)' : 'مسوّى مطابق');
+      const scopeAr = rec.scope === 'dashboard_custody' ? 'عهدة بالمركز المالي' : rec.scope === 'dashboard_suspense' ? 'حساب وسيط/تسوية' : 'حساب من الحركات فقط';
       return [
         idx + 1,
         rec.employee,
+        scopeAr,
         rec.branch,
         rec.openingBalance,
         rec.todayIncome,
         rec.todaySpent,
+        rec.todayTransfersOut,
         rec.closingBalance,
         rec.unpaidAccruals,
         rec.spentCount,
@@ -794,7 +680,7 @@ export default function DailyJournal({
       ];
     });
 
-    // Table 2: Detailed Items Spent
+    // Table 2: Detailed Operating Expense Items Spent
     const detailHeaders = [
       'م',
       'الصندوق / العهدة',
@@ -809,23 +695,67 @@ export default function DailyJournal({
       idx + 1,
       item.employee,
       item.branch,
-      item.isTransfer ? 'تحويل نقدية' : 'مصروف نقدي',
+      'مصروف تشغيلي نقدي',
       item.category,
       item.description,
       item.amount
     ]);
 
+    const transferRows = allTodayTransferOutItems.map((item, idx) => [
+      idx + 1,
+      item.employee,
+      item.branch,
+      'تحويل عهدة صادر (مستبعد من المصروف)',
+      item.category,
+      item.description,
+      item.amount
+    ]);
+
+    const excelSections: any[] = [
+      {
+        title: `بيان مفردات وبنود المصروفات التشغيلية لتاريخ ${selectedDate} (مطابق للكاشير والمصفوفة)`,
+        headers: detailHeaders,
+        rows: detailRows,
+        totalsRow: [
+          'إجمالي المصروفات التشغيلية',
+          '-',
+          '-',
+          '-',
+          '-',
+          `عدد البنود: ${allTodaySpentItems.length}`,
+          dailyTotals.totalSpent
+        ]
+      }
+    ];
+
+    if (transferRows.length > 0) {
+      excelSections.push({
+        title: `تحويلات العهد الصادرة المنفصلة بتاريخ ${selectedDate} (لا تدخل في إجمالي المصروفات)`,
+        headers: detailHeaders,
+        rows: transferRows,
+        totalsRow: [
+          'إجمالي تحويلات العهد الصادرة',
+          '-',
+          '-',
+          '-',
+          '-',
+          `عدد التحويلات: ${allTodayTransferOutItems.length}`,
+          dailyTotals.totalTransfersOut
+        ]
+      });
+    }
+
     exportReportToExcel({
       fileName,
       sheetName: 'يومية الصناديق',
       reportTitle: `تقرير اليومية المجمعة للصناديق والعهد (بيان ما صُرف وما في الذمة)`,
-      subtitle: `تاريخ اليومية: ${selectedDate} | عدد الصناديق: ${filteredFundRecords.length} | الصناديق التي قامت بالصرف: ${dailyTotals.fundsSpentCount}`,
+      subtitle: `تاريخ اليومية: ${selectedDate} | عدد الصناديق: ${filteredFundRecords.length} | المصروف التشغيلي: ${formatKWD(dailyTotals.totalSpent)} د.ك | تحويلات عهد صادرة (منفصلة): ${formatKWD(dailyTotals.totalTransfersOut)} د.ك`,
       summaryCards: [
-        { label: 'إجمالي ما صُرف اليوم (صرف إيه)', value: dailyTotals.totalSpent },
+        { label: 'إجمالي المصروفات التشغيلية (صرف إيه)', value: dailyTotals.totalSpent },
+        { label: 'تحويلات العهد الصادرة (منفصلة)', value: dailyTotals.totalTransfersOut },
         { label: 'إجمالي الوارد والتغذية اليوم (+)', value: dailyTotals.totalIncome },
         { label: 'إجمالي العهد القائمة (عليه إيه)', value: dailyTotals.totalClosing },
-        { label: 'رصيد أول اليوم لكافة الصناديق', value: dailyTotals.totalOpening },
-        { label: 'عدد حركات الصرف المنفذة', value: dailyTotals.totalSpentTransactions }
+        { label: 'رصيد أول اليوم لكافة الصناديق', value: dailyTotals.totalOpening }
       ],
       headers: summaryHeaders,
       rows: summaryRows,
@@ -833,30 +763,17 @@ export default function DailyJournal({
         'الإجمالي المجمع لكافة الصناديق',
         '-',
         '-',
+        '-',
         dailyTotals.totalOpening,
         dailyTotals.totalIncome,
         dailyTotals.totalSpent,
+        dailyTotals.totalTransfersOut,
         dailyTotals.totalClosing,
         dailyTotals.totalAccruals,
         dailyTotals.totalSpentTransactions,
         '-'
       ],
-      sections: [
-        {
-          title: `بيان مفردات وبنود الصرف التفصيلية لتاريخ ${selectedDate}`,
-          headers: detailHeaders,
-          rows: detailRows,
-          totalsRow: [
-            'إجمالي المنصرف لكافة البنود',
-            '-',
-            '-',
-            '-',
-            '-',
-            `عدد البنود: ${allTodaySpentItems.length}`,
-            dailyTotals.totalSpent
-          ]
-        }
-      ]
+      sections: excelSections
     });
   };
 
@@ -910,12 +827,14 @@ export default function DailyJournal({
     selectedBranch !== 'all' ||
     selectedEmployee !== 'all' ||
     statusFilter !== 'all' ||
+    fundScopeFilter !== 'all' ||
     searchQuery.trim() !== '';
 
   const resetAllFilters = () => {
     setSelectedBranch('all');
     setSelectedEmployee('all');
     setStatusFilter('all');
+    setFundScopeFilter('all');
     setSearchQuery('');
   };
 
@@ -1123,7 +1042,7 @@ export default function DailyJournal({
               onChange={(e) => setSelectedEmployee(e.target.value)}
               className="w-full min-h-[40px] px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 focus:bg-white focus:border-emerald-500 focus:ring-2 focus:ring-emerald-200 outline-hidden transition-all cursor-pointer"
             >
-              <option value="all">كافة الصناديق والعهد ({allKnownFundNames.length} صندوق)</option>
+              <option value="all">كافة الصناديق والعهد ({loading && allRows.length === 0 ? '...' : allKnownFundNames.length} صندوق)</option>
               {allKnownFundNames.map(emp => (
                 <option key={emp} value={emp}>{emp}</option>
               ))}
@@ -1198,8 +1117,31 @@ export default function DailyJournal({
             </button>
           </div>
 
-          {/* Fund Status Toggle Filter + Reset */}
+          {/* Fund Scope & Status Toggle Filter + Reset */}
           <div className="flex flex-wrap items-center gap-2">
+            {journalViewMode === 'fund-summary' && (
+              <div className="flex flex-wrap items-center gap-1 bg-indigo-50 p-1 rounded-xl border border-indigo-200">
+                <button
+                  type="button"
+                  onClick={() => setFundScopeFilter('all')}
+                  className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
+                    fundScopeFilter === 'all' ? 'bg-indigo-700 text-white shadow-xs font-black' : 'text-indigo-800 hover:bg-indigo-100'
+                  }`}
+                >
+                  كافة الحسابات والصناديق ({loading && allRows.length === 0 ? '...' : allFundRecords.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFundScopeFilter('dashboard_custody')}
+                  className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
+                    fundScopeFilter === 'dashboard_custody' ? 'bg-indigo-700 text-white shadow-xs font-black' : 'text-indigo-800 hover:bg-indigo-100'
+                  }`}
+                >
+                  نطاق عهد المركز المالي فقط ({loading && allRows.length === 0 ? '...' : allScopeBridge.custodyFundsCount})
+                </button>
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center gap-1 bg-slate-100 p-1 rounded-xl">
               <button
                 type="button"
@@ -1208,7 +1150,7 @@ export default function DailyJournal({
                   statusFilter === 'all' ? 'bg-white text-slate-950 shadow-xs font-black' : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                كافة الصناديق (<span className="bidi-ltr">{allFundRecords.length}</span>)
+                كافة الصناديق (<span className="bidi-ltr">{loading && allRows.length === 0 ? '...' : allFundRecords.length}</span>)
               </button>
               <button
                 type="button"
@@ -1217,7 +1159,7 @@ export default function DailyJournal({
                   statusFilter === 'spent' ? 'bg-white text-rose-700 shadow-xs font-black' : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                صرفت اليوم فقط (<span className="bidi-ltr">{allFundRecords.filter(r => r.hasSpentToday).length}</span>)
+                صرفت تشغيل اليوم (<span className="bidi-ltr">{loading && allRows.length === 0 ? '...' : allFundRecords.filter(r => r.hasSpentToday).length}</span>)
               </button>
               <button
                 type="button"
@@ -1226,7 +1168,7 @@ export default function DailyJournal({
                   statusFilter === 'owing' ? 'bg-white text-emerald-800 shadow-xs font-black' : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                عليها عهدة في ذمتها (<span className="bidi-ltr">{allFundRecords.filter(r => r.closingBalance > 0).length}</span>)
+                عليها عهدة في ذمتها (<span className="bidi-ltr">{loading && allRows.length === 0 ? '...' : allFundRecords.filter(r => r.closingBalance > 0).length}</span>)
               </button>
             </div>
             {hasActiveFilters && (
@@ -1411,72 +1353,221 @@ export default function DailyJournal({
             extraMeta={[
               { label: 'تاريخ اليومية', value: selectedDate },
               { label: 'الفرع المستهدف', value: selectedBranch === 'all' ? 'كافة الفروع' : selectedBranch },
-              { label: 'إجمالي ما صُرف اليوم', value: `${formatKWD(dailyTotals.totalSpent)} د.ك` },
-              { label: 'إجمالي العهد القائمة (عليه إيه)', value: `${formatKWD(dailyTotals.totalClosing)} د.ك` }
+              {
+                label: 'إجمالي المصروفات التشغيلية (صرف إيه)',
+                value: loading && allRows.length === 0
+                  ? 'جاري التحميل...'
+                  : error && allRows.length === 0
+                  ? 'غير متاح'
+                  : `${formatKWD(dailyTotals.totalSpent)} د.ك`
+              },
+              {
+                label: 'إجمالي العهد القائمة (عليه إيه)',
+                value: loading && allRows.length === 0
+                  ? 'جاري التحميل...'
+                  : error && allRows.length === 0
+                  ? 'غير متاح'
+                  : `${formatKWD(dailyTotals.totalClosing)} د.ك`
+              }
             ]}
           />
         </div>
 
         {/* Top 4 Financial Metric Cards: (صرف إيه وعليه إيه) */}
         <div className="p-4 sm:p-6 bg-slate-50/70 border-b border-slate-200">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            {/* Card 1: What funds spent today (صرف إيه اليوم) */}
-            <div className="bg-white p-4 rounded-2xl border-2 border-rose-200 shadow-xs min-w-0">
-              <div className="flex items-center justify-between text-rose-600 mb-1">
-                <span className="text-xs font-black uppercase">ما صُرف اليوم (صرف إيه)</span>
-                <TrendingDown size={18} />
+          {loading && allRows.length === 0 ? (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              {[0, 1, 2, 3].map(idx => (
+                <div key={idx} className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs animate-pulse space-y-2.5">
+                  <div className="h-3.5 w-2/3 bg-slate-200 rounded" />
+                  <div className="h-7 w-1/2 bg-slate-300 rounded" />
+                  <div className="h-3 w-3/4 bg-slate-100 rounded" />
+                </div>
+              ))}
+            </div>
+          ) : error && allRows.length === 0 ? (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              {[
+                'إجمالي المصروفات التشغيلية (صرف إيه)',
+                'الوارد والتغذية المستلمة',
+                'العهد القائمة (عليه إيه)',
+                'رصيد أول اليوم في الذمة'
+              ].map((lbl, idx) => (
+                <div key={idx} className="bg-white p-4 rounded-2xl border border-rose-200 shadow-xs min-w-0">
+                  <p className="text-xs font-black text-rose-700 mb-1">{lbl}</p>
+                  <p className="fluid-kpi font-black text-slate-400 font-mono">—</p>
+                  <p className="text-[11px] font-bold text-rose-600 mt-1">غير متاح حالياً</p>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              {/* Card 1: Operating Expenses ONLY (matches Cashier & Matrix) */}
+              <div className="bg-white p-4 rounded-2xl border-2 border-rose-200 shadow-xs min-w-0">
+                <div className="flex items-center justify-between text-rose-600 mb-1">
+                  <span className="text-xs font-black uppercase">إجمالي المنصرف التشغيلي (صرف إيه)</span>
+                  <TrendingDown size={18} />
+                </div>
+                <p className="fluid-kpi font-black text-rose-700 font-mono">
+                  <span className="bidi-ltr">{formatKWD(dailyTotals.totalSpent)}</span> <span className="text-xs font-bold font-sans">د.ك</span>
+                </p>
+                <p className="text-[11px] text-slate-500 font-bold mt-1">
+                  مطابق للكاشير والمصفوفة: <span className="bidi-ltr">{dailyTotals.fundsSpentCount}</span> صناديق (<span className="bidi-ltr">{dailyTotals.totalSpentTransactions}</span> مصروف)
+                </p>
+                {dailyTotals.totalTransfersOut > 0 && (
+                  <p className="text-[10px] font-black text-indigo-700 mt-1 bg-indigo-50 px-2 py-0.5 rounded-md border border-indigo-200 w-fit">
+                    + تحويلات عهد صادرة منفصلة: <span className="bidi-ltr font-mono">{formatKWD(dailyTotals.totalTransfersOut)} د.ك</span>
+                  </p>
+                )}
               </div>
-              <p className="fluid-kpi font-black text-rose-700 font-mono">
-                <span className="bidi-ltr">{formatKWD(dailyTotals.totalSpent)}</span> <span className="text-xs font-bold font-sans">د.ك</span>
-              </p>
-              <p className="text-[11px] text-slate-500 font-bold mt-1">
-                صرفته <span className="bidi-ltr">{dailyTotals.fundsSpentCount}</span> صناديق (<span className="bidi-ltr">{dailyTotals.totalSpentTransactions}</span> حركة مصروفات)
-              </p>
+
+              {/* Card 2: What was received today (الوارد والتغذية) */}
+              <div className="bg-white p-4 rounded-2xl border-2 border-blue-200 shadow-xs min-w-0">
+                <div className="flex items-center justify-between text-blue-600 mb-1">
+                  <span className="text-xs font-black uppercase">الوارد والتغذية المستلمة</span>
+                  <ArrowDownRight size={18} />
+                </div>
+                <p className="fluid-kpi font-black text-blue-700 font-mono">
+                  <span className="bidi-ltr">{formatKWD(dailyTotals.totalIncome)}</span> <span className="text-xs font-bold font-sans">د.ك</span>
+                </p>
+                <p className="text-[11px] text-slate-500 font-bold mt-1">
+                  مقبوضات: <span className="bidi-ltr font-mono">{formatKWD(dailyTotals.totalOperatingIncome)}</span> • تحويل وارد: <span className="bidi-ltr font-mono">{formatKWD(dailyTotals.totalTransfersIn)}</span>
+                </p>
+              </div>
+
+              {/* Card 3: What funds owe / Custody Remaining (عليه إيه في ذمته) */}
+              <div className="bg-white p-4 rounded-2xl border-2 border-emerald-300 shadow-xs min-w-0">
+                <div className="flex items-center justify-between text-emerald-700 mb-1">
+                  <span className="text-xs font-black uppercase">العهد القائمة (عليه إيه)</span>
+                  <Wallet size={18} />
+                </div>
+                <p className="fluid-kpi font-black text-emerald-800 font-mono">
+                  <span className="bidi-ltr">{formatKWD(dailyTotals.totalClosing)}</span> <span className="text-xs font-bold font-sans">د.ك</span>
+                </p>
+                <p className="text-[11px] text-slate-500 font-bold mt-1">
+                  {fundScopeFilter === 'dashboard_custody'
+                    ? 'نطاق عهد الموظفين المعتمدة بالمركز المالي فقط'
+                    : `شامل كافة الصناديق والحسابات (${filteredFundRecords.length} حساب)`}
+                </p>
+              </div>
+
+              {/* Card 4: Opening balance of all funds (رصيد أول اليوم) */}
+              <div className="bg-slate-900 text-white p-4 rounded-2xl border border-slate-800 shadow-xs min-w-0">
+                <div className="flex items-center justify-between text-slate-300 mb-1">
+                  <span className="text-xs font-black uppercase">رصيد أول اليوم في الذمة</span>
+                  <Coins size={18} className="text-amber-400" />
+                </div>
+                <p className="fluid-kpi font-black text-amber-400 font-mono">
+                  <span className="bidi-ltr">{formatKWD(dailyTotals.totalOpening)}</span> <span className="text-xs font-bold font-sans">د.ك</span>
+                </p>
+                <p className="text-[11px] text-slate-400 font-bold mt-1">
+                  الرصيد في ذمة الصناديق عند بداية اليوم
+                </p>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Numeric Reconciliation Bridge Panel (Reconciles Fund View ⇄ Cashier/Matrix ⇄ Dashboard) */}
+        {!(loading && allRows.length === 0) && !(error && allRows.length === 0) && (
+          <div className="p-4 sm:p-6 bg-indigo-50/40 border-b border-indigo-200/80 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Scale size={18} className="text-indigo-700 shrink-0" />
+                <h3 className="text-xs sm:text-sm font-black text-indigo-950">
+                  جسر المطابقة الرقمية: موقف الصناديق ⇄ الكاشير والمصفوفة ⇄ المركز المالي
+                </h3>
+              </div>
+              <span className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-white border border-indigo-200 text-indigo-800">
+                المعروض: {fundScopeFilter === 'dashboard_custody' ? 'نطاق عهد المركز المالي فقط' : 'كافة الصناديق وحسابات سجل الحركات'}
+              </span>
             </div>
 
-            {/* Card 2: What was received today (الوارد والتغذية) */}
-            <div className="bg-white p-4 rounded-2xl border-2 border-blue-200 shadow-xs min-w-0">
-              <div className="flex items-center justify-between text-blue-600 mb-1">
-                <span className="text-xs font-black uppercase">الوارد والتغذية المستلمة</span>
-                <ArrowDownRight size={18} />
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+              {/* Left: Expense Bridge vs Cashier/Matrix */}
+              <div className="bg-white rounded-2xl p-4 border border-rose-200/80 shadow-2xs space-y-2.5">
+                <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+                  <span className="font-black text-slate-900">1. مطابقة المنصرف اليومي مع الكاشير والمصفوفة</span>
+                  <span className="px-2 py-0.5 bg-emerald-50 text-emerald-800 border border-emerald-200 rounded font-black text-[10px]">
+                    تحويلات العهد مستبعدة من المصروفات
+                  </span>
+                </div>
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-slate-700">إجمالي المصروفات التشغيلية (مطابق للكاشير والمصفوفة):</span>
+                    <span className="font-mono font-black text-rose-700 bidi-ltr">{formatKWD(filteredBridge.operatingExpensesKWD)} د.ك</span>
+                  </div>
+                  <div className="flex items-center justify-between text-indigo-800">
+                    <span className="font-bold">(+) تحويلات عهد صادرة منفصلة (لا تدخل ضمن المصروفات):</span>
+                    <span className="font-mono font-black bidi-ltr">{formatKWD(filteredBridge.outgoingTransfersKWD)} د.ك</span>
+                  </div>
+                  {filteredBridge.settlementsAndClosingsKWD > 0 && (
+                    <div className="flex items-center justify-between text-amber-800">
+                      <span className="font-bold">(+) سداد التزامات آجلة وتصفية صناديق (منفصلة عن المصروف):</span>
+                      <span className="font-mono font-black bidi-ltr">{formatKWD(filteredBridge.settlementsAndClosingsKWD)} د.ك</span>
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between pt-1.5 border-t border-slate-200 font-black text-slate-950">
+                    <span>إجمالي التدفق النقدي الخارج من الصناديق اليوم:</span>
+                    <span className="font-mono bidi-ltr">{formatKWD(filteredBridge.totalCashOutflowsKWD)} د.ك</span>
+                  </div>
+                </div>
               </div>
-              <p className="fluid-kpi font-black text-blue-700 font-mono">
-                <span className="bidi-ltr">{formatKWD(dailyTotals.totalIncome)}</span> <span className="text-xs font-bold font-sans">د.ك</span>
-              </p>
-              <p className="text-[11px] text-slate-500 font-bold mt-1">
-                مقبوضات وتغذية عهد واردة للصناديق
-              </p>
-            </div>
 
-            {/* Card 3: What funds owe / Custody Remaining (عليه إيه في ذمته) */}
-            <div className="bg-white p-4 rounded-2xl border-2 border-emerald-300 shadow-xs min-w-0">
-              <div className="flex items-center justify-between text-emerald-700 mb-1">
-                <span className="text-xs font-black uppercase">العهد القائمة (عليه إيه)</span>
-                <Wallet size={18} />
+              {/* Right: Scope & Balance Bridge vs Dashboard */}
+              <div className="bg-white rounded-2xl p-4 border border-emerald-200/80 shadow-2xs space-y-2.5">
+                <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+                  <span className="font-black text-slate-900">2. جسر نطاق الأرصدة مع المركز المالي (Dashboard)</span>
+                  <span className="px-2 py-0.5 bg-slate-100 text-slate-700 border border-slate-200 rounded font-bold text-[10px]">
+                    حتى تاريخ <span className="bidi-ltr">{selectedDate}</span>
+                  </span>
+                </div>
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-slate-700">
+                      عهد الموظفين المعتمدة بالمركز المالي (<span className="bidi-ltr">{allScopeBridge.custodyFundsCount}</span> عهدة):
+                    </span>
+                    <span className="font-mono font-black text-emerald-800 bidi-ltr">
+                      {formatKWD(allScopeBridge.custodyLedgerNetKWD)} د.ك
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-amber-800">
+                    <span className="font-bold">
+                      (+) حسابات التسوية والوسيطة في Employees ({allScopeBridge.suspenseFundsCount}):
+                    </span>
+                    <span className="font-mono font-black bidi-ltr">
+                      {formatKWD(allScopeBridge.suspenseLedgerNetKWD)} د.ك
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-indigo-800">
+                    <span className="font-bold">
+                      (+) حسابات إضافية من سجل الحركات فقط ({allScopeBridge.extraAccountsCount}
+                      {allScopeBridge.extraAccountNames.length > 0 ? `: ${allScopeBridge.extraAccountNames.join('، ')}` : ''}):
+                    </span>
+                    <span className="font-mono font-black bidi-ltr">
+                      {formatKWD(allScopeBridge.extraAccountsLedgerNetKWD)} د.ك
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between pt-1.5 border-t border-slate-200 font-black text-slate-950">
+                    <span>الإجمالي الكلي لنطاق موقف الصناديق (كافة الحسابات):</span>
+                    <span className="font-mono bidi-ltr">{formatKWD(allScopeBridge.totalAllFundsClosingKWD)} د.ك</span>
+                  </div>
+                  <div className="pt-1.5 border-t border-dashed border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 font-bold">
+                    <span>
+                      مرجع المركز المالي الحالي (<span className="bidi-ltr">{allScopeBridge.dashboardCustodyCount}</span> عهدة): السيولة الإيجابية{' '}
+                      <strong className="font-mono text-emerald-700 bidi-ltr">{formatKWD(allScopeBridge.dashboardPositiveLiquidityKWD)}</strong> • الصافي{' '}
+                      <strong className="font-mono text-slate-900 bidi-ltr">{formatKWD(allScopeBridge.dashboardNetPositionKWD)} د.ك</strong>
+                    </span>
+                    <span>
+                      فارق دفتر التاريخ عن شيت Employees:{' '}
+                      <strong className="font-mono bidi-ltr">{formatKWD(allScopeBridge.custodyVsDashboardNetDiffKWD)} د.ك</strong>
+                    </span>
+                  </div>
+                </div>
               </div>
-              <p className="fluid-kpi font-black text-emerald-800 font-mono">
-                <span className="bidi-ltr">{formatKWD(dailyTotals.totalClosing)}</span> <span className="text-xs font-bold font-sans">د.ك</span>
-              </p>
-              <p className="text-[11px] text-slate-500 font-bold mt-1">
-                صافي رصيد العهد المتبقية في ذمة أمناء الصناديق
-              </p>
-            </div>
-
-            {/* Card 4: Opening balance of all funds (رصيد أول اليوم) */}
-            <div className="bg-slate-900 text-white p-4 rounded-2xl border border-slate-800 shadow-xs min-w-0">
-              <div className="flex items-center justify-between text-slate-300 mb-1">
-                <span className="text-xs font-black uppercase">رصيد أول اليوم في الذمة</span>
-                <Coins size={18} className="text-amber-400" />
-              </div>
-              <p className="fluid-kpi font-black text-amber-400 font-mono">
-                <span className="bidi-ltr">{formatKWD(dailyTotals.totalOpening)}</span> <span className="text-xs font-bold font-sans">د.ك</span>
-              </p>
-              <p className="text-[11px] text-slate-400 font-bold mt-1">
-                الرصيد في ذمة الصناديق عند بداية اليوم
-              </p>
             </div>
           </div>
-        </div>
+        )}
 
         {/* Section 1: Main Table (كل صندوق: صرف إيه وعليه إيه) */}
         <div className="p-4 sm:p-6">
@@ -1584,11 +1675,26 @@ export default function DailyJournal({
                           {/* 1. Index */}
                           <td className="py-2.5 px-2 text-center text-slate-400 font-mono">{idx + 1}</td>
 
-                          {/* 2. Employee / Fund Name */}
+                          {/* 2. Employee / Fund Name + Explicit Scope Badge */}
                           <td className="py-2.5 px-3">
-                            <div className="flex items-center gap-2">
-                              <span className={`w-2 h-2 rounded-full ${hasSpent ? 'bg-rose-500 animate-pulse' : 'bg-slate-300'}`}></span>
-                              <span className="font-black text-slate-950 text-xs sm:text-sm">{rec.employee}</span>
+                            <div className="flex flex-col gap-1">
+                              <div className="flex items-center gap-2">
+                                <span className={`w-2 h-2 rounded-full shrink-0 ${hasSpent ? 'bg-rose-500 animate-pulse' : 'bg-slate-300'}`}></span>
+                                <span className="font-black text-slate-950 text-xs sm:text-sm">{rec.employee}</span>
+                              </div>
+                              <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded w-fit border ${
+                                rec.scope === 'dashboard_custody'
+                                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                  : rec.scope === 'dashboard_suspense'
+                                  ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                  : 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                              }`}>
+                                {rec.scope === 'dashboard_custody'
+                                  ? 'عهدة معتمدة بالمركز المالي'
+                                  : rec.scope === 'dashboard_suspense'
+                                  ? 'حساب تسوية / وسيط'
+                                  : 'حساب إضافي (سجل الحركات فقط)'}
+                              </span>
                             </div>
                           </td>
 
@@ -1609,20 +1715,32 @@ export default function DailyJournal({
                             )}
                           </td>
 
-                          {/* 6. WHAT WAS SPENT TODAY (صرف إيه!) */}
+                          {/* 6. WHAT WAS SPENT TODAY (صرف إيه - المصروفات التشغيلية فقط!) */}
                           <td className="py-2.5 px-4 font-mono font-black text-rose-700 text-left bg-rose-50/40">
-                            {rec.todaySpent > 0 ? (
-                              <div className="flex items-center justify-end gap-1.5">
-                                <span className="text-rose-700 font-black text-xs sm:text-sm">
-                                  -{formatKWD(rec.todaySpent)}
-                                </span>
-                                <span className="px-1.5 py-0.5 bg-rose-100 text-rose-800 rounded-md font-sans text-[10px] font-black">
-                                  {rec.spentCount} بنود
-                                </span>
-                              </div>
-                            ) : (
-                              <span className="text-slate-400 font-sans font-bold text-[11px]">لم يصرف شيئاً</span>
-                            )}
+                            <div className="space-y-1">
+                              {rec.todaySpent > 0 ? (
+                                <div className="flex items-center justify-end gap-1.5">
+                                  <span className="text-rose-700 font-black text-xs sm:text-sm">
+                                    -{formatKWD(rec.todaySpent)}
+                                  </span>
+                                  <span className="px-1.5 py-0.5 bg-rose-100 text-rose-800 rounded-md font-sans text-[10px] font-black">
+                                    {rec.spentCount} بنود
+                                  </span>
+                                </div>
+                              ) : (
+                                <span className="text-slate-400 font-sans font-bold text-[11px] block">لا يوجد مصروف تشغيلي</span>
+                              )}
+                              {rec.todayTransfersOut > 0 && (
+                                <div className="text-[10px] font-sans font-black text-indigo-700 bg-indigo-50 px-1.5 py-0.5 rounded border border-indigo-200 w-fit mr-auto">
+                                  + تحويل صادر: <span className="font-mono bidi-ltr">{formatKWD(rec.todayTransfersOut)}</span>
+                                </div>
+                              )}
+                              {rec.todaySettlements > 0 && (
+                                <div className="text-[10px] font-sans font-black text-amber-800 bg-amber-50 px-1.5 py-0.5 rounded border border-amber-200 w-fit mr-auto">
+                                  + سداد آجل: <span className="font-mono bidi-ltr">{formatKWD(rec.todaySettlements)}</span>
+                                </div>
+                              )}
+                            </div>
                           </td>
 
                           {/* 7. WHAT DOES HE OWE (عليه إيه!) */}
@@ -1784,7 +1902,12 @@ export default function DailyJournal({
                       {formatKWD(dailyTotals.totalIncome)} د.ك
                     </td>
                     <td className="py-3 px-4 font-mono text-left text-rose-300 bg-rose-950/50 text-sm">
-                      {formatKWD(dailyTotals.totalSpent)} د.ك
+                      <div>{formatKWD(dailyTotals.totalSpent)} د.ك</div>
+                      {dailyTotals.totalTransfersOut > 0 && (
+                        <div className="text-[10px] font-sans text-indigo-300 font-bold">
+                          + تحويلات منفصلة: {formatKWD(dailyTotals.totalTransfersOut)} د.ك
+                        </div>
+                      )}
                     </td>
                     <td className="py-3 px-4 font-mono text-left text-emerald-300 bg-emerald-950/50 text-sm">
                       {formatKWD(dailyTotals.totalClosing)} د.ك
@@ -1799,18 +1922,18 @@ export default function DailyJournal({
           )}
         </div>
 
-        {/* Section 2: Full Detailed Expenses Ledger (بيان كافة بنود ومفردات الصرف لليوم) */}
+        {/* Section 2: Full Detailed Operating Expenses Ledger (مطابق للكاشير والمصفوفة - بدون تحويلات) */}
         {allTodaySpentItems.length > 0 && (
           <div className="p-6 bg-slate-50/40 border-t border-slate-200 break-inside-avoid">
-            <div className="flex items-center justify-between mb-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
               <div className="flex items-center gap-2">
                 <FileText size={18} className="text-rose-600" />
                 <h3 className="text-sm font-black text-slate-900">
-                  ثانياً: بيان كافة بنود ومفردات الصرف المنفذة في هذا اليوم ({allTodaySpentItems.length} حركة صرف)
+                  ثانياً: بيان كافة بنود ومفردات المصروفات التشغيلية ليوم {selectedDate} ({allTodaySpentItems.length} حركة صرف)
                 </h3>
               </div>
               <span className="text-xs font-mono font-black text-rose-700">
-                إجمالي المنصرف: {formatKWD(dailyTotals.totalSpent)} د.ك
+                إجمالي المصروفات التشغيلية: {formatKWD(dailyTotals.totalSpent)} د.ك
               </span>
             </div>
 
@@ -1858,13 +1981,84 @@ export default function DailyJournal({
                 </tbody>
                 <tfoot>
                   <tr className="bg-slate-800 text-white font-black">
-                    <td colSpan={5} className="py-2.5 px-4 text-right">إجمالي مبالغ الصرف</td>
+                    <td colSpan={5} className="py-2.5 px-4 text-right">إجمالي المصروفات التشغيلية (لا يشمل التحويلات الداخلية)</td>
                     <td className="py-2.5 px-3 font-mono text-rose-300 text-left">
                       {formatKWD(dailyTotals.totalSpent)} د.ك
                     </td>
                     <td className="no-print"></td>
                   </tr>
                 </tfoot>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {/* Section 2-B: Separate Outgoing Custody Transfers & Settlements (never included in Operating Expense totals) */}
+        {(allTodayTransferOutItems.length > 0 || allTodaySettlementItems.length > 0) && (
+          <div className="p-6 bg-indigo-50/40 border-t border-indigo-200 break-inside-avoid space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <ArrowRightLeft size={18} className="text-indigo-700" />
+                <h3 className="text-sm font-black text-indigo-950">
+                  ثانياً-ب: تحويلات العهد الصادرة وتسويات الالتزامات الآجلة (مفصولة عن إجمالي المصروفات)
+                </h3>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-xs font-mono font-black">
+                {allTodayTransferOutItems.length > 0 && (
+                  <span className="px-2.5 py-1 bg-indigo-100 text-indigo-900 rounded-lg border border-indigo-200">
+                    تحويلات صادرة: {formatKWD(dailyTotals.totalTransfersOut)} د.ك
+                  </span>
+                )}
+                {allTodaySettlementItems.length > 0 && (
+                  <span className="px-2.5 py-1 bg-amber-100 text-amber-900 rounded-lg border border-amber-200">
+                    سداد التزامات: {formatKWD(dailyTotals.totalSettlements)} د.ك
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs text-right border-collapse">
+                <thead>
+                  <tr className="bg-indigo-100/80 text-indigo-950 border-b border-indigo-200">
+                    <th className="py-2 px-2.5 w-10 text-center">م</th>
+                    <th className="py-2 px-3">الصندوق المُحوِّل / المسدِّد</th>
+                    <th className="py-2 px-3">الفرع</th>
+                    <th className="py-2 px-3">الطبيعة المحاسبية</th>
+                    <th className="py-2 px-4">البيان والشرح التفصيلي</th>
+                    <th className="py-2 px-3 text-indigo-800 font-black text-left">المبلغ (د.ك)</th>
+                    <th className="py-2 px-2.5 text-center no-print w-16">سند</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-indigo-100 bg-white">
+                  {[...allTodayTransferOutItems, ...allTodaySettlementItems].map((item, idx) => (
+                    <tr key={idx} className="hover:bg-indigo-50/40 transition-colors">
+                      <td className="py-2 px-2.5 text-center text-slate-400 font-mono">{idx + 1}</td>
+                      <td className="py-2 px-3 font-black text-slate-950">{item.employee}</td>
+                      <td className="py-2 px-3 text-slate-600">{item.branch}</td>
+                      <td className="py-2 px-3 font-bold">
+                        <span className={`px-2 py-0.5 rounded text-[11px] ${
+                          item.isTransfer ? 'bg-indigo-100 text-indigo-900' : 'bg-amber-100 text-amber-900'
+                        }`}>
+                          {item.isTransfer ? 'تحويل عهدة صادر (عهدة إلى عهدة)' : 'سداد التزام آجل / تصفية'}
+                        </span>
+                      </td>
+                      <td className="py-2 px-4 text-slate-900 leading-relaxed">{item.description}</td>
+                      <td className="py-2 px-3 font-mono font-black text-indigo-800 text-left">
+                        {formatKWD(item.amount)}
+                      </td>
+                      <td className="py-2 px-2.5 text-center no-print">
+                        <button
+                          onClick={() => handleOpenVoucher(item, item.employee)}
+                          className="p-1.5 hover:bg-indigo-100 text-indigo-700 rounded transition-colors cursor-pointer"
+                          title="طباعة سند التحويل / السداد"
+                        >
+                          <Receipt size={14} />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
               </table>
             </div>
           </div>

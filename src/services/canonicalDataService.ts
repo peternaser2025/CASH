@@ -3,7 +3,7 @@ import { apiService } from './apiService';
 import { EmployeeBalance, ReportFilter } from '../types';
 import { NormalizedReportRow, parseReportRow, calculateRowCashFlow, isTransferType, isSettlementTransactionType } from '../utils/format';
 import { toFils, toKWD } from '../utils/money';
-import { formatKuwaitDateTime, isSuspenseAccountName } from '../utils/kuwaitTime';
+import { formatKuwaitDateTime, isSuspenseAccountName, splitCustodiesAndSuspense } from '../utils/kuwaitTime';
 
 export type DataSourceType = 'google_sheets' | 'express_server' | 'cache' | 'unavailable';
 
@@ -72,44 +72,7 @@ export function getSourceLabelAr(source: DataSourceType): string {
   }
 }
 
-/**
- * Splits custodian accounts into human Employee Custodies vs Clearing/Suspense accounts
- * (e.g. 'حساب وسيط/مقبوضات') and computes accurate positive liquidity totals.
- */
-export function splitCustodiesAndSuspense(balances: EmployeeBalance[]) {
-  const employeeCustodies: EmployeeBalance[] = [];
-  const suspenseFunds: EmployeeBalance[] = [];
-
-  let positiveLiquidityFils = 0;
-  let negativeCustodyFils = 0;
-  let netFils = 0;
-
-  for (const b of balances) {
-    const cleanBal = toKWD(toFils(b.balance));
-    const entry = { ...b, balance: cleanBal };
-    const fils = toFils(cleanBal);
-    netFils += fils;
-
-    if (isSuspenseAccountName(entry.name)) {
-      suspenseFunds.push(entry);
-    } else {
-      employeeCustodies.push(entry);
-      if (fils > 0) {
-        positiveLiquidityFils += fils;
-      } else if (fils < 0) {
-        negativeCustodyFils += Math.abs(fils);
-      }
-    }
-  }
-
-  return {
-    employeeCustodies,
-    suspenseFunds,
-    totalPositiveLiquidityKWD: toKWD(positiveLiquidityFils),
-    totalNegativeCustodyKWD: toKWD(negativeCustodyFils),
-    netPositionKWD: toKWD(netFils)
-  };
-}
+export { splitCustodiesAndSuspense };
 
 /**
  * Canonical ledger loader returning normalized rows, rowCount, source, asOf, and real errors

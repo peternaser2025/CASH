@@ -59,19 +59,21 @@ export default function App() {
   const [branches, setBranches] = useState<string[]>(BRANCHES);
   const [categories, setCategories] = useState<string[]>(CATEGORIES);
   const [loadingData, setLoadingData] = useState(false);
+  const [hasLoadedBalances, setHasLoadedBalances] = useState(false);
   const [dataLoadError, setDataLoadError] = useState<string | null>(null);
   const [balancesSourceLabel, setBalancesSourceLabel] = useState<string | null>(null);
   const [prefilledEmployee, setPrefilledEmployee] = useState<string | undefined>(undefined);
 
   // Custody Alert Threshold & Counter
   const activeCustodyAlertsCount = useMemo(() => {
+    if (!hasLoadedBalances || balances.length === 0) return 0;
     let savedThreshold = 50;
     try {
       const saved = localStorage.getItem('custody_alert_threshold');
       if (saved) savedThreshold = parseFloat(saved);
     } catch {}
     return balances.filter(b => b.balance <= savedThreshold).length;
-  }, [balances]);
+  }, [balances, hasLoadedBalances]);
 
   // Live read-only connection health status with Google Sheets
   const [gasConnected, setGasConnected] = useState<boolean | null>(null);
@@ -151,6 +153,7 @@ export default function App() {
       setDataLoadError(err?.message || 'تعذر جلب أرصدة العهد من Google Sheets أو الخادم.');
       setBalancesSourceLabel('غير متاح / فشل التحميل');
     } finally {
+      setHasLoadedBalances(true);
       setLoadingData(false);
     }
   };
@@ -214,6 +217,9 @@ export default function App() {
   // Logout Handler
   const handleLogout = () => {
     workspaceService.setAccessToken(null);
+    setBalances([]);
+    setHasLoadedBalances(false);
+    setDataLoadError(null);
     signOut(auth).then(() => {
       setUser(null);
       setUserRole(null);
@@ -378,8 +384,8 @@ export default function App() {
               className="relative min-w-[40px] min-h-[40px] flex items-center justify-center p-2.5 bg-[#F0F2F5] hover:bg-[#E4E6EB] text-[#050505] rounded-full transition-all cursor-pointer group shrink-0"
               title="رادار تنبيهات العهد"
             >
-              <BellRing size={17} className={activeCustodyAlertsCount > 0 ? 'text-[#E41E3F] animate-pulse' : 'text-[#65676B]'} />
-              {activeCustodyAlertsCount > 0 && (
+              <BellRing size={17} className={hasLoadedBalances && !loadingData && activeCustodyAlertsCount > 0 ? 'text-[#E41E3F] animate-pulse' : 'text-[#65676B]'} />
+              {hasLoadedBalances && !loadingData && activeCustodyAlertsCount > 0 && (
                 <span className="absolute -top-1 -right-1 px-1.5 py-0.2 bg-[#E41E3F] text-white text-[9px] font-black rounded-full border-2 border-white flex items-center justify-center bidi-ltr">
                   {activeCustodyAlertsCount}
                 </span>
@@ -408,7 +414,7 @@ export default function App() {
               {activeTab === 'dashboard' && (
                 <Dashboard 
                   balances={balances} 
-                  loading={loadingData} 
+                  loading={loadingData || (!hasLoadedBalances && !dataLoadError)} 
                   loadError={dataLoadError}
                   sourceLabel={balancesSourceLabel}
                   onRefresh={() => fetchData(true)}

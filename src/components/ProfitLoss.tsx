@@ -62,6 +62,7 @@ import {
   dedupeStringList
 } from '../utils/kuwaitTime';
 import { toFils, toKWD } from '../utils/money';
+import { computeProfitLossStats } from '../utils/profitLossMath';
 import { getCompanyProfile } from '../utils/printConfig';
 import PrintHeader from './print/PrintHeader';
 import PrintSignatures from './print/PrintSignatures';
@@ -568,96 +569,18 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
   }, [accrualLines, selBranch]);
 
   // Financial Stats Calculation in integer Fils (prevents accrual + cash/settlement/transfer double-count)
-  const stats = useMemo(() => {
-    let incomeFils = 0;
-    let purchasesFils = 0;
-    let opexFils = 0;
-    const byCatFils: Record<string, number> = {};
-
-    const accSFilsRaw = accountingBasis === 'accrual'
-      ? branchMatchedAccruals.filter(a => a.type === 'رواتب').reduce((s, a) => s + toFils(a.amount || 0), 0)
-      : 0;
-    const accRFilsRaw = accountingBasis === 'accrual'
-      ? branchMatchedAccruals.filter(a => a.type === 'إيجار').reduce((s, a) => s + toFils(a.amount || 0), 0)
-      : 0;
-    const accOFilsRaw = accountingBasis === 'accrual'
-      ? branchMatchedAccruals.filter(a => a.type === 'أخرى').reduce((s, a) => s + toFils(a.amount || 0), 0)
-      : 0;
-
-    let overlapExcludedCashFils = 0;
-    let overlapMatchedCategories: string[] = [];
-
-    viewData.forEach(r => {
-      if (r.isExcluded === 1 || isExcludedFromOperatingExpense(r.Type, r.Category, r.Description)) return;
-      const rowIsAccrual = r.isAccrual === 1 || isAccrualType(r.Type, r.Category, r.Description);
-      // In Cash Basis, unpaid accrued items must NOT hit P&L
-      if (accountingBasis === 'cash' && rowIsAccrual) return;
-
-      const amtFils = toFils(r.Amount || 0);
-      if (amtFils <= 0) return;
-
-      if (r.Type === 'Income') {
-        incomeFils += amtFils;
-      } else if (r.Type === 'Expense') {
-        const cName = r.Category || 'مصروفات أخرى';
-        if (COGS_CATS.has(cName)) {
-          purchasesFils += amtFils;
-        } else {
-          // Under Accrual Basis, prevent accrued salaries/rent + cash paid salaries/rent from both hitting P&L
-          const isSalaryCat = /رواتب|أجور|راتب/i.test(`${cName} ${r.Description || ''}`);
-          const isRentCat = /إيجار|ايجار/i.test(`${cName} ${r.Description || ''}`);
-          const overlapsSalary = accountingBasis === 'accrual' && !rowIsAccrual && isSalaryCat && accSFilsRaw > 0;
-          const overlapsRent = accountingBasis === 'accrual' && !rowIsAccrual && isRentCat && accRFilsRaw > 0;
-
-          if ((overlapsSalary || overlapsRent) && avoidAccrualCashOverlap) {
-            overlapExcludedCashFils += amtFils;
-            if (overlapsSalary && !overlapMatchedCategories.includes('الرواتب')) overlapMatchedCategories.push('الرواتب');
-            if (overlapsRent && !overlapMatchedCategories.includes('الإيجارات')) overlapMatchedCategories.push('الإيجارات');
-            return;
-          }
-
-          opexFils += amtFils;
-          byCatFils[cName] = (byCatFils[cName] || 0) + amtFils;
-        }
-      }
-    });
-
-    const accSFils = accountingBasis === 'accrual' ? accSFilsRaw : 0;
-    const accRFils = accountingBasis === 'accrual' ? accRFilsRaw : 0;
-    const accOFils = accountingBasis === 'accrual' ? accOFilsRaw : 0;
-    const accruedFils = accSFils + accRFils + accOFils;
-
-    const opFils = toFils(invOpening);
-    const clFils = toFils(invClosing);
-    const cogsFils = opFils + purchasesFils - clFils;
-    const grossFils = incomeFils - cogsFils;
-    const totalExpFils = cogsFils + opexFils + accruedFils;
-    const netFils = incomeFils - totalExpFils;
-
-    const byCat: Record<string, number> = {};
-    Object.entries(byCatFils).forEach(([k, v]) => {
-      byCat[k] = toKWD(v);
-    });
-
-    return {
-      income: toKWD(incomeFils),
-      purchases: toKWD(purchasesFils),
-      opex: toKWD(opexFils),
-      byCat,
-      op: toKWD(opFils),
-      cl: toKWD(clFils),
-      accrued: toKWD(accruedFils),
-      accS: toKWD(accSFils),
-      accR: toKWD(accRFils),
-      accO: toKWD(accOFils),
-      cogs: toKWD(cogsFils),
-      gross: toKWD(grossFils),
-      totalExp: toKWD(totalExpFils),
-      net: toKWD(netFils),
-      overlapExcludedCash: toKWD(overlapExcludedCashFils),
-      overlapMatchedCategories
-    };
-  }, [viewData, invOpening, invClosing, branchMatchedAccruals, accountingBasis, avoidAccrualCashOverlap]);
+  const stats = useMemo(
+    () =>
+      computeProfitLossStats({
+        viewData,
+        invOpening,
+        invClosing,
+        branchMatchedAccruals,
+        accountingBasis,
+        avoidAccrualCashOverlap
+      }),
+    [viewData, invOpening, invClosing, branchMatchedAccruals, accountingBasis, avoidAccrualCashOverlap]
+  );
 
   const fmt = (n: number | string | undefined | null) => {
     const v = Number(n) || 0;
@@ -1130,15 +1053,35 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
       { 'البند المحاسبي': '1. الإيرادات والمبيعات المحققة', 'المبلغ': '', 'النسبة %': '', 'ملاحظات': '' },
       { 'البند المحاسبي': 'إجمالي الإيرادات التشغيلية', 'المبلغ': stats.income, 'النسبة %': stats.income > 0 ? '100.0%' : '—', 'ملاحظات': `${incomeRows.length} حركة إيراد` },
       { 'البند المحاسبي': '', 'المبلغ': '', 'النسبة %': '', 'ملاحظات': '' },
-      { 'البند المحاسبي': '2. تكلفة البضاعة المباعة (COGS)', 'المبلغ': '', 'النسبة %': '', 'ملاحظات': '' },
-      { 'البند المحاسبي': 'مخزون أول المدة', 'المبلغ': stats.op, 'النسبة %': '', 'ملاحظات': 'إدخال دفتري معتمد' },
-      { 'البند المحاسبي': '(+) مشتريات الفترة', 'المبلغ': stats.purchases, 'النسبة %': '', 'ملاحظات': `${purchaseRows.length} حركة مشتريات` },
-      { 'البند المحاسبي': '(−) مخزون آخر المدة', 'المبلغ': stats.cl, 'النسبة %': '', 'ملاحظات': 'جرد فعلي معتمد' },
-      { 'البند المحاسبي': 'تكلفة البضاعة المباعة الإجمالية', 'المبلغ': stats.cogs, 'النسبة %': pct(stats.cogs, stats.income), 'ملاحظات': 'أول + مشتريات - آخر' },
+      {
+        'البند المحاسبي':
+          accountingBasis === 'accrual'
+            ? '2. تكلفة البضاعة المباعة (COGS)'
+            : '2. المشتريات وتكلفة المبيعات النقدية (الأساس النقدي)',
+        'المبلغ': '',
+        'النسبة %': '',
+        'ملاحظات': ''
+      },
+      ...(accountingBasis === 'accrual'
+        ? [
+            { 'البند المحاسبي': 'مخزون أول المدة', 'المبلغ': stats.op, 'النسبة %': '', 'ملاحظات': 'إدخال دفتري معتمد' },
+            { 'البند المحاسبي': '(+) مشتريات الفترة', 'المبلغ': stats.purchases, 'النسبة %': '', 'ملاحظات': `${purchaseRows.length} حركة مشتريات` },
+            { 'البند المحاسبي': '(−) مخزون آخر المدة', 'المبلغ': stats.cl, 'النسبة %': '', 'ملاحظات': 'جرد فعلي معتمد' },
+            { 'البند المحاسبي': 'تكلفة البضاعة المباعة الإجمالية', 'المبلغ': stats.cogs, 'النسبة %': pct(stats.cogs, stats.income), 'ملاحظات': 'أول + مشتريات - آخر' }
+          ]
+        : [
+            { 'البند المحاسبي': '(+) المشتريات المسددة نقداً', 'المبلغ': stats.purchases, 'النسبة %': pct(stats.purchases, stats.income), 'ملاحظات': `${purchaseRows.length} حركة مشتريات نقدية` },
+            { 'البند المحاسبي': 'تكلفة المبيعات النقدية (مستبعد بها تقييم المخزون الدفتري)', 'المبلغ': stats.cogs, 'النسبة %': pct(stats.cogs, stats.income), 'ملاحظات': 'الأساس النقدي يستبعد مخزون أول وآخر المدة' }
+          ]),
       { 'البند المحاسبي': '', 'المبلغ': '', 'النسبة %': '', 'ملاحظات': '' },
-      { 'البند المحاسبي': 'مجمل الربح التجاري', 'المبلغ': stats.gross, 'النسبة %': pct(stats.gross, stats.income), 'ملاحظات': 'الإيرادات - تكلفة البضاعة' },
+      { 'البند المحاسبي': 'مجمل الربح التجاري', 'المبلغ': stats.gross, 'النسبة %': pct(stats.gross, stats.income), 'ملاحظات': 'الإيرادات - التكلفة' },
       { 'البند المحاسبي': '', 'المبلغ': '', 'النسبة %': '', 'ملاحظات': '' },
-      { 'البند المحاسبي': '3. المصروفات التشغيلية', 'المبلغ': '', 'النسبة %': '', 'ملاحظات': '' }
+      {
+        'البند المحاسبي': accountingBasis === 'accrual' ? '3. المصروفات التشغيلية والمستحقة' : '3. المصروفات التشغيلية النقدية',
+        'المبلغ': '',
+        'النسبة %': '',
+        'ملاحظات': ''
+      }
     ];
 
     Object.entries(stats.byCat).sort((a, b) => Number(b[1]) - Number(a[1])).forEach(([cat, val]) => {
@@ -1150,7 +1093,7 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
       });
     });
 
-    if (stats.accrued > 0) {
+    if (accountingBasis === 'accrual' && stats.accrued > 0) {
       pnlSheet.push({
         'البند المحاسبي': 'مصروفات مستحقة (أساس الاستحقاق)',
         'المبلغ': stats.accrued,
@@ -1160,9 +1103,20 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
     }
 
     pnlSheet.push(
-      { 'البند المحاسبي': 'إجمالي المصروفات التشغيلية والمستحقة', 'المبلغ': stats.opex + stats.accrued, 'النسبة %': pct(stats.opex + stats.accrued, stats.income), 'ملاحظات': '' },
+      {
+        'البند المحاسبي': accountingBasis === 'accrual' ? 'إجمالي المصروفات التشغيلية والمستحقة' : 'إجمالي المصروفات التشغيلية النقدية',
+        'المبلغ': stats.opex + stats.accrued,
+        'النسبة %': pct(stats.opex + stats.accrued, stats.income),
+        'ملاحظات': ''
+      },
       { 'البند المحاسبي': '', 'المبلغ': '', 'النسبة %': '', 'ملاحظات': '' },
       { 'البند المحاسبي': 'صافي الربح / (الخسارة) النهائي المعتمد', 'المبلغ': stats.net, 'النسبة %': pct(stats.net, stats.income), 'ملاحظات': stats.net >= 0 ? 'صافي ربح' : 'صافي خسارة' },
+      ...(accountingBasis === 'cash' && (stats.excludedAccrualsTotal > 0 || stats.cashSettlements > 0)
+        ? [
+            { 'البند المحاسبي': 'إيضاح الأساس النقدي: مستحقات آجلة مستبعدة (غير مسددة)', 'المبلغ': stats.excludedAccrualsTotal, 'النسبة %': '', 'ملاحظات': 'مستبعدة خارج صافي الربح النقدي' },
+            { 'البند المحاسبي': 'إيضاح الأساس النقدي: مدفوعات سداد مستحقات سابقة', 'المبلغ': stats.cashSettlements, 'النسبة %': '', 'ملاحظات': 'تخفيض ذمم دائنة وليست مصروفاً تشغيلياً' }
+          ]
+        : []),
       { 'البند المحاسبي': '', 'المبلغ': '', 'النسبة %': '', 'ملاحظات': '' },
       { 'البند المحاسبي': 'ملخص تدقيق الحركات', 'المبلغ': '', 'النسبة %': '', 'ملاحظات': '' },
       { 'البند المحاسبي': 'إجمالي حركات الفترة', 'المبلغ': viewData.length, 'النسبة %': '', 'ملاحظات': '' },
@@ -1287,13 +1241,22 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
 
       const pnlBody = [
         ['1. Revenue / Sales', fmt(stats.income), stats.income > 0 ? '100.0%' : '—'],
-        ['Opening Inventory', fmt(stats.op), ''],
-        ['(+) Purchases', fmt(stats.purchases), ''],
-        ['(-) Closing Inventory', fmt(stats.cl), ''],
-        ['2. Cost of Goods Sold (COGS)', fmt(stats.cogs), pct(stats.cogs, stats.income)],
+        ...(accountingBasis === 'accrual'
+          ? [
+              ['Opening Inventory', fmt(stats.op), ''],
+              ['(+) Purchases', fmt(stats.purchases), ''],
+              ['(-) Closing Inventory', fmt(stats.cl), ''],
+              ['2. Cost of Goods Sold (COGS)', fmt(stats.cogs), pct(stats.cogs, stats.income)]
+            ]
+          : [
+              ['(+) Cash Purchases (Non-Cash Inventory Excluded)', fmt(stats.purchases), pct(stats.purchases, stats.income)],
+              ['2. Cost of Goods Sold (Cash Basis)', fmt(stats.cogs), pct(stats.cogs, stats.income)]
+            ]),
         ['Gross Profit', fmt(stats.gross), pct(stats.gross, stats.income)],
         ['3. Operating Expenses (OPEX)', fmt(stats.opex), pct(stats.opex, stats.income)],
-        ['Accruals (Salaries/Rent/Other)', fmt(stats.accrued), pct(stats.accrued, stats.income)],
+        ...(accountingBasis === 'accrual'
+          ? [['Accruals (Salaries/Rent/Other)', fmt(stats.accrued), pct(stats.accrued, stats.income)]]
+          : []),
         ['Total Operating Expenses', fmt(stats.opex + stats.accrued), pct(stats.opex + stats.accrued, stats.income)],
         ['Net Profit / (Loss)', fmt(stats.net), pct(stats.net, stats.income)]
       ];
@@ -1650,7 +1613,8 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
     return currentFundLedger.computedRows.slice(start, start + PAGE_SIZE);
   }, [currentFundLedger.computedRows, fundLedgerPage]);
 
-  const actionsDisabled = (isLoadingLive && allData.length === 0) || (dataMeta?.source === 'unavailable' && allData.length === 0);
+  const isUnavailableEmpty = !isLoadingLive && allData.length === 0 && (Boolean(loadError) || dataMeta?.source === 'unavailable');
+  const actionsDisabled = isLoadingLive || isUnavailableEmpty;
 
   return (
     <div className="min-w-0 max-w-full overflow-x-hidden space-y-4 pb-12 font-sans" dir="rtl">
@@ -1694,7 +1658,11 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
               <span>نظام التدقيق المالي المعتمد</span>
               <span className="text-amber-400 font-bold">— قائمة الأرباح والخسائر</span>
             </h1>
-            <p className="text-xs text-slate-300">تدقيق محايد كامل · عزل التحويلات لمنع الازدواج · أساس الاستحقاق · توقيت الكويت (<span className="bidi-ltr">Asia/Kuwait</span>)</p>
+            <p className="text-xs text-slate-300">
+              تدقيق محايد كامل · عزل التحويلات لمنع الازدواج ·{' '}
+              {accountingBasis === 'accrual' ? 'أساس الاستحقاق (Accrual Basis)' : 'الأساس النقدي (Cash Basis)'}
+              {' '}· توقيت الكويت (<span className="bidi-ltr">Asia/Kuwait</span>)
+            </p>
           </div>
         </div>
 
@@ -1985,10 +1953,24 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
               </button>
             )}
             <span className="min-h-[40px] px-3 py-2 bg-emerald-50 text-emerald-900 border border-emerald-200 rounded-xl text-xs font-black flex items-center">
-              <span className="bidi-ltr">
-                {viewData.filter(r => r.isExcluded === 0 && (accountingBasis === 'accrual' || r.isAccrual !== 1)).length.toLocaleString('en-US')}
-              </span>
-              <span className="mr-1">حركة معتمدة</span>
+              {isLoadingLive ? (
+                <span>جاري التحميل...</span>
+              ) : isUnavailableEmpty ? (
+                <span>غير متاح</span>
+              ) : (
+                <>
+                  <span className="bidi-ltr">
+                    {viewData
+                      .filter(r => {
+                        if (r.isExcluded === 1 || isExcludedFromOperatingExpense(r.Type, r.Category, r.Description)) return false;
+                        const rowIsAccrual = r.isAccrual === 1 || isAccrualType(r.Type, r.Category, r.Description);
+                        return accountingBasis === 'accrual' || !rowIsAccrual;
+                      })
+                      .length.toLocaleString('en-US')}
+                  </span>
+                  <span className="mr-1">حركة معتمدة</span>
+                </>
+              )}
             </span>
             <button
               type="button"
@@ -2011,7 +1993,7 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
             }`}>
               {accountingBasis === 'accrual'
                 ? 'الأساس المعتمد: أساس الاستحقاق (Accrual Basis) — يعتمد الإيرادات والمصروفات المستحقة دون تكرار السداد'
-                : 'الأساس المعتمد: الأساس النقدي (Cash Basis) — يعتمد النقد المقبوض والمدفوع فعلياً ويستبعد المستحقات غير المسددة'}
+                : 'الأساس المعتمد: الأساس النقدي (Cash Basis) — يعتمد النقد المقبوض والمدفوع فعلياً ويستبعد المستحقات غير المسددة وتقييم المخزون غير النقدي'}
             </span>
             {stats.overlapExcludedCash > 0 && (
               <span className="px-2.5 py-1 rounded-lg font-bold bg-amber-50 text-amber-900 border border-amber-200">
@@ -2034,7 +2016,7 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
       </div>
 
       {/* KPI CARDS */}
-      {isLoadingLive && allData.length === 0 ? (
+      {isLoadingLive ? (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
           {[1, 2, 3, 4].map(n => (
             <div key={n} className="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200 shadow-xs animate-pulse space-y-2.5">
@@ -2043,15 +2025,29 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
             </div>
           ))}
         </div>
+      ) : isUnavailableEmpty ? (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+          {['إجمالي الإيرادات', accountingBasis === 'accrual' ? 'تكلفة البضاعة المباعة (COGS)' : 'تكلفة المشتريات النقدية', accountingBasis === 'accrual' ? 'المصروفات التشغيلية + المستحقات' : 'المصروفات التشغيلية النقدية', 'صافي الربح / (الخسارة)'].map((lbl, idx) => (
+            <div key={idx} className="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200 shadow-xs min-w-0">
+              <div className="text-xs font-bold text-slate-500 mb-1">{lbl}</div>
+              <div className="fluid-kpi font-black font-mono text-slate-400 bidi-ltr">—</div>
+              <div className="text-[11px] font-bold text-rose-600 mt-1">غير متاح حالياً</div>
+            </div>
+          ))}
+        </div>
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
           <div className="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200 shadow-xs border-r-4 border-r-emerald-500 min-w-0">
-            <div className="text-xs font-bold text-slate-500 mb-1">إجمالي الإيرادات</div>
+            <div className="text-xs font-bold text-slate-500 mb-1">
+              {accountingBasis === 'accrual' ? 'إجمالي الإيرادات' : 'إجمالي المقبوضات التشغيلية'}
+            </div>
             <div className="fluid-kpi font-black font-mono text-emerald-700 bidi-ltr">{fmtC(stats.income)}</div>
           </div>
 
           <div className="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200 shadow-xs border-r-4 border-r-amber-500 min-w-0">
-            <div className="text-xs font-bold text-slate-500 mb-1">تكلفة البضاعة المباعة (COGS)</div>
+            <div className="text-xs font-bold text-slate-500 mb-1">
+              {accountingBasis === 'accrual' ? 'تكلفة البضاعة المباعة (COGS)' : 'تكلفة المشتريات النقدية'}
+            </div>
             <div className="fluid-kpi font-black font-mono text-amber-700 bidi-ltr">{fmtC(stats.cogs)}</div>
           </div>
 
@@ -2063,7 +2059,9 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
           </div>
 
           <div className={`bg-white rounded-2xl p-4 sm:p-5 border border-slate-200 shadow-xs border-r-4 min-w-0 ${stats.net >= 0 ? 'border-r-blue-600' : 'border-r-red-600'}`}>
-            <div className="text-xs font-bold text-slate-500 mb-1">صافي الربح / (الخسارة)</div>
+            <div className="text-xs font-bold text-slate-500 mb-1">
+              {accountingBasis === 'accrual' ? 'صافي الربح / (الخسارة)' : 'صافي الفائض / (العجز) النقدي'}
+            </div>
             <div className={`fluid-kpi font-black font-mono bidi-ltr ${stats.net >= 0 ? 'text-blue-700' : 'text-red-700'}`}>
               {stats.net < 0 ? `(${fmtC(Math.abs(stats.net))})` : fmtC(stats.net)}
             </div>
@@ -2103,7 +2101,7 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
           }`}
         >
           <Boxes size={15} />
-          <span>المخزون والاستحقاق</span>
+          <span>{accountingBasis === 'accrual' ? 'المخزون والاستحقاق' : 'المخزون والمستحقات (إرشادي للأساس النقدي)'}</span>
         </button>
 
         <button
@@ -2114,7 +2112,11 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
           }`}
         >
           <ArrowRightLeft size={15} />
-          <span>التحويلات المستبعدة ({viewData.filter(r => r.isExcluded === 1).length})</span>
+          <span>
+            {isLoadingLive || isUnavailableEmpty
+              ? 'التحويلات المستبعدة'
+              : `التحويلات المستبعدة (${viewData.filter(r => r.isExcluded === 1).length})`}
+          </span>
         </button>
 
         <button
@@ -2169,7 +2171,8 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
               <button
                 type="button"
                 onClick={handlePrintPnlWithDetails}
-                className="px-3 py-1.5 bg-white/10 hover:bg-white/20 active:bg-white/30 text-white rounded-xl text-xs font-bold transition-all border border-white/20 cursor-pointer"
+                disabled={actionsDisabled}
+                className="px-3 py-1.5 bg-white/10 hover:bg-white/20 active:bg-white/30 disabled:opacity-40 disabled:cursor-not-allowed text-white rounded-xl text-xs font-bold transition-all border border-white/20 cursor-pointer"
               >
                 <Printer size={13} className="inline ml-1" />
                 <span>طباعة القائمة + التفاصيل</span>
@@ -2177,13 +2180,26 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
               <button
                 type="button"
                 onClick={() => window.print()}
-                className="px-3 py-1.5 bg-white/10 hover:bg-white/20 active:bg-white/30 text-white rounded-xl text-xs font-bold transition-all border border-white/20 cursor-pointer"
+                disabled={actionsDisabled}
+                className="px-3 py-1.5 bg-white/10 hover:bg-white/20 active:bg-white/30 disabled:opacity-40 disabled:cursor-not-allowed text-white rounded-xl text-xs font-bold transition-all border border-white/20 cursor-pointer"
               >
                 <span>طباعة الشاشة</span>
               </button>
             </div>
           </div>
 
+          {isLoadingLive ? (
+            <div className="p-6 space-y-3 animate-pulse">
+              {[1, 2, 3, 4, 5, 6].map(rowIdx => (
+                <div key={rowIdx} className="h-9 bg-slate-100 rounded-xl w-full" />
+              ))}
+            </div>
+          ) : isUnavailableEmpty ? (
+            <div className="p-8 text-center space-y-2">
+              <p className="text-sm font-black text-slate-800">تعذر عرض قائمة الأرباح والخسائر لعدم توفر اتصال بالبيانات</p>
+              <p className="text-xs font-bold text-slate-500">تجنباً لعرض أصفار مضللة، اضغط "إعادة المحاولة" أو "مزامنة سحابية" لجلب البيانات الحية.</p>
+            </div>
+          ) : (
           <div className="overflow-x-auto p-2">
             <table className="w-full text-right border-collapse" id="pnl-main-table">
               <thead>
@@ -2197,22 +2213,22 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
                 {/* 1. REVENUE */}
                 <tr className="bg-slate-100 font-bold text-slate-900">
                   <td colSpan={3} className="py-2.5 px-4 text-xs font-black text-slate-800">
-                    1. الإيرادات والمبيعات المحققة
+                    {accountingBasis === 'accrual' ? '1. الإيرادات والمبيعات المحققة' : '1. المقبوضات والإيرادات النقدية'}
                   </td>
                 </tr>
                 <tr
-                  onClick={() => setDetailModal({ isOpen: true, key: 'income', label: 'إجمالي الإيرادات التشغيلية' })}
+                  onClick={() => setDetailModal({ isOpen: true, key: 'income', label: accountingBasis === 'accrual' ? 'إجمالي الإيرادات التشغيلية' : 'إجمالي المقبوضات التشغيلية النقدية' })}
                   className="hover:bg-blue-50/70 cursor-pointer transition-colors group"
                 >
                   <td className="py-2.5 px-4 font-bold text-slate-900 flex items-center justify-between">
-                    <span>إجمالي الإيرادات التشغيلية</span>
+                    <span>{accountingBasis === 'accrual' ? 'إجمالي الإيرادات التشغيلية' : 'إجمالي المقبوضات التشغيلية النقدية'}</span>
                     <span className="text-[11px] text-blue-600 opacity-0 group-hover:opacity-100 font-semibold transition-opacity">◀ تفاصيل الحركات</span>
                   </td>
                   <td className="py-2.5 px-4 text-left font-mono font-bold text-emerald-700"><span className="bidi-ltr">{fmtC(stats.income)}</span></td>
                   <td className="py-2.5 px-4 text-left font-mono text-slate-600"><span className="bidi-ltr">{stats.income > 0 ? '100.0%' : '—'}</span></td>
                 </tr>
                 <tr className="bg-slate-50 font-bold border-t border-slate-300">
-                  <td className="py-2.5 px-4 text-slate-800 font-black">إجمالي الإيرادات</td>
+                  <td className="py-2.5 px-4 text-slate-800 font-black">{accountingBasis === 'accrual' ? 'إجمالي الإيرادات' : 'إجمالي المقبوضات التشغيلية'}</td>
                   <td className="py-2.5 px-4 text-left font-mono font-black text-emerald-700"><span className="bidi-ltr">{fmtC(stats.income)}</span></td>
                   <td className="py-2.5 px-4 text-left font-mono font-bold text-slate-700"><span className="bidi-ltr">{stats.income > 0 ? '100.0%' : '—'}</span></td>
                 </tr>
@@ -2220,32 +2236,44 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
                 {/* 2. COGS */}
                 <tr className="bg-slate-100 font-bold text-slate-900">
                   <td colSpan={3} className="py-2.5 px-4 text-xs font-black text-slate-800">
-                    2. تكلفة البضاعة المباعة (COGS)
+                    {accountingBasis === 'accrual' ? '2. تكلفة البضاعة المباعة (COGS)' : '2. المشتريات وتكلفة المبيعات النقدية (الأساس النقدي)'}
                   </td>
                 </tr>
-                <tr>
-                  <td className="py-2.5 px-4 text-slate-700 pr-8">مخزون أول المدة</td>
-                  <td className="py-2.5 px-4 text-left font-mono font-bold text-amber-700">{fmtC(stats.op)}</td>
-                  <td className="py-2.5 px-4 text-left font-mono text-slate-500">{pct(stats.op, stats.income)}</td>
-                </tr>
+                {accountingBasis === 'accrual' && (
+                  <tr>
+                    <td className="py-2.5 px-4 text-slate-700 pr-8">مخزون أول المدة</td>
+                    <td className="py-2.5 px-4 text-left font-mono font-bold text-amber-700">{fmtC(stats.op)}</td>
+                    <td className="py-2.5 px-4 text-left font-mono text-slate-500">{pct(stats.op, stats.income)}</td>
+                  </tr>
+                )}
                 <tr
-                  onClick={() => setDetailModal({ isOpen: true, key: 'purchases', label: 'مشتريات الفترة' })}
+                  onClick={() => setDetailModal({ isOpen: true, key: 'purchases', label: accountingBasis === 'accrual' ? 'مشتريات الفترة' : 'المشتريات المسددة نقداً' })}
                   className="hover:bg-blue-50/70 cursor-pointer transition-colors group"
                 >
                   <td className="py-2.5 px-4 text-slate-900 font-bold pr-8 flex items-center justify-between">
-                    <span>(+) مشتريات الفترة</span>
+                    <span>{accountingBasis === 'accrual' ? '(+) مشتريات الفترة' : '(+) المشتريات المسددة نقداً'}</span>
                     <span className="text-[11px] text-blue-600 opacity-0 group-hover:opacity-100 font-semibold transition-opacity">◀ تفاصيل الفواتير</span>
                   </td>
                   <td className="py-2.5 px-4 text-left font-mono font-bold text-amber-700">{fmtC(stats.purchases)}</td>
                   <td className="py-2.5 px-4 text-left font-mono text-slate-500">{pct(stats.purchases, stats.income)}</td>
                 </tr>
-                <tr>
-                  <td className="py-2.5 px-4 text-slate-700 pr-8">(−) مخزون آخر المدة (الجرد الفعلي)</td>
-                  <td className="py-2.5 px-4 text-left font-mono font-bold text-emerald-700">({fmtC(stats.cl)})</td>
-                  <td className="py-2.5 px-4 text-left font-mono text-slate-500">{pct(stats.cl, stats.income)}</td>
-                </tr>
+                {accountingBasis === 'accrual' ? (
+                  <tr>
+                    <td className="py-2.5 px-4 text-slate-700 pr-8">(−) مخزون آخر المدة (الجرد الفعلي)</td>
+                    <td className="py-2.5 px-4 text-left font-mono font-bold text-emerald-700">({fmtC(stats.cl)})</td>
+                    <td className="py-2.5 px-4 text-left font-mono text-slate-500">{pct(stats.cl, stats.income)}</td>
+                  </tr>
+                ) : (
+                  <tr className="bg-teal-50/40 text-xs">
+                    <td colSpan={3} className="py-2 px-4 pr-8 text-teal-900 font-semibold">
+                      ملاحظة الأساس النقدي: يتم استبعاد تقييم مخزون أول وآخر المدة (بنود دفترية غير نقدية)، وتُحتسب المشتريات النقدية الفعلية فقط.
+                    </td>
+                  </tr>
+                )}
                 <tr className="bg-slate-50 font-bold border-t border-slate-300">
-                  <td className="py-2.5 px-4 text-slate-800 font-black">تكلفة البضاعة المباعة</td>
+                  <td className="py-2.5 px-4 text-slate-800 font-black">
+                    {accountingBasis === 'accrual' ? 'تكلفة البضاعة المباعة' : 'إجمالي تكلفة المشتريات النقدية'}
+                  </td>
                   <td className="py-2.5 px-4 text-left font-mono font-black text-amber-700">{fmtC(stats.cogs)}</td>
                   <td className="py-2.5 px-4 text-left font-mono font-bold text-slate-700">{pct(stats.cogs, stats.income)}</td>
                 </tr>
@@ -2262,7 +2290,7 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
                 {/* 3. OPEX */}
                 <tr className="bg-slate-100 font-bold text-slate-900">
                   <td colSpan={3} className="py-2.5 px-4 text-xs font-black text-slate-800">
-                    3. المصروفات التشغيلية والمستحقة
+                    {accountingBasis === 'accrual' ? '3. المصروفات التشغيلية والمستحقة' : '3. المصروفات التشغيلية النقدية'}
                   </td>
                 </tr>
                 {Object.entries(stats.byCat).sort((a, b) => Number(b[1]) - Number(a[1])).map(([cat, val]) => (
@@ -2280,8 +2308,8 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
                   </tr>
                 ))}
 
-                {/* Accruals */}
-                {stats.accrued > 0 && (
+                {/* Accruals (Accrual Basis only) */}
+                {accountingBasis === 'accrual' && stats.accrued > 0 && (
                   <>
                     <tr
                       onClick={() => setDetailModal({ isOpen: true, key: 'accrued', label: 'المصروفات المستحقة' })}
@@ -2328,25 +2356,49 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
                 )}
 
                 <tr
-                  onClick={() => setDetailModal({ isOpen: true, key: 'opex', label: 'إجمالي المصروفات التشغيلية' })}
+                  onClick={() => setDetailModal({ isOpen: true, key: 'opex', label: accountingBasis === 'accrual' ? 'إجمالي المصروفات التشغيلية' : 'إجمالي المصروفات التشغيلية النقدية' })}
                   className="bg-slate-50 font-bold border-t border-slate-300 hover:bg-slate-100 cursor-pointer"
                 >
-                  <td className="py-2.5 px-4 text-slate-800 font-black">إجمالي المصروفات التشغيلية والمستحقة</td>
+                  <td className="py-2.5 px-4 text-slate-800 font-black">
+                    {accountingBasis === 'accrual' ? 'إجمالي المصروفات التشغيلية والمستحقة' : 'إجمالي المصروفات التشغيلية النقدية'}
+                  </td>
                   <td className="py-2.5 px-4 text-left font-mono font-black text-rose-700">{fmtC(stats.opex + stats.accrued)}</td>
                   <td className="py-2.5 px-4 text-left font-mono font-bold text-slate-700">{pct(stats.opex + stats.accrued, stats.income)}</td>
                 </tr>
 
                 {/* NET PROFIT / LOSS ROW */}
                 <tr className="bg-slate-900 text-white font-black text-sm sm:text-base border-t-4 border-amber-400">
-                  <td className="py-4 px-4 font-black">صافي الربح / (الخسارة) النهائي المعتمد</td>
+                  <td className="py-4 px-4 font-black">
+                    {accountingBasis === 'accrual' ? 'صافي الربح / (الخسارة) النهائي المعتمد' : 'صافي الفائض / (العجز) النقدي للفترة'}
+                  </td>
                   <td className={`py-4 px-4 text-left font-mono font-black text-base sm:text-lg ${stats.net >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
                     {stats.net < 0 ? `(${fmtC(Math.abs(stats.net))})` : fmtC(stats.net)}
                   </td>
                   <td className="py-4 px-4 text-left font-mono font-black text-amber-300">{pct(stats.net, stats.income)}</td>
                 </tr>
+
+                {accountingBasis === 'cash' && (stats.excludedAccrualsTotal > 0 || stats.cashSettlements > 0) && (
+                  <tr className="bg-slate-50 text-xs text-slate-700 border-t border-slate-200">
+                    <td colSpan={3} className="py-2.5 px-4 font-bold">
+                      <span className="text-teal-800 font-black">إيضاح تسوية الأساس النقدي (خارج صافي النقدي): </span>
+                      {stats.excludedAccrualsTotal > 0 && (
+                        <span>
+                          مستحقات آجلة غير مسددة مستبعدة = <span className="font-mono bidi-ltr">{fmtC(stats.excludedAccrualsTotal)}</span>
+                        </span>
+                      )}
+                      {stats.excludedAccrualsTotal > 0 && stats.cashSettlements > 0 && ' · '}
+                      {stats.cashSettlements > 0 && (
+                        <span>
+                          مدفوعات سداد مستحقات سابقة (تخفيض التزامات وليست مصروفاً تشغيلياً) = <span className="font-mono bidi-ltr">{fmtC(stats.cashSettlements)}</span>
+                        </span>
+                      )}
+                    </td>
+                  </tr>
+                )}
               </tbody>
             </table>
           </div>
+          )}
         </div>
       )}
 
@@ -2363,7 +2415,7 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
                 <Wallet size={16} className="text-emerald-500" />
               </div>
               <div className="text-lg md:text-xl font-black font-mono text-emerald-600">
-                {fmtC(stats.income)}
+                {isLoadingLive ? 'جاري التحميل...' : isUnavailableEmpty ? 'غير متاح' : fmtC(stats.income)}
               </div>
               <div className="text-[10px] text-slate-400 mt-0.5">
                 الفترة: {MONTH_AR[selMonth]} {selYear}
@@ -2376,7 +2428,7 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
                 <CheckCircle2 size={16} className="text-blue-500" />
               </div>
               <div className="text-lg md:text-xl font-black font-mono text-slate-800">
-                {viewData.filter(r => r.Type === 'Income' && r.isExcluded === 0).length} حركة
+                {isLoadingLive ? 'جاري التحميل...' : isUnavailableEmpty ? 'غير متاح' : `${viewData.filter(r => r.Type === 'Income' && r.isExcluded === 0).length} حركة`}
               </div>
               <div className="text-[10px] text-slate-400 mt-0.5">
                 معتمدة في قائمة الأرباح والخسائر
@@ -2389,10 +2441,10 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
                 <TrendingUp size={16} className="text-indigo-500" />
               </div>
               <div className="text-lg md:text-xl font-black font-mono text-indigo-600">
-                {(() => {
+                {isLoadingLive ? 'جاري التحميل...' : isUnavailableEmpty ? 'غير متاح' : (() => {
                   const incRows = viewData.filter(r => r.Type === 'Income' && r.isExcluded === 0);
                   const count = incRows.length;
-                  return count > 0 ? fmtC(stats.income / count) : fmtC(0);
+                  return count > 0 ? fmtC(stats.income / count) : '—';
                 })()}
               </div>
               <div className="text-[10px] text-slate-400 mt-0.5">
@@ -2673,12 +2725,23 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
       {/* ========================================================================= */}
       {activeTab === 'inv' && (
         <div className="space-y-4">
+          {accountingBasis === 'cash' && (
+            <div className="p-4 bg-teal-50 border border-teal-300 rounded-2xl text-xs text-teal-950 font-bold flex flex-wrap items-center justify-between gap-2">
+              <span>
+                تنبيه الأساس النقدي (Cash Basis): تقييم مخزون أول وآخر المدة والمستحقات غير المدفوعة تُحفظ هنا للرجوع إليها عند التحويل إلى نظام الاستحقاق فقط، ولا تدخل ضمن حساب صافي الفائض النقدي الحالي.
+              </span>
+            </div>
+          )}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {/* Inventory Card */}
             <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
               <div className="flex items-center gap-2 border-b border-slate-100 pb-3 font-black text-slate-900">
                 <Boxes size={18} className="text-amber-500" />
-                <span>تقييم المخزون وحساب تكلفة المبيعات (COGS)</span>
+                <span>
+                  {accountingBasis === 'accrual'
+                    ? 'تقييم المخزون وحساب تكلفة المبيعات (COGS)'
+                    : 'بيانات المخزون (مستبعدة في الأساس النقدي)'}
+                </span>
               </div>
               <div className="space-y-3">
                 <div>
@@ -2711,7 +2774,15 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
                   />
                 </div>
                 <div className="p-3 bg-amber-50 rounded-xl text-xs text-amber-950 font-bold border border-amber-200">
-                  معادلة المخزون: تكلفة البضاعة المباعة = مخزون أول ({fmt(stats.op)}) + المشتريات ({fmt(stats.purchases)}) − مخزون آخر ({fmt(stats.cl)}) = <strong>{fmtC(stats.cogs)}</strong>
+                  {accountingBasis === 'accrual' ? (
+                    <>
+                      معادلة المخزون: تكلفة البضاعة المباعة = مخزون أول ({fmt(stats.op)}) + المشتريات ({fmt(stats.purchases)}) − مخزون آخر ({fmt(stats.cl)}) = <strong>{fmtC(stats.cogs)}</strong>
+                    </>
+                  ) : (
+                    <>
+                      وفق الأساس النقدي: يتم استبعاد فروق تقييم مخزون أول وآخر المدة (غير نقدية)، وتُحتسب المشتريات النقدية الفعلية فقط = <strong>{fmtC(stats.cogs)}</strong>
+                    </>
+                  )}
                 </div>
               </div>
             </div>
@@ -2720,7 +2791,11 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
             <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
               <div className="flex items-center gap-2 border-b border-slate-100 pb-3 font-black text-slate-900">
                 <Calculator size={18} className="text-rose-500" />
-                <span>ملخص المصروفات المستحقة (أساس الاستحقاق)</span>
+                <span>
+                  {accountingBasis === 'accrual'
+                    ? 'ملخص المصروفات المستحقة (أساس الاستحقاق)'
+                    : 'سجل الالتزامات والمستحقات (مستبعد في الأساس النقدي)'}
+                </span>
               </div>
               <div className="space-y-3">
                 <div className="flex justify-between items-center py-1.5 border-b border-slate-100 text-xs">
@@ -2736,11 +2811,19 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
                   <strong className="font-mono text-rose-600 font-black">{fmtC(stats.accO)}</strong>
                 </div>
                 <div className="flex justify-between items-center pt-2 text-sm">
-                  <span className="font-black text-slate-900">إجمالي الالتزامات المستحقة</span>
+                  <span className="font-black text-slate-900">
+                    {accountingBasis === 'accrual' ? 'إجمالي الالتزامات المستحقة المحتسبة' : 'إجمالي المستحقات المحتسبة بالأساس النقدي (صفر)'}
+                  </span>
                   <strong className="font-mono text-rose-700 font-black text-base">{fmtC(stats.accrued)}</strong>
                 </div>
-                <div className="p-3 bg-rose-50 rounded-xl text-xs text-rose-950 font-medium border border-rose-200">
-                  تُحمل على أرباح وخسائر الشهر فوراً لتحديد النتيجة الحقيقية للنشاط دون اشتراط السداد النقدي، وتوثق كالتزامات دائنة.
+                <div className={`p-3 rounded-xl text-xs font-medium border ${
+                  accountingBasis === 'accrual'
+                    ? 'bg-rose-50 text-rose-950 border-rose-200'
+                    : 'bg-teal-50 text-teal-950 border-teal-200'
+                }`}>
+                  {accountingBasis === 'accrual'
+                    ? 'تُحمل على أرباح وخسائر الشهر فوراً لتحديد النتيجة الحقيقية للنشاط دون اشتراط السداد النقدي، وتوثق كالتزامات دائنة.'
+                    : 'وفق الأساس النقدي المعتمد حالياً: لا تُحمّل هذه المستحقات غير المدفوعة على القائمة (تُسجّل فقط عند السداد الفعلي أو عند التبديل إلى طريقة الاستحقاق).'}
                 </div>
               </div>
             </div>
@@ -3701,27 +3784,35 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
                     </thead>
                     <tbody className="divide-y divide-slate-200">
                       <tr className="bg-slate-100 font-black">
-                        <td className="py-2 px-3">1. إجمالي الإيرادات التشغيلية</td>
+                        <td className="py-2 px-3">
+                          {accountingBasis === 'accrual' ? '1. إجمالي الإيرادات التشغيلية' : '1. إجمالي المقبوضات التشغيلية النقدية'}
+                        </td>
                         <td className="py-2 px-3 text-left font-mono"><span className="bidi-ltr">{fmtC(stats.income)}</span></td>
                         <td className="py-2 px-3 text-left font-mono"><span className="bidi-ltr">{stats.income > 0 ? '100.0%' : '—'}</span></td>
                       </tr>
+                      {accountingBasis === 'accrual' && (
+                        <tr>
+                          <td className="py-2 px-3">مخزون أول المدة</td>
+                          <td className="py-2 px-3 text-left font-mono"><span className="bidi-ltr">{fmtC(stats.op)}</span></td>
+                          <td className="py-2 px-3 text-left font-mono"><span className="bidi-ltr">{pct(stats.op, stats.income)}</span></td>
+                        </tr>
+                      )}
                       <tr>
-                        <td className="py-2 px-3">مخزون أول المدة</td>
-                        <td className="py-2 px-3 text-left font-mono"><span className="bidi-ltr">{fmtC(stats.op)}</span></td>
-                        <td className="py-2 px-3 text-left font-mono"><span className="bidi-ltr">{pct(stats.op, stats.income)}</span></td>
-                      </tr>
-                      <tr>
-                        <td className="py-2 px-3">(+) مشتريات الفترة</td>
+                        <td className="py-2 px-3">{accountingBasis === 'accrual' ? '(+) مشتريات الفترة' : '(+) المشتريات المسددة نقداً'}</td>
                         <td className="py-2 px-3 text-left font-mono"><span className="bidi-ltr">{fmtC(stats.purchases)}</span></td>
                         <td className="py-2 px-3 text-left font-mono"><span className="bidi-ltr">{pct(stats.purchases, stats.income)}</span></td>
                       </tr>
-                      <tr>
-                        <td className="py-2 px-3">(−) مخزون آخر المدة</td>
-                        <td className="py-2 px-3 text-left font-mono"><span className="bidi-ltr">({fmtC(stats.cl)})</span></td>
-                        <td className="py-2 px-3 text-left font-mono"><span className="bidi-ltr">{pct(stats.cl, stats.income)}</span></td>
-                      </tr>
+                      {accountingBasis === 'accrual' && (
+                        <tr>
+                          <td className="py-2 px-3">(−) مخزون آخر المدة</td>
+                          <td className="py-2 px-3 text-left font-mono"><span className="bidi-ltr">({fmtC(stats.cl)})</span></td>
+                          <td className="py-2 px-3 text-left font-mono"><span className="bidi-ltr">{pct(stats.cl, stats.income)}</span></td>
+                        </tr>
+                      )}
                       <tr className="bg-slate-50 font-bold">
-                        <td className="py-2 px-3">تكلفة البضاعة المباعة (COGS)</td>
+                        <td className="py-2 px-3">
+                          {accountingBasis === 'accrual' ? 'تكلفة البضاعة المباعة (COGS)' : 'إجمالي تكلفة المشتريات النقدية'}
+                        </td>
                         <td className="py-2 px-3 text-left font-mono"><span className="bidi-ltr">{fmtC(stats.cogs)}</span></td>
                         <td className="py-2 px-3 text-left font-mono"><span className="bidi-ltr">{pct(stats.cogs, stats.income)}</span></td>
                       </tr>
@@ -3737,7 +3828,7 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
                           <td className="py-1.5 px-3 text-left font-mono"><span className="bidi-ltr">{pct(Number(val), stats.income)}</span></td>
                         </tr>
                       ))}
-                      {stats.accrued > 0 && (
+                      {accountingBasis === 'accrual' && stats.accrued > 0 && (
                         <tr>
                           <td className="py-2 px-3 pr-6 font-bold">المصروفات المستحقة (أساس الاستحقاق)</td>
                           <td className="py-2 px-3 text-left font-mono"><span className="bidi-ltr">{fmtC(stats.accrued)}</span></td>
@@ -3745,7 +3836,9 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
                         </tr>
                       )}
                       <tr className="bg-slate-900 text-white font-black">
-                        <td className="py-3 px-3">صافي الربح / (الخسارة) النهائي</td>
+                        <td className="py-3 px-3">
+                          {accountingBasis === 'accrual' ? 'صافي الربح / (الخسارة) النهائي' : 'صافي الفائض / (العجز) النقدي'}
+                        </td>
                         <td className="py-3 px-3 text-left font-mono">
                           <span className="bidi-ltr">{stats.net < 0 ? `(${fmtC(Math.abs(stats.net))})` : fmtC(stats.net)}</span>
                         </td>

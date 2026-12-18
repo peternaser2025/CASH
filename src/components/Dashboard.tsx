@@ -193,9 +193,9 @@ export default function Dashboard({ balances, loading, loadError = null, sourceL
           </div>
           <div className="text-left space-y-1 text-xs border border-slate-300 p-2.5 rounded-xl bg-slate-50 font-mono">
             <div><span className="font-bold text-slate-500">التاريخ: </span><span className="font-black text-slate-900 bidi-ltr">{formatKuwaitDateLabel()}</span></div>
-            <div><span className="font-bold text-slate-500">السيولة الإيجابية: </span><span className="font-black text-emerald-700 bidi-ltr">{formatKWD(totalPositiveLiquidityKWD)} د.ك</span></div>
-            <div><span className="font-bold text-slate-500">صافي المركز: </span><span className="font-black text-slate-900 bidi-ltr">{formatKWD(totalBalance)} د.ك</span></div>
-            <div><span className="font-bold text-slate-500">عدد العهد: </span><span className="font-black text-slate-900 bidi-ltr">{employeeCustodies.length} مسؤول</span></div>
+            <div><span className="font-bold text-slate-500">السيولة الإيجابية: </span><span className="font-black text-emerald-700 bidi-ltr">{loading ? 'جاري التحميل...' : balances.length === 0 ? 'غير متاح' : `${formatKWD(totalPositiveLiquidityKWD)} د.ك`}</span></div>
+            <div><span className="font-bold text-slate-500">صافي المركز: </span><span className="font-black text-slate-900 bidi-ltr">{loading ? 'جاري التحميل...' : balances.length === 0 ? 'غير متاح' : `${formatKWD(totalBalance)} د.ك`}</span></div>
+            <div><span className="font-bold text-slate-500">عدد العهد: </span><span className="font-black text-slate-900 bidi-ltr">{loading ? 'جاري التحميل...' : balances.length === 0 ? 'غير متاح' : `${employeeCustodies.length} مسؤول`}</span></div>
           </div>
         </div>
       </div>

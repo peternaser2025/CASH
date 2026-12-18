@@ -698,7 +698,11 @@ export default function CashierDailyClosingJournal({
             </div>
 
             <div className="flex items-center gap-2">
-              {totals.discrepancy === 0 ? (
+              {loading && transactions.length === 0 ? (
+                <span className="px-3 py-1.5 bg-slate-100 text-slate-600 rounded-lg font-black flex items-center gap-1.5">
+                  <span>جاري التحميل...</span>
+                </span>
+              ) : totals.discrepancy === 0 ? (
                 <span className="px-3 py-1.5 bg-emerald-100 text-emerald-800 rounded-lg font-black flex items-center gap-1.5">
                   <CheckCircle2 size={15} />
                   <span>الصندوق مطابق 100% (بدون عجز أو زيادة)</span>
@@ -839,14 +843,25 @@ export default function CashierDailyClosingJournal({
             extraMeta={[
               { label: 'تاريخ اليومية', value: selectedDate },
               { label: 'الصندوق / الكاشير', value: selectedEmployeeFilter === 'all' ? 'الخزينة المجمعة' : selectedEmployeeFilter },
-              { label: 'رصيد أول الصندوق', value: `${formatKWD(totals.openingBalance)} د.ك` },
-              { label: 'الرصيد المتبقي بالصندوق', value: `${formatKWD(totals.closingBalance)} د.ك` }
+              { label: 'رصيد أول الصندوق', value: loading && transactions.length === 0 ? 'جاري التحميل...' : `${formatKWD(totals.openingBalance)} د.ك` },
+              { label: 'الرصيد المتبقي بالصندوق', value: loading && transactions.length === 0 ? 'جاري التحميل...' : `${formatKWD(totals.closingBalance)} د.ك` }
             ]}
           />
         </div>
 
         {/* 4 Summary Cards (زي نظام الكاشير) */}
         <div className="p-4 sm:p-6 bg-slate-50/70 border-b border-slate-200">
+          {loading && transactions.length === 0 ? (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              {Array.from({ length: 4 }).map((_, idx) => (
+                <div key={idx} className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs space-y-2 animate-pulse">
+                  <div className="h-3 bg-slate-100 rounded w-32"></div>
+                  <div className="h-7 bg-slate-200 rounded-xl w-36"></div>
+                  <div className="h-3 bg-slate-100 rounded w-28"></div>
+                </div>
+              ))}
+            </div>
+          ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             {/* 1. Opening Cash */}
             <div className="bg-white p-4 rounded-2xl border-2 border-slate-300 shadow-xs min-w-0">
@@ -908,6 +923,7 @@ export default function CashierDailyClosingJournal({
               </p>
             </div>
           </div>
+          )}
         </div>
 
         {/* CORE DUAL TABLE: 

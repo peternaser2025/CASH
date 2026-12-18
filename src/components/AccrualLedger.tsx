@@ -63,6 +63,11 @@ import {
   dedupeStringList
 } from '../utils/kuwaitTime';
 import { toFils, toKWD } from '../utils/money';
+import {
+  PayablesStatusFilter,
+  filterPayableByStatus,
+  computePayablesTotals
+} from '../utils/payablesMath';
 import { exportReportToExcel } from '../utils/excelExport';
 import VoucherModal, { VoucherData } from './VoucherModal';
 
@@ -102,7 +107,7 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
   const [selectedBranch, setSelectedBranch] = useState<string>('All');
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
   const [selectedEmployeeFilter, setSelectedEmployeeFilter] = useState<string>('All');
-  const [statusFilter, setStatusFilter] = useState<'All' | 'Due' | 'PartiallyPaid' | 'Paid'>('Due');
+  const [statusFilter, setStatusFilter] = useState<PayablesStatusFilter>('Outstanding');
   const [searchQuery, setSearchQuery] = useState<string>('');
   
   // Advanced Sort Options
@@ -574,7 +579,7 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
   const filteredItems = useMemo(() => {
     let result = items.filter(item => {
       if (selectedCategory !== 'All' && !item.category.includes(selectedCategory)) return false;
-      if (statusFilter !== 'All' && item.status !== statusFilter) return false;
+      if (!filterPayableByStatus(item.status, item.remainingAmount, statusFilter)) return false;
 
       if (selectedEmployeeFilter !== 'All') {
         const selEmp = selectedEmployeeFilter.trim().toLowerCase();
@@ -623,20 +628,29 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
     return { rows: dueRows, count: dueRows.length, totalKWD: toKWD(totalFils) };
   }, [filteredItems]);
 
-  // Calculate KPI totals in integer Fils directly from filteredItems so KPIs, Table, and Excel always agree 100%
-  const { totalAccruedLiabilities, totalPaidLiabilities, totalRemainingLiabilities, dueItemsCount } = useMemo(() => {
-    const totalFils = filteredItems.reduce((sum, item) => sum + toFils(item.amount), 0);
-    const paidFils = filteredItems.reduce((sum, item) => sum + toFils(item.paidAmount), 0);
-    const remainingFils = filteredItems.reduce((sum, item) => sum + toFils(item.remainingAmount), 0);
-    const dueCount = filteredItems.filter(i => toFils(i.remainingAmount) > 0 && i.status !== 'Paid').length;
+  // True headline KPI totals ALWAYS compute across ALL obligations (including Due + PartiallyPaid)
+  // and NEVER shrink silently when statusFilter changes; filter-scoped metrics are tracked separately.
+  const { trueTotals, filteredTotals } = useMemo(
+    () => computePayablesTotals(items, filteredItems),
+    [items, filteredItems]
+  );
 
-    return {
-      totalAccruedLiabilities: toKWD(totalFils),
-      totalPaidLiabilities: toKWD(paidFils),
-      totalRemainingLiabilities: toKWD(remainingFils),
-      dueItemsCount: dueCount
-    };
-  }, [filteredItems]);
+  const statusFilterLabel = useMemo(() => {
+    switch (statusFilter) {
+      case 'Outstanding':
+        return 'القائمة المستحقة (غير مسدد + مسدد جزئياً)';
+      case 'Due':
+        return 'غير مسددة فقط';
+      case 'PartiallyPaid':
+        return 'مسددة جزئياً فقط';
+      case 'Paid':
+        return 'مسددة بالكامل فقط';
+      default:
+        return 'كافة الحالات';
+    }
+  }, [statusFilter]);
+
+  const hasFilterNarrowing = items.length !== filteredItems.length;
 
   const [timelineTab, setTimelineTab] = useState<'chart' | 'timeline' | 'vendors'>('chart');
 
@@ -791,36 +805,37 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
       fileName,
       sheetName: 'دفتر المستحقات التفصيلي',
       reportTitle: 'دفتر المشتريات الآجلة والالتزامات المستحقة التفصيلي',
-      subtitle: `الفرع: ${selectedBranch} | الحالة: ${statusFilter} | تاريخ التصدير: ${formatKuwaitDateTime(new Date())}`,
+      subtitle: `الفرع: ${selectedBranch} | فلتر الجدول: ${statusFilterLabel} | تاريخ التصدير: ${formatKuwaitDateTime(new Date())}`,
       summaryCards: [
-        { label: 'إجمالي المستحقات المسجلة', value: totalAccruedLiabilities },
-        { label: 'إجمالي المسدد بالفعل', value: totalPaidLiabilities },
-        { label: 'الرصيد المتبقي المستحق', value: totalRemainingLiabilities },
-        { label: 'عدد الفواتير المعلقة', value: `${dueItemsCount} فاتورة` },
+        { label: 'إجمالي المتبقي المستحق الحقيقي (غير مسدد + مسدد جزئياً)', value: trueTotals.totalRemaining },
+        { label: 'إجمالي المستحقات المسجلة (كافة الحالات)', value: trueTotals.totalAccrued },
+        { label: 'إجمالي المسدد بالفعل (كافة الحالات)', value: trueTotals.totalPaid },
+        { label: 'عدد الالتزامات القائمة (غير مسدد + مسدد جزئياً)', value: `${trueTotals.outstandingCount} التزام (${trueTotals.unpaidCount} غير مسدد + ${trueTotals.partiallyPaidCount} جزئي)` },
+        { label: `المتبقي ضمن الفلتر المعروض (${filteredItems.length} صف)`, value: filteredTotals.totalRemaining },
       ],
       headers,
       rows,
       totalsRow: [
-        'المجموع الإجمالي',
+        `المجموع الإجمالي للصفوف المعروضة (${filteredItems.length})`,
         '-',
         '-',
         '-',
         '-',
-        totalAccruedLiabilities,
-        totalPaidLiabilities,
-        totalRemainingLiabilities,
+        filteredTotals.totalAccrued,
+        filteredTotals.totalPaid,
+        filteredTotals.totalRemaining,
         '-'
       ],
       sections: [
         {
-          title: 'جدول ملخص المشتريات والالتزامات حسب المورد والجهة الدائنة',
+          title: 'جدول ملخص المشتريات والالتزامات حسب المورد والجهة الدائنة (حسب الفلتر المعروض)',
           headers: ['اسم المورد / الشركة', 'عدد الفواتير', 'إجمالي مشتريات المورد (د.ك)', 'المتبقي المستحق للمورد (د.ك)', 'موقف السداد'],
           rows: vendorRows,
           totalsRow: [
-            'المجموع الكلي للموردين',
+            'المجموع الكلي للموردين (ضمن الفلتر)',
             filteredItems.length,
-            totalAccruedLiabilities,
-            totalRemainingLiabilities,
+            filteredTotals.totalAccrued,
+            filteredTotals.totalRemaining,
             '-'
           ]
         }
@@ -962,42 +977,51 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
                   تذكير عاجل بالمستحقات المالية والديون القائمة
                 </h3>
                 <span className={`px-2.5 py-0.5 rounded-full font-bold text-[10px] border flex items-center gap-1 ${
-                  dataMeta?.source === 'google_sheets' || dataMeta?.source === 'express_server'
+                  loading
+                    ? 'bg-slate-100 text-slate-700 border-slate-300'
+                    : dataMeta?.source === 'google_sheets' || dataMeta?.source === 'express_server'
                     ? 'bg-emerald-100 text-emerald-800 border-emerald-200'
                     : dataMeta?.source === 'unavailable'
                     ? 'bg-rose-100 text-rose-800 border-rose-200'
                     : 'bg-amber-100 text-amber-800 border-amber-200'
                 }`}>
-                  <CheckCircle2 size={12} /> {dataMeta?.sourceLabelAr || 'وضع المزامنة'}
+                  <CheckCircle2 size={12} /> {loading ? 'جاري المزامنة...' : (dataMeta?.sourceLabelAr || 'وضع المزامنة')}
                 </span>
               </div>
               <p className="text-xs font-bold text-slate-600 leading-relaxed">
-                {loading
-                  ? 'جاري تدقيق الفواتير والمستحقات القائمة...'
-                  : (
-                    <>
-                      يوجد حالياً <strong className="text-amber-800 font-black bidi-ltr" dir="ltr">{dueItemsCount}</strong> فاتورة والتزام آجل قائم بقيمة متبقية{' '}
-                      <strong className="text-rose-700 font-mono font-black bidi-ltr" dir="ltr">{formatKWD(totalRemainingLiabilities)} د.ك</strong>. يتطلب متابعتها وتسديدها في مواعيدها.
-                    </>
-                  )}
+                {loading ? (
+                  'جاري تحميل وتدقيق الفواتير والمستحقات القائمة من المصدر...'
+                ) : dataMeta?.source === 'unavailable' && items.length === 0 ? (
+                  'تعذر جلب الالتزامات المستحقة من المصدر — يرجى الضغط على إعادة المحاولة أعلاه.'
+                ) : (
+                  <>
+                    يوجد حالياً <strong className="text-amber-800 font-black bidi-ltr" dir="ltr">{trueTotals.outstandingCount}</strong> التزاماً قائماً (
+                    <span className="bidi-ltr" dir="ltr">{trueTotals.unpaidCount}</span> غير مسدد بقيمة{' '}
+                    <span className="font-mono bidi-ltr" dir="ltr">{formatKWD(trueTotals.unpaidRemaining)}</span> +{' '}
+                    <span className="bidi-ltr" dir="ltr">{trueTotals.partiallyPaidCount}</span> مسدد جزئياً متبقٍ{' '}
+                    <span className="font-mono bidi-ltr" dir="ltr">{formatKWD(trueTotals.partialRemaining)}</span>) بإجمالي متبقٍ{' '}
+                    <strong className="text-rose-700 font-mono font-black bidi-ltr" dir="ltr">{formatKWD(trueTotals.totalRemaining)} د.ك</strong>.
+                  </>
+                )}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
             <button
-              onClick={() => setStatusFilter('Due')}
-              className="px-4 min-h-[40px] bg-amber-600 hover:bg-amber-700 text-white rounded-xl font-black text-xs transition-all shadow-md active:scale-95 cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
+              onClick={() => setStatusFilter('Outstanding')}
+              disabled={isDataUnavailable}
+              className="px-4 min-h-[40px] bg-amber-600 hover:bg-amber-700 disabled:opacity-40 disabled:pointer-events-none text-white rounded-xl font-black text-xs transition-all shadow-md active:scale-95 cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
             >
               <Filter size={14} />
-              <span>عرض المستحقات القائمة فقط</span>
+              <span>عرض كافة المستحقات القائمة (غير مسدد + جزئي)</span>
             </button>
           </div>
         </div>
       </div>
 
-      {/* KPI Stats Banner */}
-      {loading && items.length === 0 ? (
+      {/* KPI Stats Banner (Always reflects TRUE Portfolio Totals; never drops to 0 on statusFilter or loading) */}
+      {loading ? (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           {[0, 1, 2, 3].map(idx => (
             <div key={idx} className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-3 animate-pulse">
@@ -1007,65 +1031,106 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
             </div>
           ))}
         </div>
+      ) : dataMeta?.source === 'unavailable' && items.length === 0 ? (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          {[
+            'إجمالي المستحقات المسجلة',
+            'إجمالي المسدد بالفعل',
+            'إجمالي المتبقي المستحق القائم',
+            'الالتزامات القائمة (غير مسدد + جزئي)'
+          ].map((lbl, idx) => (
+            <div key={idx} className="bg-white border border-rose-200 rounded-2xl p-5 shadow-sm space-y-2 min-w-0">
+              <span className="text-xs font-bold text-rose-700 block">{lbl}</span>
+              <div className="text-[clamp(1.25rem,2vw,1.6rem)] font-extrabold font-mono text-slate-400 bidi-ltr" dir="ltr">—</div>
+              <p className="text-[11px] font-bold text-rose-600">غير متاح — تعذر الاتصال بالمصدر</p>
+            </div>
+          ))}
+        </div>
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-2 min-w-0">
             <div className="flex justify-between items-center gap-2">
-              <span className="text-xs font-bold text-slate-500">إجمالي المستحقات المسجلة</span>
+              <span className="text-xs font-bold text-slate-600">إجمالي المستحقات المسجلة (كافة الحالات)</span>
               <div className="p-2 bg-amber-50 text-amber-600 rounded-lg border border-amber-100 shrink-0">
                 <ShieldAlert size={16} />
               </div>
             </div>
             <div>
               <div className="text-[clamp(1.25rem,2vw,1.6rem)] font-extrabold font-mono text-slate-900 bidi-ltr" dir="ltr">
-                {formatKWD(totalAccruedLiabilities)} <span className="text-xs text-slate-400 font-sans">د.ك</span>
+                {formatKWD(trueTotals.totalAccrued)} <span className="text-xs text-slate-400 font-sans">د.ك</span>
               </div>
-              <p className="text-[11px] font-medium text-slate-400 mt-0.5">كافة الفواتير والمستحقات الآجلة</p>
+              <p className="text-[11px] font-medium text-slate-500 mt-0.5">
+                إجمالي <span className="font-mono font-bold bidi-ltr">{trueTotals.totalCount}</span> التزام مسجل ضمن الفترة
+              </p>
+              {hasFilterNarrowing && (
+                <p className="text-[10px] font-bold text-amber-800 bg-amber-50 px-2 py-0.5 rounded border border-amber-200 mt-1 w-fit">
+                  ضمن الفلتر المعروض فقط ({filteredTotals.rowCount} صف): <span className="font-mono bidi-ltr">{formatKWD(filteredTotals.totalAccrued)} د.ك</span>
+                </p>
+              )}
             </div>
           </div>
 
           <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-2 min-w-0">
             <div className="flex justify-between items-center gap-2">
-              <span className="text-xs font-bold text-slate-500">إجمالي المسدد بالفعل</span>
+              <span className="text-xs font-bold text-slate-600">إجمالي المسدد بالفعل (كافة الحالات)</span>
               <div className="p-2 bg-emerald-50 text-emerald-600 rounded-lg border border-emerald-100 shrink-0">
                 <CheckCircle2 size={16} />
               </div>
             </div>
             <div>
               <div className="text-[clamp(1.25rem,2vw,1.6rem)] font-extrabold font-mono text-emerald-600 bidi-ltr" dir="ltr">
-                {formatKWD(totalPaidLiabilities)} <span className="text-xs text-emerald-500/70 font-sans">د.ك</span>
+                {formatKWD(trueTotals.totalPaid)} <span className="text-xs text-emerald-500/70 font-sans">د.ك</span>
               </div>
-              <p className="text-[11px] font-medium text-slate-400 mt-0.5">دفوعات التسديد المسجلة بالصندوق</p>
+              <p className="text-[11px] font-medium text-slate-500 mt-0.5">
+                <span className="font-mono font-bold bidi-ltr">{trueTotals.paidCount}</span> مكتمل السداد • <span className="font-mono font-bold bidi-ltr">{trueTotals.partiallyPaidCount}</span> مسدد جزئياً
+              </p>
+              {hasFilterNarrowing && (
+                <p className="text-[10px] font-bold text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200 mt-1 w-fit">
+                  المسدد ضمن الفلتر المعروض: <span className="font-mono bidi-ltr">{formatKWD(filteredTotals.totalPaid)} د.ك</span>
+                </p>
+              )}
             </div>
           </div>
 
-          <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-2 min-w-0">
+          <div className="bg-white border-2 border-rose-200 rounded-2xl p-5 shadow-sm space-y-2 min-w-0">
             <div className="flex justify-between items-center gap-2">
-              <span className="text-xs font-bold text-slate-500">الرصيد المتبقي المستحق</span>
+              <span className="text-xs font-black text-rose-900">إجمالي المتبقي المستحق القائم</span>
               <div className="p-2 bg-rose-50 text-rose-600 rounded-lg border border-rose-100 shrink-0">
                 <Wallet size={16} />
               </div>
             </div>
             <div>
               <div className="text-[clamp(1.25rem,2vw,1.6rem)] font-extrabold font-mono text-rose-600 bidi-ltr" dir="ltr">
-                {formatKWD(totalRemainingLiabilities)} <span className="text-xs text-rose-400 font-sans">د.ك</span>
+                {formatKWD(trueTotals.totalRemaining)} <span className="text-xs text-rose-400 font-sans">د.ك</span>
               </div>
-              <p className="text-[11px] font-medium text-slate-400 mt-0.5">المبلغ القائم والمطلوب سداده</p>
+              <p className="text-[11px] font-bold text-slate-600 mt-0.5">
+                غير مسدد: <span className="font-mono text-amber-800 bidi-ltr">{formatKWD(trueTotals.unpaidRemaining)}</span> + مسدد جزئياً: <span className="font-mono text-blue-700 bidi-ltr">{formatKWD(trueTotals.partialRemaining)} د.ك</span>
+              </p>
+              {hasFilterNarrowing && (
+                <p className="text-[10px] font-bold text-rose-800 bg-rose-50 px-2 py-0.5 rounded border border-rose-200 mt-1 w-fit">
+                  ضمن الفلتر المعروض ({statusFilterLabel}): <span className="font-mono bidi-ltr">{formatKWD(filteredTotals.totalRemaining)} د.ك</span>
+                </p>
+              )}
             </div>
           </div>
 
           <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-2 min-w-0">
             <div className="flex justify-between items-center gap-2">
-              <span className="text-xs font-bold text-slate-500">الفواتير القائمة المعلقة</span>
+              <span className="text-xs font-bold text-slate-600">الالتزامات القائمة (غير مسدد + جزئي)</span>
               <div className="p-2 bg-slate-100 text-slate-700 rounded-lg border border-slate-200 shrink-0">
                 <Clock size={16} />
               </div>
             </div>
             <div>
               <div className="text-[clamp(1.25rem,2vw,1.6rem)] font-extrabold font-mono text-slate-900 bidi-ltr" dir="ltr">
-                {dueItemsCount} <span className="text-xs text-slate-400 font-sans">فاتورة</span>
+                {trueTotals.outstandingCount} <span className="text-xs text-slate-400 font-sans">التزام</span>
               </div>
-              <p className="text-[11px] font-medium text-slate-400 mt-0.5">تحتاج متابعة وتسديد</p>
+              <p className="text-[11px] font-bold text-slate-600 mt-0.5">
+                <span className="font-mono text-amber-800 bidi-ltr">{trueTotals.unpaidCount}</span> غير مسدد • <span className="font-mono text-blue-700 bidi-ltr">{trueTotals.partiallyPaidCount}</span> مسدد جزئياً
+              </p>
+              <p className="text-[10px] font-bold text-slate-500 mt-1">
+                المعروض بالجدول ({statusFilterLabel}): <span className="font-mono text-slate-900 bidi-ltr">{filteredItems.length}</span> صف
+              </p>
             </div>
           </div>
         </div>
@@ -1116,7 +1181,7 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
               }`}
             >
               <CalendarClock size={15} />
-              <span>الجدول الزمني التفصيلي ({cashPlanningData.sortedDueItems.length})</span>
+              <span>الجدول الزمني التفصيلي ({isDataUnavailable ? '...' : cashPlanningData.sortedDueItems.length})</span>
             </button>
 
             <button
@@ -1128,49 +1193,64 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
               }`}
             >
               <User size={15} />
-              <span>حسب الموردين والجهات ({cashPlanningData.topVendorsDue.length})</span>
+              <span>حسب الموردين والجهات ({isDataUnavailable ? '...' : cashPlanningData.topVendorsDue.length})</span>
             </button>
           </div>
         </div>
 
         {/* Quick Summary Highlights for Cash Planning */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-          <div className="p-4 bg-amber-50/70 border border-amber-200/80 rounded-2xl flex items-center justify-between gap-2 min-w-0">
-            <div className="space-y-1 min-w-0">
-              <span className="text-[11px] font-extrabold text-amber-900">مستحقات الشهر الجاري:</span>
-              <p className="text-xl font-black font-mono text-amber-950 bidi-ltr" dir="ltr">
-                {formatKWD(cashPlanningData.currentMonthTotalDue)} <span className="text-xs font-sans">د.ك</span>
-              </p>
-            </div>
-            <div className="p-2.5 bg-amber-500 text-white rounded-xl shadow-sm shrink-0">
-              <Calendar size={18} />
-            </div>
+        {loading ? (
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            {[0, 1, 2].map(idx => (
+              <div key={idx} className="p-4 bg-slate-50 border border-slate-200 rounded-2xl animate-pulse space-y-2">
+                <div className="h-3 w-1/2 bg-slate-200 rounded" />
+                <div className="h-6 w-2/3 bg-slate-300 rounded" />
+              </div>
+            ))}
           </div>
+        ) : dataMeta?.source === 'unavailable' && items.length === 0 ? (
+          <div className="p-4 bg-rose-50 border border-rose-200 rounded-2xl text-xs font-bold text-rose-700 text-center">
+            تعذر عرض تخطيط السيولة الأسبوعي لأن تحميل البيانات من المصدر غير متاح حالياً.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div className="p-4 bg-amber-50/70 border border-amber-200/80 rounded-2xl flex items-center justify-between gap-2 min-w-0">
+              <div className="space-y-1 min-w-0">
+                <span className="text-[11px] font-extrabold text-amber-900">مستحقات الشهر الجاري:</span>
+                <p className="text-xl font-black font-mono text-amber-950 bidi-ltr" dir="ltr">
+                  {formatKWD(cashPlanningData.currentMonthTotalDue)} <span className="text-xs font-sans">د.ك</span>
+                </p>
+              </div>
+              <div className="p-2.5 bg-amber-500 text-white rounded-xl shadow-sm shrink-0">
+                <Calendar size={18} />
+              </div>
+            </div>
 
-          <div className="p-4 bg-rose-50/70 border border-rose-200/80 rounded-2xl flex items-center justify-between gap-2 min-w-0">
-            <div className="space-y-1 min-w-0">
-              <span className="text-[11px] font-extrabold text-rose-900">مستحقة الخصم (خلال 7 أيام):</span>
-              <p className="text-xl font-black font-mono text-rose-950 bidi-ltr" dir="ltr">
-                {formatKWD(cashPlanningData.next7DaysTotalDue)} <span className="text-xs font-sans">د.ك</span>
-              </p>
+            <div className="p-4 bg-rose-50/70 border border-rose-200/80 rounded-2xl flex items-center justify-between gap-2 min-w-0">
+              <div className="space-y-1 min-w-0">
+                <span className="text-[11px] font-extrabold text-rose-900">مستحقة الخصم (خلال 7 أيام):</span>
+                <p className="text-xl font-black font-mono text-rose-950 bidi-ltr" dir="ltr">
+                  {formatKWD(cashPlanningData.next7DaysTotalDue)} <span className="text-xs font-sans">د.ك</span>
+                </p>
+              </div>
+              <div className="p-2.5 bg-rose-600 text-white rounded-xl shadow-sm shrink-0">
+                <Clock size={18} />
+              </div>
             </div>
-            <div className="p-2.5 bg-rose-600 text-white rounded-xl shadow-sm shrink-0">
-              <Clock size={18} />
-            </div>
-          </div>
 
-          <div className="p-4 bg-slate-900 text-white border border-slate-800 rounded-2xl flex items-center justify-between gap-2 min-w-0">
-            <div className="space-y-1 min-w-0">
-              <span className="text-[11px] font-extrabold text-slate-300">مستحقات متأخرة واجبة السداد:</span>
-              <p className="text-xl font-black font-mono text-emerald-400 bidi-ltr" dir="ltr">
-                {formatKWD(cashPlanningData.overdueTotalDue)} <span className="text-xs font-sans text-slate-300">د.ك</span>
-              </p>
-            </div>
-            <div className="p-2.5 bg-emerald-500 text-slate-950 rounded-xl shadow-sm shrink-0">
-              <ShieldAlert size={18} />
+            <div className="p-4 bg-slate-900 text-white border border-slate-800 rounded-2xl flex items-center justify-between gap-2 min-w-0">
+              <div className="space-y-1 min-w-0">
+                <span className="text-[11px] font-extrabold text-slate-300">مستحقات متأخرة واجبة السداد:</span>
+                <p className="text-xl font-black font-mono text-emerald-400 bidi-ltr" dir="ltr">
+                  {formatKWD(cashPlanningData.overdueTotalDue)} <span className="text-xs font-sans text-slate-300">د.ك</span>
+                </p>
+              </div>
+              <div className="p-2.5 bg-emerald-500 text-slate-950 rounded-xl shadow-sm shrink-0">
+                <ShieldAlert size={18} />
+              </div>
             </div>
           </div>
-        </div>
+        )}
 
         {/* TAB 1: Weekly Distribution Chart View */}
         {timelineTab === 'chart' && (
@@ -1181,7 +1261,7 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
                 توزيع الالتزامات المالية المستحقة على أسابيع الشهر الجاري
               </h4>
               <span className="text-[10px] text-slate-500 font-bold bg-slate-100 px-2.5 py-1 rounded-full">
-                إجمالي التزامات الشهر: {formatKWD(cashPlanningData.currentMonthTotalDue)} د.ك
+                {loading ? 'جاري التحميل...' : dataMeta?.source === 'unavailable' && items.length === 0 ? 'غير متاح' : `إجمالي التزامات الشهر: ${formatKWD(cashPlanningData.currentMonthTotalDue)} د.ك`}
               </span>
             </div>
 
@@ -1350,7 +1430,15 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
 
           <div className="flex items-center gap-2 flex-wrap">
             <span className="px-3 py-1 bg-slate-100 text-slate-700 rounded-full font-bold text-xs border border-slate-200">
-              نتائج البحث: <strong className="text-amber-700 font-mono font-black">{filteredItems.length}</strong> من أصل <span className="font-mono">{items.length}</span>
+              {loading ? (
+                'جاري التحميل...'
+              ) : dataMeta?.source === 'unavailable' && items.length === 0 ? (
+                'نتائج البحث: غير متاح'
+              ) : (
+                <>
+                  نتائج البحث: <strong className="text-amber-700 font-mono font-black">{filteredItems.length}</strong> من أصل <span className="font-mono">{items.length}</span>
+                </>
+              )}
             </span>
 
             {(searchQuery || selectedBranch !== 'All' || selectedEmployeeFilter !== 'All' || statusFilter !== 'All' || selectedCategory !== 'All' || sortField !== 'date' || sortOrder !== 'desc') && (
@@ -1459,10 +1547,11 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
               onChange={e => setStatusFilter(e.target.value as any)}
               className="w-full bg-transparent font-bold text-slate-900 outline-none cursor-pointer"
             >
+              <option value="Outstanding">القائمة المستحقة (غير مسددة + مسددة جزئياً ⚠️)</option>
               <option value="All">كافة الحالات</option>
-              <option value="Due">غير مسددة (مستحقة ⚠️)</option>
-              <option value="PartiallyPaid">مسددة جزئياً (⏳)</option>
-              <option value="Paid">مسددة بالكامل (✅)</option>
+              <option value="Due">غير مسددة فقط (مستحقة ⚠️)</option>
+              <option value="PartiallyPaid">مسددة جزئياً فقط (⏳)</option>
+              <option value="Paid">مسددة بالكامل فقط (✅)</option>
             </select>
           </div>
 
@@ -1539,7 +1628,9 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
       <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-6 space-y-5 shadow-sm min-w-0">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
           <div className="min-w-0">
-            <h3 className="text-lg font-black text-slate-900">سجل الفواتير والمستحقات المكتشفة ({filteredItems.length})</h3>
+            <h3 className="text-lg font-black text-slate-900">
+              سجل الفواتير والمستحقات المكتشفة ({loading ? 'جاري التحميل...' : dataMeta?.source === 'unavailable' && items.length === 0 ? 'غير متاح' : `${filteredItems.length} من أصل ${items.length} • ${statusFilterLabel}`})
+            </h3>
             <p className="text-xs font-medium text-slate-500 mt-0.5">كشف تفصيلي بكافة المشتريات والمصاريف ذات الصبغة الآجلة والمستحقة (اضغط رأس العمود للفرز السريع)</p>
           </div>
           <div className="flex items-center gap-2 no-print flex-wrap">

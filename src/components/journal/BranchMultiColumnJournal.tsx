@@ -657,15 +657,26 @@ export default function BranchMultiColumnJournal({
             })}
             extraMeta={[
               { label: 'تاريخ اليومية', value: selectedDate },
-              { label: 'إجمالي المقبوضات (+)', value: `${formatKWD(totals.totalReceipts)} د.ك` },
-              { label: 'إجمالي مصروفات الأفرع (-)', value: `${formatKWD(totals.totalExpenses)} د.ك` },
-              { label: 'صافي حركة اليوم', value: `${formatKWD(totals.netBalance)} د.ك` }
+              { label: 'إجمالي المقبوضات (+)', value: loading && transactions.length === 0 ? 'جاري التحميل...' : `${formatKWD(totals.totalReceipts)} د.ك` },
+              { label: 'إجمالي مصروفات الأفرع (-)', value: loading && transactions.length === 0 ? 'جاري التحميل...' : `${formatKWD(totals.totalExpenses)} د.ك` },
+              { label: 'صافي حركة اليوم', value: loading && transactions.length === 0 ? 'جاري التحميل...' : `${formatKWD(totals.netBalance)} د.ك` }
             ]}
           />
         </div>
 
         {/* 4 KPI Summary Cards */}
         <div className="p-4 sm:p-6 bg-slate-50/70 border-b border-slate-200">
+          {loading && transactions.length === 0 ? (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              {Array.from({ length: 4 }).map((_, idx) => (
+                <div key={idx} className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs space-y-2 animate-pulse">
+                  <div className="h-3 bg-slate-100 rounded w-32"></div>
+                  <div className="h-7 bg-slate-200 rounded-xl w-36"></div>
+                  <div className="h-3 bg-slate-100 rounded w-28"></div>
+                </div>
+              ))}
+            </div>
+          ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             {/* Card 1: Receipts (المقبوضات) */}
             <div className="bg-white p-4 rounded-2xl border-2 border-emerald-300 shadow-xs min-w-0">
@@ -727,6 +738,7 @@ export default function BranchMultiColumnJournal({
               </p>
             </div>
           </div>
+          )}
         </div>
 
         {/* Executive Branch Summary Matrix (Shown if active or printing) */}
