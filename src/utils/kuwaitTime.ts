@@ -65,6 +65,38 @@ export function formatKuwaitDateTime(val: Date | string | number = new Date()): 
   }
 }
 
+/**
+ * Safely formats a canonical metadata timestamp (preferring ISO 8601 `asOfIso`,
+ * falling back to pre-formatted `asOfFallback` without throwing RangeError).
+ */
+export function formatSafeKuwaitLastUpdated(asOfIso?: string | null, asOfFallback?: string | null): string {
+  const tryFormat = (raw?: string | null): string | null => {
+    const val = String(raw || '').trim();
+    if (!val) return null;
+    const d = new Date(val);
+    if (isNaN(d.getTime())) return null;
+    try {
+      return new Intl.DateTimeFormat('en-GB', {
+        timeZone: KUWAIT_TIMEZONE,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false
+      }).format(d);
+    } catch {
+      return getKuwaitTodayISO(d);
+    }
+  };
+
+  return (
+    tryFormat(asOfIso) ||
+    tryFormat(asOfFallback) ||
+    (String(asOfFallback || '').trim() || '—')
+  );
+}
+
 export function formatKuwaitDateLabel(val: Date | string | number = new Date()): string {
   const d = val instanceof Date ? val : new Date(val);
   if (isNaN(d.getTime())) return '—';

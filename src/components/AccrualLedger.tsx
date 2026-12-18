@@ -871,7 +871,7 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
                     : 'bg-rose-500'
                 }`} />
                 <span>{dataMeta.sourceLabelAr}</span>
-                <span className="bidi-ltr" dir="ltr">({dataMeta.rowCount} سجل • {formatKuwaitDateTime(dataMeta.asOf)})</span>
+                <span className="bidi-ltr" dir="ltr">({dataMeta.rowCount ?? 0} سجل • {dataMeta.asOf || formatKuwaitDateTime(dataMeta.asOfIso)})</span>
               </span>
             )}
           </div>

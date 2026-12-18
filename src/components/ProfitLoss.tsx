@@ -59,6 +59,7 @@ import {
   isPlausibleFiscalDate,
   hasMaxThreeDecimals,
   formatSafePercentage,
+  formatSafeKuwaitLastUpdated,
   dedupeStringList
 } from '../utils/kuwaitTime';
 import { toFils, toKWD } from '../utils/money';
@@ -301,7 +302,10 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
     try {
       const hRaw = localStorage.getItem('pl_header_v1');
       if (hRaw) {
-        setHeaderConfig(JSON.parse(hRaw));
+        const parsedHeader = JSON.parse(hRaw);
+        if (parsedHeader && typeof parsedHeader === 'object') {
+          setHeaderConfig(prev => ({ ...prev, ...parsedHeader }));
+        }
       } else {
         setHeaderConfig(prev => ({
           ...prev,
@@ -343,7 +347,8 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
         return;
       }
 
-      const mapped: PLTransaction[] = result.rows.map((parsed, idx) => {
+      const safeRows = Array.isArray(result.rows) ? result.rows : [];
+      const mapped: PLTransaction[] = safeRows.map((parsed, idx) => {
         const rawType = parsed.type || (parsed.income > 0 ? 'Income' : 'Expense');
         const type = normalizeType(rawType);
         const cat = parsed.category || '';
@@ -525,21 +530,21 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
 
   const availableBranches = useMemo(() => {
     return dedupeStringList([
-      ...propBranches,
+      ...(Array.isArray(propBranches) ? propBranches : []),
       ...allData.map(r => r.Branch || '')
     ]).sort();
   }, [allData, propBranches]);
 
   const availableCategories = useMemo(() => {
     return dedupeStringList([
-      ...categories,
+      ...(Array.isArray(categories) ? categories : []),
       ...allData.map(r => r.Category || '')
     ]).sort();
   }, [allData, categories]);
 
   const availableEmployees = useMemo(() => {
     return dedupeStringList([
-      ...balances.map(b => b.name || ''),
+      ...(Array.isArray(balances) ? balances : []).map(b => b.name || ''),
       ...allData.map(r => r.Employee || '')
     ]).sort();
   }, [allData, balances]);
@@ -1746,11 +1751,11 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
       {dataMeta && (
         <div className="bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex flex-wrap items-center gap-2 text-slate-700 font-bold">
-            <span>المصدر: <strong className="text-slate-950">{dataMeta.sourceLabelAr}</strong></span>
+            <span>المصدر: <strong className="text-slate-950">{dataMeta.sourceLabelAr || 'السجل الموحد'}</strong></span>
             <span>·</span>
-            <span>إجمالي الحركات: <strong className="bidi-ltr font-mono">{dataMeta.rowCount.toLocaleString('en-US')}</strong></span>
+            <span>إجمالي الحركات: <strong className="bidi-ltr font-mono">{(dataMeta.rowCount ?? 0).toLocaleString('en-US')}</strong></span>
             <span>·</span>
-            <span>آخر تحديث: <strong className="bidi-ltr font-mono">{new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kuwait', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(dataMeta.asOf))}</strong></span>
+            <span>آخر تحديث: <strong className="bidi-ltr font-mono">{formatSafeKuwaitLastUpdated(dataMeta.asOfIso, dataMeta.asOf)}</strong></span>
           </div>
           {isLoadingLive && (
             <span className="inline-flex items-center gap-1.5 text-blue-700 font-bold">

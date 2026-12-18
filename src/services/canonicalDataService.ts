@@ -101,7 +101,8 @@ export async function fetchCanonicalLedger(
         ? 'cache'
         : 'unavailable';
 
-    const stampDate = rMeta.lastReadAt ? new Date(rMeta.lastReadAt) : now;
+    const parsedStamp = rMeta.lastReadAt ? new Date(rMeta.lastReadAt) : now;
+    const stampDate = !isNaN(parsedStamp.getTime()) ? parsedStamp : now;
     const asOfIso = stampDate.toISOString();
     const asOf = formatKuwaitDateTime(stampDate);
 
