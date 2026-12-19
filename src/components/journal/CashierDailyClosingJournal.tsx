@@ -18,6 +18,7 @@ import {
 import { NormalizedReportRow, formatKWD, matchBranch, isTransferType, isAccrualType, isSettlementTransactionType, isExcludedFromOperatingExpense, normalizeExcelDate, isArabicSearchMatch } from '../../utils/format';
 import { toFils, toKWD } from '../../utils/money';
 import { formatSafePercentage } from '../../utils/kuwaitTime';
+import { computeOpeningBalanceBeforeDate } from '../../utils/statementMath';
 import { tafqeetKWD } from '../../utils/tafqeet';
 import { CompanyPrintProfile, PrintDisplayOptions } from '../../utils/printConfig';
 import PrintHeader from '../print/PrintHeader';
@@ -215,26 +216,15 @@ export default function CashierDailyClosingJournal({
       }
     });
 
-    // Compute opening balance before this date honoring both employee & branch filters
+    // Compute opening balance strictly before this date using shared canonical helper
     let opBalFils = 0;
     if (openingBalanceOverride !== undefined) {
       opBalFils = toFils(openingBalanceOverride);
     } else {
-      transactions.forEach(row => {
-        const normRowDate = normalizeExcelDate(row.date);
-        if (normRowDate && normSelectedDate && normRowDate < normSelectedDate) {
-          if (selectedEmployeeFilter !== 'all' && row.employee.trim().toLowerCase() !== selectedEmployeeFilter.trim().toLowerCase()) {
-            return;
-          }
-          if (selectedBranchFilter !== 'all' && !matchBranch(row.branch, selectedBranchFilter)) {
-            return;
-          }
-          opBalFils += toFils(row.income || 0);
-          if (!isAccrualType(row.type, row.category, row.description)) {
-            opBalFils -= toFils(row.expense || 0);
-          }
-        }
-      });
+      opBalFils = computeOpeningBalanceBeforeDate(transactions, normSelectedDate, {
+        employee: selectedEmployeeFilter !== 'all' ? selectedEmployeeFilter : undefined,
+        branch: selectedBranchFilter !== 'all' ? selectedBranchFilter : undefined
+      }).openingBalanceFils;
     }
 
     return {

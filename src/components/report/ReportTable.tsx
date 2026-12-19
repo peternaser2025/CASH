@@ -39,11 +39,19 @@ export interface ComputedReportRow {
 interface ReportTableProps {
   computedRows: ComputedReportRow[];
   openingBalance: number;
+  priorRowCount?: number;
   finalBalance: number;
   totalIncome: number;
+  operatingReceipts?: number;
+  transfersIn?: number;
   totalExpense: number;
   totalCashExpense?: number;
+  operatingCashPayments?: number;
+  transfersOut?: number;
+  settlements?: number;
   totalAccrual?: number;
+  filteredSubtotalIncome?: number;
+  filteredSubtotalCashOut?: number;
   visibleColumns: Record<ReportColumnId, boolean>;
   searchKeyword?: string;
   onSearchChange?: (val: string) => void;
@@ -92,11 +100,19 @@ function HighlightMatch({ text, query }: { text: string | number | undefined | n
 export default function ReportTable({
   computedRows,
   openingBalance,
+  priorRowCount = 0,
   finalBalance,
   totalIncome,
+  operatingReceipts,
+  transfersIn = 0,
   totalExpense,
   totalCashExpense,
+  operatingCashPayments,
+  transfersOut = 0,
+  settlements = 0,
   totalAccrual,
+  filteredSubtotalIncome,
+  filteredSubtotalCashOut,
   visibleColumns,
   searchKeyword,
   onSearchChange,
@@ -335,43 +351,43 @@ export default function ReportTable({
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-200/90 bg-white">
-            {/* Opening Balance Row - Only shown when there is an actual prior opening balance */}
-            {Boolean(openingBalance && openingBalance !== 0) && (
-              <tr className="bg-slate-50/80 font-bold">
-                <td className="px-3.5 py-2.5 text-center text-slate-400 font-mono text-xs sticky right-0 z-10 bg-slate-100 border-l border-slate-200 no-print">
-                  ---
+            {/* Opening Balance Row - Always visible (shows 0.000 clearly when genuinely zero prior movements) */}
+            <tr className="bg-slate-50/80 font-bold">
+              <td className="px-3.5 py-2.5 text-center text-slate-400 font-mono text-xs sticky right-0 z-10 bg-slate-100 border-l border-slate-200 no-print">
+                ---
+              </td>
+              <td className="px-2.5 py-2.5 text-center text-slate-400 font-mono text-xs">
+                ---
+              </td>
+              {visibleColumns.date && <td className="px-3.5 py-2.5 text-center text-slate-400 font-mono text-xs">---</td>}
+              {visibleColumns.branch && <td className="px-3.5 py-2.5 text-center text-slate-400 text-xs">---</td>}
+              {visibleColumns.opType && (
+                <td className="px-3.5 py-2.5 text-center font-bold text-xs text-slate-600">
+                  <span className="px-2 py-0.5 bg-slate-200 text-slate-800 rounded text-[11px] font-black">
+                    رصيد سابق
+                  </span>
                 </td>
-                <td className="px-2.5 py-2.5 text-center text-slate-400 font-mono text-xs">
-                  ---
+              )}
+              {visibleColumns.category && (
+                <td className="px-3.5 py-2.5 font-bold text-xs text-slate-800">
+                  رصيد افتتاحي
                 </td>
-                {visibleColumns.date && <td className="px-3.5 py-2.5 text-center text-slate-400 font-mono text-xs">---</td>}
-                {visibleColumns.branch && <td className="px-3.5 py-2.5 text-center text-slate-400 text-xs">---</td>}
-                {visibleColumns.opType && (
-                  <td className="px-3.5 py-2.5 text-center font-bold text-xs text-slate-600">
-                    <span className="px-2 py-0.5 bg-slate-200 text-slate-800 rounded text-[11px] font-black">
-                      رصيد سابق
-                    </span>
-                  </td>
-                )}
-                {visibleColumns.category && (
-                  <td className="px-3.5 py-2.5 font-bold text-xs text-slate-800">
-                    رصيد افتتاحي
-                  </td>
-                )}
-                {visibleColumns.description && (
-                  <td className="col-description px-4 py-2.5 text-right font-bold text-slate-700 text-xs sm:text-[13px] leading-relaxed">
-                    الرصيد المرحل من السجلات السابقة لما قبل بداية الفترة المحددة
-                  </td>
-                )}
-                {visibleColumns.income && <td className="px-3.5 py-2.5 text-left font-mono text-xs text-slate-300">0.000</td>}
-                {visibleColumns.expense && <td className="px-3.5 py-2.5 text-left font-mono text-xs text-slate-300">0.000</td>}
-                {visibleColumns.balance && (
-                  <td className="px-3.5 py-2.5 text-left font-mono text-sm font-black text-slate-900 bg-slate-100/60">
-                    {formatKWD(openingBalance)}
-                  </td>
-                )}
-              </tr>
-            )}
+              )}
+              {visibleColumns.description && (
+                <td className="col-description px-4 py-2.5 text-right font-bold text-slate-700 text-xs sm:text-[13px] leading-relaxed">
+                  {priorRowCount > 0
+                    ? `الرصيد المرحل من ${priorRowCount} حركة سابقة قبل بداية الفترة المحددة`
+                    : 'الرصيد الافتتاحي (لا توجد حركات مسجلة قبل بداية الفترة المحددة)'}
+                </td>
+              )}
+              {visibleColumns.income && <td className="px-3.5 py-2.5 text-left font-mono text-xs text-slate-300">0.000</td>}
+              {visibleColumns.expense && <td className="px-3.5 py-2.5 text-left font-mono text-xs text-slate-300">0.000</td>}
+              {visibleColumns.balance && (
+                <td className="px-3.5 py-2.5 text-left font-mono text-sm font-black text-slate-900 bg-slate-100/60 bidi-ltr">
+                  {formatKWD(openingBalance)}
+                </td>
+              )}
+            </tr>
 
               {/* Transactions Rows */}
               {computedRows.map((row, i) => {
@@ -595,14 +611,30 @@ export default function ReportTable({
                   <td colSpan={leadingColSpan - 2} className="px-3.5 py-3.5 text-right">
                     <div className="flex flex-col gap-1">
                       <span className="font-black text-slate-200">
-                        {searchKeyword ? `إجمالي الحركات المطابقة للبحث (${computedRows.length} حركة):` : 'معادلة المطابقة المحاسبية لكشف الحساب:'}
+                        معادلة المطابقة المحاسبية لإجمالي الفترة (نطاق السيولة النقدية بالصندوق):
                       </span>
-                      <span className="text-[11px] font-mono text-emerald-300 font-bold">
-                        {openingBalance && openingBalance !== 0 ? `افتتاحي (${formatKWD(openingBalance)}) + ` : ''}وارد ({formatKWD(totalIncome)}) - صادر نقدي ({formatKWD(totalCashExpense !== undefined ? totalCashExpense : totalExpense)}) = رصيد ({formatKWD(finalBalance)}) د.ك
+                      <span className="text-[11px] font-mono text-emerald-300 font-bold leading-relaxed">
+                        افتتاحي (<span className="bidi-ltr">{formatKWD(openingBalance)}</span>)
+                        {' + '}مقبوضات (<span className="bidi-ltr">{formatKWD(totalIncome)}</span>
+                        {transfersIn > 0 && operatingReceipts !== undefined
+                          ? ` [تشغيلي ${formatKWD(operatingReceipts)} + تحويل وارد ${formatKWD(transfersIn)}]`
+                          : ''})
+                        {' − '}مدفوعات نقدية (<span className="bidi-ltr">{formatKWD(totalCashExpense !== undefined ? totalCashExpense : totalExpense)}</span>
+                        {(transfersOut > 0 || settlements > 0) && operatingCashPayments !== undefined
+                          ? ` [تشغيلي ${formatKWD(operatingCashPayments)}${transfersOut > 0 ? ` + تحويل صادر ${formatKWD(transfersOut)}` : ''}${settlements > 0 ? ` + تسويات ${formatKWD(settlements)}` : ''}]`
+                          : ''})
+                        {' = '}رصيد نهاية الفترة (<span className="bidi-ltr">{formatKWD(finalBalance)}</span>) د.ك
                       </span>
+                      {isSearchActive && filteredSubtotalIncome !== undefined && filteredSubtotalCashOut !== undefined && (
+                        <span className="text-[10px] text-sky-300 font-bold">
+                          مجموع الصفوف الظاهرة بعد التصفية/البحث ({computedRows.length} من {totalUnfilteredCount || computedRows.length} حركة): وارد{' '}
+                          <span className="bidi-ltr font-mono">{formatKWD(filteredSubtotalIncome)}</span> | صادر نقدي{' '}
+                          <span className="bidi-ltr font-mono">{formatKWD(filteredSubtotalCashOut)}</span> د.ك
+                        </span>
+                      )}
                       {totalAccrual && totalAccrual > 0 ? (
                         <span className="text-[10px] text-amber-300 font-normal">
-                          (يوجد {formatKWD(totalAccrual)} د.ك التزامات مشتريات آجلة مثبتة دفترياً ولم تخصم من السيولة النقدية)
+                          (يوجد <span className="bidi-ltr font-mono">{formatKWD(totalAccrual)}</span> د.ك التزامات مشتريات آجلة مثبتة دفترياً ولم تخصم من السيولة النقدية)
                         </span>
                       ) : null}
                     </div>

@@ -1,6 +1,7 @@
 import { EmployeeBalance } from '../types';
 import {
   NormalizedReportRow,
+  calculateRowCashFlow,
   isTransferType,
   isAccrualType,
   isSettlementTransactionType,
@@ -9,6 +10,7 @@ import {
 } from './format';
 import { toFils, toKWD } from './money';
 import { isSuspenseAccountName, splitCustodiesAndSuspense } from './kuwaitTime';
+import { normalizeEntityName } from './statementMath';
 
 export type FundScopeType = 'dashboard_custody' | 'dashboard_suspense' | 'tx_only_extra';
 
@@ -82,9 +84,9 @@ export function classifyFundScope(
   empName: string,
   balances: EmployeeBalance[]
 ): { scope: FundScopeType; inEmployeesSheet: boolean; matchedBalance?: EmployeeBalance } {
-  const normName = empName.trim().replace(/\s+/g, ' ').toLowerCase();
+  const normName = normalizeEntityName(empName);
   const matchedBalance = balances.find(
-    b => (b.name || '').trim().replace(/\s+/g, ' ').toLowerCase() === normName
+    b => normalizeEntityName(b.name) === normName
   );
   if (matchedBalance) {
     return {
@@ -163,11 +165,9 @@ export function computeDailyFundPositions(params: {
     const isAccrual = isSettlement ? false : isAccrualType(row.type, row.category, row.description);
     const isExcludedOp = isExcludedFromOperatingExpense(row.type, row.category, row.description);
 
-    // 1. Transactions strictly BEFORE selectedDate -> opening balance
+    // 1. Transactions strictly BEFORE selectedDate -> opening balance (canonical cash-flow helper)
     if (rowDate && targetDate && rowDate < targetDate) {
-      if (isTransfer || !isAccrual) {
-        rec.openingBalance = toKWD(toFils(rec.openingBalance) + toFils(row.income) - toFils(row.expense));
-      }
+      rec.openingBalance = toKWD(toFils(rec.openingBalance) + calculateRowCashFlow(row).netCashFils);
       return;
     }
 

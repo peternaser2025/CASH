@@ -176,7 +176,10 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
 
   // Master transactions data
   const [allData, setAllData] = useState<PLTransaction[]>([]);
-  const [employeeOpeningBalances, setEmployeeOpeningBalances] = useState<Record<string, number>>({});
+  // Separate baseline opening balances ONLY from an uploaded Excel opening sheet.
+  // Live `balances` prop holds CURRENT cumulative balances (all history), so adding
+  // priorLines on top of it would double-count pre-period movements and leak period rows.
+  const [uploadedOpeningBalances, setUploadedOpeningBalances] = useState<Record<string, number>>({});
   const [dataMeta, setDataMeta] = useState<CanonicalDataMeta | null>(null);
   const [isLoadingLive, setIsLoadingLive] = useState<boolean>(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -286,16 +289,8 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
     return `${selYear}-${String(selMonth).padStart(2, '0')}`;
   }, [selYear, selMonth]);
 
-  // Load balances from prop on mount
-  useEffect(() => {
-    if (balances && balances.length > 0) {
-      const bMap: Record<string, number> = {};
-      balances.forEach(b => {
-        if (b.name) bMap[b.name.trim()] = b.balance;
-      });
-      setEmployeeOpeningBalances(prev => ({ ...prev, ...bMap }));
-    }
-  }, [balances]);
+  // Live `balances` prop intentionally NOT copied into opening balances because it
+  // represents the CURRENT end-of-history balance (would double-count prior transactions).
 
   // Restore saved session extras (header/inventory/accruals) from localStorage on mount
   useEffect(() => {
@@ -379,6 +374,8 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
         };
       }).filter(r => r.Type || r.Category || r.Amount > 0);
 
+      // Live mode derives opening balances strictly from full history rows `< startIso`
+      setUploadedOpeningBalances({});
       setAllData(mapped);
       const validWithDates = mapped.filter(r => r.Date && isPlausibleFiscalDate(r.DateStr));
       if (validWithDates.length > 0 && forceRefresh) {
@@ -461,7 +458,7 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
             if (!bal && r.Balance != null) bal = parseFloat(r.Balance) || 0;
             bMap[emp] = bal;
           });
-          setEmployeeOpeningBalances(prev => ({ ...prev, ...bMap }));
+          setUploadedOpeningBalances(bMap);
         }
 
         // Transactions sheet
@@ -847,11 +844,11 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
     let baseFils = 0;
     if (fundGroupBy === 'employee' || fundGroupBy === 'emp_branch') {
       const empOnly = (empName || '').split(' — ')[0].trim();
-      if (employeeOpeningBalances[empOnly] != null) baseFils = toFils(employeeOpeningBalances[empOnly]);
-      else if (employeeOpeningBalances[empName] != null) baseFils = toFils(employeeOpeningBalances[empName]);
+      if (uploadedOpeningBalances[empOnly] != null) baseFils = toFils(uploadedOpeningBalances[empOnly]);
+      else if (uploadedOpeningBalances[empName] != null) baseFils = toFils(uploadedOpeningBalances[empName]);
       else {
-        const key = Object.keys(employeeOpeningBalances).find(k => k.includes(empOnly) || empOnly.includes(k));
-        if (key) baseFils = toFils(employeeOpeningBalances[key]);
+        const key = Object.keys(uploadedOpeningBalances).find(k => k.includes(empOnly) || empOnly.includes(k));
+        if (key) baseFils = toFils(uploadedOpeningBalances[key]);
       }
     }
     const priorLines = fundAllLines(empName).filter(r => r.DateStr && r.DateStr < startIso);
@@ -916,7 +913,7 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
     });
 
     return map;
-  }, [viewData, fundGroupBy, employeeOpeningBalances, selYear, selMonth]);
+  }, [viewData, allData, fundGroupBy, uploadedOpeningBalances, selYear, selMonth, periodBounds]);
 
   const fundsList = useMemo<FundSummary[]>(() => {
     return (Object.values(fundsMap) as FundSummary[]).sort((a: FundSummary, b: FundSummary) =>
@@ -942,7 +939,7 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
         const emp = (r.Employee || '').trim();
         if (emp && !seen.has(emp)) {
           seen.add(emp);
-          if (employeeOpeningBalances[emp] != null) openingFils += toFils(employeeOpeningBalances[emp]);
+          if (uploadedOpeningBalances[emp] != null) openingFils += toFils(uploadedOpeningBalances[emp]);
         }
       });
       prior.forEach(r => { openingFils += fundMoveDeltaFils(r); });
@@ -1004,7 +1001,7 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
       sumExclOut: toKWD(sumExclOutFils),
       sumExclIn: toKWD(sumExclInFils)
     };
-  }, [fundSelect, allData, fundGroupBy, employeeOpeningBalances, selYear, selMonth, periodBounds]);
+  }, [fundSelect, allData, fundGroupBy, uploadedOpeningBalances, selYear, selMonth, periodBounds]);
 
   // In-app Printable Fund Ledger (no window.open popup blocker)
   const handlePrintFundLedger = () => {

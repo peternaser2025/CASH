@@ -839,11 +839,16 @@ export default function BranchMultiColumnJournal({
         {/* Main Multi-Column Table (الجدول التحليلي متعدد الأعمدة) */}
         <div className="p-4 sm:p-6">
           <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-            <div className="flex items-center gap-2">
-              <Calendar size={18} className="text-emerald-600" />
-              <h3 className="text-sm font-black text-slate-900">
-                جدول اليومية التحليلي التفصيلي (عمود المقبوضات + أعمدة الفروع)
-              </h3>
+            <div className="flex flex-col gap-0.5">
+              <div className="flex items-center gap-2">
+                <Calendar size={18} className="text-emerald-600" />
+                <h3 className="text-sm font-black text-slate-900">
+                  جدول اليومية التحليلي التفصيلي (عمود المقبوضات + أعمدة الفروع)
+                </h3>
+              </div>
+              <p className="text-[11px] font-bold text-slate-500">
+                الصافي اليومي التشغيلي التراكمي — لا يشمل الرصيد الافتتاحي أو التحويلات أو التسويات أو الفواتير الآجلة غير المسددة.
+              </p>
             </div>
             <span className="text-xs font-mono font-bold text-slate-500">
               <span className="bidi-ltr">{multiColumnRows.length}</span> حركة مسجلة
@@ -920,9 +925,9 @@ export default function BranchMultiColumnJournal({
                       المنصرف (د.ك)
                     </th>
 
-                    {/* Running / Net Balance */}
-                    <th className="py-2 px-3 text-slate-800 font-black text-left bg-slate-100/80">
-                      الصافي (د.ك)
+                    {/* Daily Operating Cumulative Net */}
+                    <th className="py-2 px-3 text-slate-800 font-black text-left bg-slate-100/80 whitespace-nowrap" title="الصافي اليومي التشغيلي التراكمي — لا يشمل الرصيد الافتتاحي أو التحويلات أو التسويات">
+                      الصافي اليومي التشغيلي التراكمي (د.ك)
                     </th>
 
                     <th className="py-2 px-2 text-center no-print w-14">

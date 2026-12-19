@@ -56,6 +56,10 @@ import {
   formatSafePercentage,
   dedupeStringList
 } from '../utils/kuwaitTime';
+import {
+  computeStatementMetrics,
+  normalizeEntityName
+} from '../utils/statementMath';
 
 import ReportTable, { ComputedReportRow } from './report/ReportTable';
 import ReportAnalytics from './report/ReportAnalytics';
@@ -150,11 +154,12 @@ export default function ReportViewer({
     }, 4500);
   };
 
-  // Live Ledger Balance for selected employee
+  // Live Ledger Balance for selected employee (normalized Arabic/whitespace matching)
   const liveEmployeeBalance = React.useMemo(() => {
     if (!filters.employee || !currentBalances.length) return null;
-    const cleanEmp = filters.employee.trim().toLowerCase();
-    const found = currentBalances.find(b => (b.name || '').trim().toLowerCase() === cleanEmp);
+    const cleanEmp = normalizeEntityName(filters.employee);
+    if (!cleanEmp) return null;
+    const found = currentBalances.find(b => normalizeEntityName(b.name) === cleanEmp);
     return found ? found.balance : null;
   }, [filters.employee, currentBalances]);
 
@@ -179,21 +184,16 @@ export default function ReportViewer({
   }));
   const [isPrintSettingsModalOpen, setIsPrintSettingsModalOpen] = useState(false);
 
-  // Load statement via canonical layer
-  const loadStatement = async (targetFilters: ReportFilter, forceRefresh: boolean = false) => {
+  // Load FULL unfiltered ledger via canonical layer so opening balance,
+  // running balances, subsequent movements, and live reconciliation are exact.
+  const loadStatement = async (_targetFilters: ReportFilter, forceRefresh: boolean = false) => {
     setLoading(true);
     setError(null);
     try {
-      const cleanFilters: ReportFilter = {
-        ...targetFilters,
-        type: targetFilters.type === 'All' ? '' : targetFilters.type,
-        startDate: targetFilters.startDate || '',
-        endDate: targetFilters.endDate || ''
-      };
-      const result = await fetchCanonicalLedger(cleanFilters, forceRefresh);
+      const result = await fetchCanonicalLedger({}, forceRefresh);
       setDataMeta(result.meta);
-      if (result.meta.error) {
-        setError(result.meta.error);
+      if (result.meta.source === 'unavailable' || result.meta.error) {
+        setError(result.meta.error || 'تعذر جلب سجل الحركات الكامل من المصدر.');
         setReport(null);
         return;
       }
@@ -208,6 +208,7 @@ export default function ReportViewer({
     } catch (err) {
       console.error('Failed to load statement:', err);
       setError('حدث خطأ غير متوقع أثناء جلب كشف الحساب. يرجى إعادة المحاولة.');
+      setReport(null);
     } finally {
       setLoading(false);
     }
@@ -475,182 +476,113 @@ export default function ReportViewer({
     return Array.from(monthsSet).sort((a, b) => b.localeCompare(a));
   }, [rawRows]);
 
-  // Scope rows by entity (Employee, Branch, Department)
-  const scopeRows = rawRows.filter(pRow => {
-    if (filters.branch && filters.branch !== 'كافة الفروع' && filters.branch !== 'الكل') {
-      if (!matchBranch(pRow.branch, filters.branch)) return false;
-    }
+  // Single-source-of-truth statement metrics computed strictly from FULL history
+  const statementMetrics = useMemo(() => {
+    return computeStatementMetrics({
+      rawRows,
+      filters: {
+        employee: filters.employee,
+        branch: filters.branch,
+        department: filters.department,
+        startDate: filters.startDate,
+        endDate: filters.endDate
+      },
+      liveEmployeeBalance
+    });
+  }, [rawRows, filters.employee, filters.branch, filters.department, filters.startDate, filters.endDate, liveEmployeeBalance]);
 
-    const isCity = matchBranch(filters.branch, 'سيتي') || filters.branch === 'سيتي';
-    if (isCity && filters.department && filters.department !== 'All' && filters.department !== 'الكل' && filters.department !== '') {
-      if (filters.department === 'unassigned' || filters.department === 'غير محدد / بيانات سابقة') {
-        if (pRow.department && pRow.department.trim() !== '') return false;
-      } else {
-        if (!pRow.department || pRow.department.trim() !== filters.department.trim()) return false;
+  const allPeriodComputedRows = statementMetrics.allPeriodComputedRows;
+
+  // Apply display-only filters (type, targetMonth, searchKeyword, accrualFilter)
+  // CRITICAL: Every displayed row preserves its TRUE historical computedBalance,
+  // and period headline/footer/print totals remain anchored to the FULL period!
+  const hasTypeFilter = !!(filters.type && filters.type !== 'All' && filters.type !== 'الكل');
+
+  const computedRows: ComputedReportRow[] = useMemo(() => {
+    return allPeriodComputedRows.filter(pRow => {
+      if (hasTypeFilter) {
+        const wanted = String(filters.type || '').toLowerCase();
+        const isTr = pRow.isTransfer;
+        const isInc = pRow.income > 0 && !isTr;
+        const isExp = pRow.expense > 0 && !isTr;
+        if (wanted === 'income' || wanted === 'إيراد') {
+          if (!isInc) return false;
+        } else if (wanted === 'expense' || wanted === 'مصروف') {
+          if (!isExp) return false;
+        } else if (wanted === 'transfer' || wanted === 'تحويل') {
+          if (!isTr) return false;
+        } else if (wanted === 'accrual' || wanted === 'آجل') {
+          if (!pRow.isAccrued) return false;
+        } else if (String(pRow.type || '').toLowerCase() !== wanted) {
+          return false;
+        }
       }
-    }
 
-    if (filters.employee && filters.employee !== 'كافة الموظفين' && filters.employee !== 'الكل') {
-      const selectedEmp = filters.employee.trim().toLowerCase();
-      const rowEmp = (pRow.employee || '').trim().toLowerCase();
-      if (rowEmp !== selectedEmp) {
-        return false;
+      if (filters.targetMonth && filters.targetMonth !== 'All' && filters.targetMonth !== 'الكل' && filters.targetMonth !== '') {
+        const rowDueMonth = getEffectiveDueMonth(pRow);
+        if (rowDueMonth !== filters.targetMonth) return false;
       }
-    }
 
-    return true;
-  });
+      if (filters.searchKeyword && filters.searchKeyword.trim() !== '') {
+        const matchesSearch = isArabicSearchMatch(
+          filters.searchKeyword,
+          pRow.description,
+          pRow.category,
+          pRow.employee,
+          pRow.branch,
+          pRow.department,
+          pRow.id,
+          pRow.type,
+          pRow.targetMonth,
+          pRow.income > 0 ? pRow.income : '',
+          pRow.expense > 0 ? pRow.expense : '',
+          pRow.amount
+        );
+        if (!matchesSearch) return false;
+      }
 
-  // Chronological sort of the full entity history
-  const sortedScopeRows = [...scopeRows].sort((a, b) => {
-    const timeA = new Date(normalizeExcelDate(a.date)).getTime() || 0;
-    const timeB = new Date(normalizeExcelDate(b.date)).getTime() || 0;
-    if (timeA !== timeB) return timeA - timeB;
-    return String(a.id || '').localeCompare(String(b.id || ''));
-  });
+      if (accrualFilter === 'Due') return pRow.isAccrued;
+      if (accrualFilter === 'Paid') return !pRow.isAccrued;
+      return true;
+    });
+  }, [allPeriodComputedRows, hasTypeFilter, filters.type, filters.targetMonth, filters.searchKeyword, accrualFilter]);
 
-  // Date boundaries
-  const normStartDate = filters.startDate ? normalizeExcelDate(filters.startDate) : '';
-  const normEndDate = filters.endDate ? normalizeExcelDate(filters.endDate) : '';
-
-  // Transactions occurring strictly before the period start date (accumulate into opening balance)
-  const priorRows = normStartDate 
-    ? sortedScopeRows.filter(r => {
-        const d = normalizeExcelDate(r.date);
-        return d && d < normStartDate;
-      })
-    : [];
-
-  // Transactions occurring strictly within the statement period
-  const periodScopeRows = sortedScopeRows.filter(r => {
-    const d = normalizeExcelDate(r.date);
-    if (normStartDate && d && d < normStartDate) return false;
-    if (normEndDate && d && d > normEndDate) return false;
-    return true;
-  });
-
-  // Subsequent transactions occurring strictly after the statement period
-  const subsequentRows = normEndDate
-    ? sortedScopeRows.filter(r => {
-        const d = normalizeExcelDate(r.date);
-        return d && d > normEndDate;
-      })
-    : [];
-
-  // 1. Calculate prior net cash accumulation from known priorRows in data
-  let priorNetFils = 0;
-  priorRows.forEach(r => {
-    const flow = calculateRowCashFlow(r);
-    priorNetFils += flow.netCashFils;
-  });
-
-  // 2. Period net cash accumulation
-  let periodNetCashFils = 0;
-  periodScopeRows.forEach(r => {
-    const flow = calculateRowCashFlow(r);
-    periodNetCashFils += flow.netCashFils;
-  });
-
-  // 3. Subsequent net cash accumulation
-  let subsequentNetCashFils = 0;
-  subsequentRows.forEach(r => {
-    const flow = calculateRowCashFlow(r);
-    subsequentNetCashFils += flow.netCashFils;
-  });
-
-  // 4. Base opening balance from server/GAS if prior rows were pruned upstream
-  const serverOpeningFils = toFils(report?.openingBalance || '0');
-
-  // Determine initial opening balance strictly based on transactions prior to startDate:
-  let initialOpeningBalanceFils = 0;
-  if (normStartDate) {
-    if (priorRows.length > 0) {
-      initialOpeningBalanceFils = priorNetFils;
-    } else {
-      initialOpeningBalanceFils = serverOpeningFils;
-    }
-  } else {
-    initialOpeningBalanceFils = 0;
-  }
-
-  // Calculate sequential historical running balance for all period transactions
-  let runningAccFils = initialOpeningBalanceFils;
-  const allPeriodComputedRows = periodScopeRows.map(pRow => {
-    const flow = calculateRowCashFlow(pRow);
-    runningAccFils += flow.netCashFils;
-
-    const opType = flow.opType || getAccountingOperationType(pRow.type, pRow.category, pRow.description, pRow.income, pRow.expense);
-
+  // Display-filtered subtotals (shown separately only when a display filter is active)
+  const displaySubtotals = useMemo(() => {
+    let incFils = 0;
+    let cashOutFils = 0;
+    let accrualFils = 0;
+    computedRows.forEach(r => {
+      incFils += toFils(r.income);
+      const expFils = toFils(r.expense);
+      if (!r.isAccrued) cashOutFils += expFils;
+      else accrualFils += expFils;
+    });
     return {
-      ...pRow,
-      isAccrued: flow.isAccrual,
-      computedBalance: toKWD(runningAccFils),
-      opType
+      income: toKWD(incFils),
+      cashOut: toKWD(cashOutFils),
+      unpaidAccruals: toKWD(accrualFils)
     };
-  });
+  }, [computedRows]);
 
-  // Filter for display based on searchKeyword, targetMonth, and accrualFilter
-  // CRITICAL: Every displayed row preserves its true historical computedBalance!
-  const computedRows: ComputedReportRow[] = allPeriodComputedRows.filter(pRow => {
-    if (filters.targetMonth && filters.targetMonth !== 'All' && filters.targetMonth !== 'الكل' && filters.targetMonth !== '') {
-      const rowDueMonth = getEffectiveDueMonth(pRow);
-      if (rowDueMonth !== filters.targetMonth) return false;
-    }
+  const isSearchActive =
+    hasTypeFilter ||
+    !!(filters.searchKeyword && filters.searchKeyword.trim() !== '') ||
+    !!(filters.targetMonth && filters.targetMonth !== 'All' && filters.targetMonth !== 'الكل' && filters.targetMonth !== '') ||
+    accrualFilter !== 'All';
 
-    if (filters.searchKeyword && filters.searchKeyword.trim() !== '') {
-      const matchesSearch = isArabicSearchMatch(
-        filters.searchKeyword,
-        pRow.description,
-        pRow.category,
-        pRow.employee,
-        pRow.branch,
-        pRow.department,
-        pRow.id,
-        pRow.type,
-        pRow.targetMonth,
-        pRow.income > 0 ? pRow.income : '',
-        pRow.expense > 0 ? pRow.expense : '',
-        pRow.amount
-      );
-      if (!matchesSearch) return false;
-    }
-
-    if (accrualFilter === 'Due') return pRow.isAccrued;
-    if (accrualFilter === 'Paid') return !pRow.isAccrued;
-    return true;
-  });
-
-  // Financial Summary Totals
-  let totalDisplayIncomeFils = 0;
-  let totalDisplayCashExpenseFils = 0;
-  let totalDisplayAccrualFils = 0;
-
-  computedRows.forEach(r => {
-    const incFils = toFils(r.income);
-    const expFils = toFils(r.expense);
-    totalDisplayIncomeFils += incFils;
-    if (!r.isAccrued) {
-      totalDisplayCashExpenseFils += expFils;
-    } else {
-      totalDisplayAccrualFils += expFils;
-    }
-  });
-
-  const totalDisplayExpenseFils = totalDisplayCashExpenseFils + totalDisplayAccrualFils;
-
-  const isSearchActive = !!(filters.searchKeyword && filters.searchKeyword.trim() !== '') || 
-                         !!(filters.targetMonth && filters.targetMonth !== 'All' && filters.targetMonth !== 'الكل' && filters.targetMonth !== '') ||
-                         accrualFilter !== 'All';
-
-  // Period ending cash balance is always anchored to full period scope (never skewed by keyword/month/accrual display filters)
-  const cashEndingBalanceFils = initialOpeningBalanceFils + periodNetCashFils;
-
-  const initialOpeningBalance = toKWD(initialOpeningBalanceFils);
-  const filteredIn = toKWD(totalDisplayIncomeFils);
-  const filteredCashOut = toKWD(totalDisplayCashExpenseFils);
-  const filteredUnpaidAccruals = toKWD(totalDisplayAccrualFils);
-  const filteredTotalExpense = toKWD(totalDisplayExpenseFils);
-  const cashEndingBalance = toKWD(cashEndingBalanceFils);
+  // Authoritative period cash-scope figures (always identical across cards, table tfoot, print, and Excel)
+  const initialOpeningBalance = statementMetrics.openingBalance;
+  const periodOperatingReceipts = statementMetrics.periodOperatingReceipts;
+  const periodTransfersIn = statementMetrics.periodTransfersIn;
+  const filteredIn = statementMetrics.periodTotalReceipts;
+  const periodOperatingCashPayments = statementMetrics.periodOperatingCashPayments;
+  const periodTransfersOut = statementMetrics.periodTransfersOut;
+  const periodSettlements = statementMetrics.periodSettlements;
+  const filteredCashOut = statementMetrics.periodTotalCashPayments;
+  const filteredUnpaidAccruals = statementMetrics.periodUnpaidAccruals;
+  const filteredTotalExpense = statementMetrics.periodTotalExpense;
+  const cashEndingBalance = statementMetrics.periodClosingBalance;
 
   const handleExportExcel = () => {
     if (!report) return;
@@ -709,13 +641,13 @@ export default function ReportViewer({
     if (visibleColumns.category) totalsRow.push('-');
     if (visibleColumns.opType) totalsRow.push('-');
     if (visibleColumns.category) totalsRow.push('-');
-    if (visibleColumns.description) totalsRow.push('مجموع الحركات المفلترة');
+    if (visibleColumns.description) totalsRow.push('إجمالي الفترة الكاملة (نطاق السيولة النقدية بالصندوق)');
     if (visibleColumns.income) totalsRow.push(filteredIn);
     if (visibleColumns.expense) totalsRow.push(filteredCashOut);
     if (visibleColumns.balance) totalsRow.push(cashEndingBalance);
 
     const categoryBreakdownRows = Object.entries(categoryTotals).map(([catName, stat]) => {
-      const sharePercentage = formatSafePercentage(toKWD(stat.totalExpenseFils), filteredCashOut);
+      const sharePercentage = formatSafePercentage(toKWD(stat.totalExpenseFils), isSearchActive ? displaySubtotals.cashOut : filteredCashOut);
       return [
         catName,
         stat.count,
@@ -725,32 +657,57 @@ export default function ReportViewer({
       ];
     });
 
+    const bridgeRows: (string | number)[][] = [
+      ['الرصيد الافتتاحي قبل الفترة', initialOpeningBalance, `${statementMetrics.priorRowCount} حركة سابقة`],
+      ['(+) مقبوضات تشغيلية داخل الفترة', periodOperatingReceipts, 'نطاق السيولة النقدية'],
+      ['(+) تحويلات عهد واردة داخل الفترة', periodTransfersIn, 'تحويل بين عهد'],
+      ['(-) مدفوعات نقدية تشغيلية داخل الفترة', periodOperatingCashPayments, 'صرف نقدي'],
+      ['(-) تحويلات عهد صادرة داخل الفترة', periodTransfersOut, 'تحويل بين عهد'],
+      ['(-) تسويات وسداد مستحقات / إغلاق صندوق', periodSettlements, 'تخفيض نقدي غير تشغيلي'],
+      ['(=) رصيد نهاية الفترة بالكشف', cashEndingBalance, 'مطابق لمعادلة الفترة'],
+    ];
+    if (statementMetrics.subsequentRowCount > 0) {
+      bridgeRows.push(['(+) صافي حركات بعد نهاية الفترة', statementMetrics.subsequentNet, `${statementMetrics.subsequentRowCount} حركة لاحقة`]);
+    }
+    if (statementMetrics.otherBranchRowCount > 0) {
+      bridgeRows.push(['(+) صافي حركات فروع/أقسام أخرى لنفس الموظف', statementMetrics.otherBranchScopeNet, `${statementMetrics.otherBranchRowCount} حركة خارج فلتر الفرع`]);
+    }
+    if (statementMetrics.liveBalance !== null) {
+      bridgeRows.push(['(+) فرق الرصيد المسجل بجدول الموظفين عن مجموع السجل', statementMetrics.sheetVsHistoryDiff ?? 0, 'يحتاج مراجعة قيد افتتاحي/تعديل يدوي إن لم يكن صفراً']);
+      bridgeRows.push(['(=) الرصيد الحي المعتمد بجدول الموظفين', statementMetrics.liveBalance, 'الرصيد الحي']);
+    }
+
     exportReportToExcel({
       fileName,
       sheetName: 'كشف الحساب التفصيلي',
       reportTitle: 'كشف الحساب المالي والعهد التفصيلي للموظف',
-      subtitle: `الموظف المسؤول: ${filters.employee || 'كافة الموظفين'} | الفرع: ${filters.branch || 'كافة الفروع'} | الفترة: من ${filters.startDate || 'البداية'} إلى ${filters.endDate || 'الآن'}`,
+      subtitle: `الموظف المسؤول: ${filters.employee || 'كافة الموظفين'} | الفرع: ${filters.branch || 'كافة الفروع'} | الفترة: من ${filters.startDate || 'البداية'} إلى ${filters.endDate || 'الآن'} | النطاق: السيولة النقدية بالصندوق`,
       summaryCards: [
         { label: 'الرصيد الافتتاحي (د.ك)', value: initialOpeningBalance },
-        { label: 'إجمالي التوريدات والمقبوضات (+)', value: filteredIn },
+        { label: 'إجمالي المقبوضات (+)', value: filteredIn },
         { label: 'إجمالي المدفوعات النقدية (-)', value: filteredCashOut },
-        { label: 'مشتريات وآجل مستحق (-)', value: filteredUnpaidAccruals },
-        { label: 'رصيد السيولة الحالي بالصندوق', value: cashEndingBalance },
+        { label: 'مشتريات وآجل مستحق (غير مخصوم)', value: filteredUnpaidAccruals },
+        { label: 'رصيد نهاية الفترة بالصندوق', value: cashEndingBalance },
       ],
       headers,
       rows,
       totalsRow,
       sections: [
         {
+          title: 'معادلة المطابقة وجسر الرصيد الحي (نطاق السيولة النقدية بالصندوق)',
+          headers: ['البند', 'المبلغ (د.ك)', 'ملاحظة التدقيق'],
+          rows: bridgeRows
+        },
+        {
           title: 'جدول تفصيلي بمشتريات ومصاريف كل بند على حدة (ملخص التصنيفات)',
           headers: ['التصنيف / البند', 'عدد العمليات', 'إجمالي الوارد (+)', 'إجمالي الصادر / المشتريات (-)', 'نسبة الاستهلاك من الصادر'],
           rows: categoryBreakdownRows,
           totalsRow: [
-            'المجموع الكلي للبنود',
+            'المجموع الكلي للبنود الظاهرة',
             computedRows.length,
-            filteredIn,
-            filteredCashOut,
-            filteredCashOut > 0 ? '100%' : '—'
+            isSearchActive ? displaySubtotals.income : filteredIn,
+            isSearchActive ? displaySubtotals.cashOut : filteredCashOut,
+            (isSearchActive ? displaySubtotals.cashOut : filteredCashOut) > 0 ? '100%' : '—'
           ]
         }
       ]
@@ -970,64 +927,119 @@ export default function ReportViewer({
         totalRecordsCount={report ? report.rows.length : undefined}
       />
 
-      {/* Live Custody Ledger Summary Card */}
+      {/* Live Custody Ledger Summary Card & Reconciliation Bridge */}
       {filters.employee && liveEmployeeBalance !== null && (
-        <div className="no-print p-4 bg-emerald-50/80 border border-emerald-200 rounded-2xl flex flex-wrap items-center justify-between gap-4 shadow-2xs">
-          <div className="flex items-center gap-3.5 min-w-0">
-            <div className="w-11 h-11 rounded-xl bg-emerald-600 text-white flex items-center justify-center font-black text-base shadow-xs shrink-0">
-              {filters.employee.charAt(0)}
-            </div>
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-base font-black text-slate-900">{filters.employee}</span>
-                <span className="px-2.5 py-0.5 bg-emerald-100 text-emerald-800 rounded-lg text-xs font-black">
-                  رصيد الخزينة الحي
-                </span>
-                {report && Math.abs(cashEndingBalance - liveEmployeeBalance) < 0.001 ? (
-                  <span className="px-2.5 py-0.5 bg-emerald-600 text-white rounded-lg text-[11px] font-black flex items-center gap-1 shadow-2xs">
-                    <CheckCircle2 size={12} />
-                    مطابق 100% مع كشف الحساب
-                  </span>
-                ) : report ? (
-                  <span className="px-2.5 py-0.5 bg-blue-100 text-blue-900 rounded-lg text-[11px] font-black">
-                    كشف حساب لفترة محددة
-                  </span>
-                ) : null}
+        <div className="no-print space-y-3">
+          <div className="p-4 bg-emerald-50/80 border border-emerald-200 rounded-2xl flex flex-wrap items-center justify-between gap-4 shadow-2xs">
+            <div className="flex items-center gap-3.5 min-w-0">
+              <div className="w-11 h-11 rounded-xl bg-emerald-600 text-white flex items-center justify-center font-black text-base shadow-xs shrink-0">
+                {filters.employee.charAt(0)}
               </div>
-              <p className="text-xs text-slate-600 font-medium">الرصيد الفعلي المعتمد في السجلات المركزية للعهدة</p>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-base font-black text-slate-900">{filters.employee}</span>
+                  <span className="px-2.5 py-0.5 bg-emerald-100 text-emerald-800 rounded-lg text-xs font-black">
+                    رصيد الخزينة الحي
+                  </span>
+                  {report && !loading && Math.abs(cashEndingBalance - liveEmployeeBalance) < 0.001 ? (
+                    <span className="px-2.5 py-0.5 bg-emerald-600 text-white rounded-lg text-[11px] font-black flex items-center gap-1 shadow-2xs">
+                      <CheckCircle2 size={12} />
+                      مطابق 100% مع كشف الحساب
+                    </span>
+                  ) : report && !loading ? (
+                    <span className="px-2.5 py-0.5 bg-blue-100 text-blue-900 rounded-lg text-[11px] font-black">
+                      فارق عن الرصيد الحي: <span className="bidi-ltr font-mono">{formatKWD(statementMetrics.totalLiveGap ?? 0)}</span> د.ك
+                    </span>
+                  ) : null}
+                </div>
+                <p className="text-xs text-slate-600 font-medium">الرصيد الفعلي المعتمد في السجلات المركزية للعهدة (شامل كامل التاريخ)</p>
+              </div>
+            </div>
+            
+            <div className="flex flex-wrap items-center gap-4 sm:gap-6">
+              {report && (
+                <div className="text-right pl-4 border-l border-emerald-200/80">
+                  <span className="text-[11px] font-bold text-slate-500 block">رصيد نهاية الفترة بالكشف</span>
+                  <span className="text-lg font-black font-mono text-slate-900">
+                    {loading ? '—' : <><span className="bidi-ltr">{formatKWD(cashEndingBalance)}</span> د.ك</>}
+                  </span>
+                </div>
+              )}
+              <div className="text-left font-mono">
+                <span className="text-[11px] font-bold text-slate-500 block text-right font-sans">الرصيد الحي المعتمد</span>
+                <span className={`fluid-kpi font-black ${liveEmployeeBalance < 0 ? 'text-rose-600' : 'text-emerald-700'}`}>
+                  <span className="bidi-ltr">{formatKWD(liveEmployeeBalance)}</span> د.ك
+                </span>
+              </div>
+              {report && !loading && Math.abs(cashEndingBalance - liveEmployeeBalance) >= 0.001 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = { ...filters, startDate: '', endDate: '', branch: '' };
+                    setFilters(next);
+                    loadStatement(next, true);
+                  }}
+                  className="min-h-[40px] px-3 py-1.5 bg-white hover:bg-emerald-100 text-emerald-900 rounded-xl text-xs font-black border border-emerald-300 transition-all cursor-pointer shadow-2xs whitespace-nowrap"
+                  title="عرض كشف الحساب الشامل من البداية حتى الآن للمطابقة التامة"
+                >
+                  عرض السجل الكامل للمطابقة
+                </button>
+              )}
             </div>
           </div>
-          
-          <div className="flex flex-wrap items-center gap-4 sm:gap-6">
-            {report && (
-              <div className="text-right pl-4 border-l border-emerald-200/80">
-                <span className="text-[11px] font-bold text-slate-500 block">رصيد نهاية الكشف</span>
-                <span className="text-lg font-black font-mono text-slate-900">
-                  <span className="bidi-ltr">{formatKWD(cashEndingBalance)}</span> د.ك
+
+          {report && !loading && Math.abs(cashEndingBalance - liveEmployeeBalance) >= 0.001 && (
+            <div className="p-4 bg-white border border-blue-200 rounded-2xl shadow-2xs space-y-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
+                <span className="font-black text-slate-900 flex items-center gap-1.5">
+                  <Info size={14} className="text-blue-600 shrink-0" />
+                  جسر مطابقة رصيد نهاية الفترة مع الرصيد الحي
+                </span>
+                <span className="text-[11px] font-bold text-slate-500">
+                  {statementMetrics.isLiveIdentityReconciled ? 'المعادلة متوازنة بالفلس' : 'يرجى المراجعة'}
                 </span>
               </div>
-            )}
-            <div className="text-left font-mono">
-              <span className="text-[11px] font-bold text-slate-500 block text-right font-sans">الرصيد الحي المعتمد</span>
-              <span className={`fluid-kpi font-black ${liveEmployeeBalance < 0 ? 'text-rose-600' : 'text-emerald-700'}`}>
-                <span className="bidi-ltr">{formatKWD(liveEmployeeBalance)}</span> د.ك
-              </span>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+                <div className="p-2.5 bg-slate-50 rounded-xl border border-slate-200">
+                  <span className="text-[10px] font-bold text-slate-500 block">رصيد نهاية الفترة</span>
+                  <span className="font-mono font-black text-slate-900 bidi-ltr">{formatKWD(cashEndingBalance)} د.ك</span>
+                </div>
+                <div className="p-2.5 bg-blue-50/60 rounded-xl border border-blue-100">
+                  <span className="text-[10px] font-bold text-blue-800 block">
+                    حركات بعد نهاية الفترة ({statementMetrics.subsequentRowCount})
+                  </span>
+                  <span className="font-mono font-black text-blue-900 bidi-ltr">
+                    {statementMetrics.subsequentNet >= 0 ? '+' : ''}{formatKWD(statementMetrics.subsequentNet)} د.ك
+                  </span>
+                </div>
+                <div className="p-2.5 bg-indigo-50/60 rounded-xl border border-indigo-100">
+                  <span className="text-[10px] font-bold text-indigo-800 block">
+                    فروع/أقسام أخرى ({statementMetrics.otherBranchRowCount})
+                  </span>
+                  <span className="font-mono font-black text-indigo-900 bidi-ltr">
+                    {statementMetrics.otherBranchScopeNet >= 0 ? '+' : ''}{formatKWD(statementMetrics.otherBranchScopeNet)} د.ك
+                  </span>
+                </div>
+                <div className="p-2.5 bg-amber-50/70 rounded-xl border border-amber-200">
+                  <span className="text-[10px] font-bold text-amber-900 block">
+                    فرق جدول الموظفين عن السجل
+                  </span>
+                  <span className="font-mono font-black text-amber-900 bidi-ltr">
+                    {(statementMetrics.sheetVsHistoryDiff ?? 0) >= 0 ? '+' : ''}{formatKWD(statementMetrics.sheetVsHistoryDiff ?? 0)} د.ك
+                  </span>
+                </div>
+                <div className="p-2.5 bg-slate-900 text-white rounded-xl">
+                  <span className="text-[10px] font-bold text-emerald-400 block">الرصيد الحي المعتمد</span>
+                  <span className="font-mono font-black bidi-ltr">{formatKWD(liveEmployeeBalance)} د.ك</span>
+                </div>
+              </div>
+              {statementMetrics.undatedRowCount > 0 && (
+                <p className="text-[11px] font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-1.5">
+                  تنبيه تدقيقي: توجد <span className="bidi-ltr font-mono">{statementMetrics.undatedRowCount}</span> حركة بدون تاريخ صالح في سجل هذه العهدة، وتم إدراجها ضمن الفترة لعدم إسقاط أي مبلغ من المطابقة.
+                </p>
+              )}
             </div>
-            {report && Math.abs(cashEndingBalance - liveEmployeeBalance) >= 0.001 && (
-              <button
-                type="button"
-                onClick={() => {
-                  const next = { ...filters, startDate: '', endDate: '' };
-                  setFilters(next);
-                  loadStatement(next, true);
-                }}
-                className="min-h-[40px] px-3 py-1.5 bg-white hover:bg-emerald-100 text-emerald-900 rounded-xl text-xs font-black border border-emerald-300 transition-all cursor-pointer shadow-2xs whitespace-nowrap"
-                title="عرض كشف الحساب الشامل من البداية حتى الآن للمطابقة التامة"
-              >
-                عرض السجل الكامل للمطابقة
-              </button>
-            )}
-          </div>
+          )}
         </div>
       )}
 
@@ -1225,22 +1237,32 @@ export default function ReportViewer({
                 <div className="mt-3 mb-3 border border-slate-300 rounded-xl overflow-hidden break-inside-avoid">
                   <div className="bg-slate-900 text-white px-3 py-1.5 flex justify-between items-center text-[8.5pt] font-black">
                     <span className="flex items-center gap-1.5">
-                      <span>ملخص المركز المالي لحساب الفترة والعهدة المعتمدة</span>
+                      <span>ملخص المركز المالي لحساب الفترة — نطاق السيولة النقدية بالصندوق</span>
                     </span>
                     <span className="font-mono text-emerald-400 text-[8pt]">العملة: دينار كويتي (KWD) • 1 د.ك = 1000 فلس</span>
                   </div>
                   <div className="grid grid-cols-5 divide-x divide-x-reverse divide-slate-300 text-center bg-slate-50 text-slate-900 p-2 text-[8pt]">
                     <div className="p-1">
-                      <span className="text-[7.5pt] font-bold text-slate-500 block">الرصيد الافتتاحي:</span>
+                      <span className="text-[7.5pt] font-bold text-slate-500 block">الرصيد الافتتاحي ({statementMetrics.priorRowCount} حركة):</span>
                       <span className="font-black font-mono text-[9pt] text-slate-800"><span className="bidi-ltr">{formatKWD(initialOpeningBalance)}</span> د.ك</span>
                     </div>
                     <div className="p-1">
                       <span className="text-[7.5pt] font-bold text-emerald-800 block">إجمالي المقبوضات (مدين):</span>
                       <span className="font-black font-mono text-[9pt] text-emerald-700"><span className="bidi-ltr">+{formatKWD(filteredIn)}</span> د.ك</span>
+                      {(periodTransfersIn > 0) && (
+                        <span className="block text-[6.5pt] text-slate-600 font-bold">
+                          تشغيلي: {formatKWD(periodOperatingReceipts)} | تحويل: {formatKWD(periodTransfersIn)}
+                        </span>
+                      )}
                     </div>
                     <div className="p-1">
-                      <span className="text-[7.5pt] font-bold text-rose-800 block">إجمالي المدفوعات (دائن):</span>
+                      <span className="text-[7.5pt] font-bold text-rose-800 block">إجمالي المدفوعات النقدية (دائن):</span>
                       <span className="font-black font-mono text-[9pt] text-rose-700"><span className="bidi-ltr">-{formatKWD(filteredCashOut)}</span> د.ك</span>
+                      {(periodTransfersOut > 0 || periodSettlements > 0) && (
+                        <span className="block text-[6.5pt] text-slate-600 font-bold">
+                          تشغيلي: {formatKWD(periodOperatingCashPayments)} | تحويل: {formatKWD(periodTransfersOut)} | تسويات: {formatKWD(periodSettlements)}
+                        </span>
+                      )}
                     </div>
                     <div className="p-1">
                       <span className="text-[7.5pt] font-bold text-amber-800 block">الآجل غير المسدد:</span>
@@ -1303,11 +1325,20 @@ export default function ReportViewer({
               {/* Metric Cards Module */}
               <ReportMetricCards
                 openingBalance={initialOpeningBalance}
+                priorRowCount={statementMetrics.priorRowCount}
                 filteredIn={filteredIn}
+                operatingReceipts={periodOperatingReceipts}
+                transfersIn={periodTransfersIn}
                 filteredCashOut={filteredCashOut}
+                operatingCashPayments={periodOperatingCashPayments}
+                transfersOut={periodTransfersOut}
+                settlements={periodSettlements}
                 filteredUnpaidAccruals={filteredUnpaidAccruals}
                 cashEndingBalance={cashEndingBalance}
                 liveEmployeeBalance={liveEmployeeBalance}
+                isLoading={loading}
+                scopeLabel="نطاق السيولة النقدية بالصندوق (يشمل المقبوضات والتحويلات والتسويات ويستبعد الآجل غير المسدد)"
+                startDateLabel={statementMetrics.normStartDate || undefined}
               />
 
               {/* Modern Structural Section Switcher (No Print) */}
@@ -1372,18 +1403,26 @@ export default function ReportViewer({
                 <ReportTable
                   computedRows={computedRows}
                   openingBalance={initialOpeningBalance}
+                  priorRowCount={statementMetrics.priorRowCount}
                   finalBalance={cashEndingBalance}
                   totalIncome={filteredIn}
+                  operatingReceipts={periodOperatingReceipts}
+                  transfersIn={periodTransfersIn}
                   totalExpense={filteredTotalExpense}
                   totalCashExpense={filteredCashOut}
+                  operatingCashPayments={periodOperatingCashPayments}
+                  transfersOut={periodTransfersOut}
+                  settlements={periodSettlements}
                   totalAccrual={filteredUnpaidAccruals}
+                  filteredSubtotalIncome={displaySubtotals.income}
+                  filteredSubtotalCashOut={displaySubtotals.cashOut}
                   visibleColumns={visibleColumns}
                   searchKeyword={filters.searchKeyword || ''}
                   onSearchChange={(val) => setFilters(prev => ({ ...prev, searchKeyword: val }))}
-                  totalUnfilteredCount={rawRows.length}
+                  totalUnfilteredCount={allPeriodComputedRows.length}
                   isSearchActive={isSearchActive}
                   onResetAllFilters={() => {
-                    setFilters(prev => ({ ...prev, searchKeyword: '', targetMonth: '' }));
+                    setFilters(prev => ({ ...prev, searchKeyword: '', targetMonth: '', type: 'All' }));
                     setAccrualFilter('All');
                   }}
                   onPrintVoucher={handlePrintVoucher}
@@ -1406,11 +1445,23 @@ export default function ReportViewer({
               {/* Formal Bank Style Print Footer */}
               <ReportPrintFooter
                 rows={report.rows}
-                computedRows={computedRows}
+                computedRows={allPeriodComputedRows}
+                openingBalance={initialOpeningBalance}
                 finalBalance={cashEndingBalance}
                 totalIncome={filteredIn}
+                operatingReceipts={periodOperatingReceipts}
+                transfersIn={periodTransfersIn}
                 totalExpense={filteredTotalExpense}
                 totalCashExpense={filteredCashOut}
+                operatingCashPayments={periodOperatingCashPayments}
+                transfersOut={periodTransfersOut}
+                settlements={periodSettlements}
+                unpaidAccruals={filteredUnpaidAccruals}
+                subsequentNet={statementMetrics.subsequentNet}
+                subsequentRowCount={statementMetrics.subsequentRowCount}
+                otherBranchScopeNet={statementMetrics.otherBranchScopeNet}
+                sheetVsHistoryDiff={statementMetrics.sheetVsHistoryDiff}
+                liveBalance={statementMetrics.liveBalance}
                 companyProfile={companyProfile}
                 showSignatures={printOptions.showSignatures}
                 showStamp={printOptions.showStamp}
