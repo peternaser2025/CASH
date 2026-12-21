@@ -454,7 +454,11 @@ export default function TransactionForm({
     if (isEditMode) {
       try {
         if (onComplete) {
-          await onComplete(payload);
+          const res: any = await onComplete(payload);
+          if (res && res.success === false) {
+            setStatus({ type: 'error', message: res.error || 'تعذر حفظ وتحديث العملية في المصدر الرئيسي' });
+            return;
+          }
           invalidateCanonicalData();
           setStatus({ type: 'success', message: 'تم حفظ وتحديث العملية بنجاح' });
         } else {
@@ -605,11 +609,17 @@ export default function TransactionForm({
       ...(transaction || {}),
       id: transaction?.id,
       rowId: transaction?.id,
-      rowIndex: transaction?.rowIndex,
+      hasExplicitId: (transaction as any)?.hasExplicitId,
+      sheetRowIndex: (transaction as any)?.sheetRowIndex ?? transaction?.rowIndex,
+      rowIndex: (transaction as any)?.sheetRowIndex ?? transaction?.rowIndex,
       originalRowIndex: (transaction as any)?.originalRowIndex,
       previousEmployee: transaction?.previousEmployee || transaction?.employee,
       previousDate: transaction?.previousDate || transaction?.date,
-      previousAmount: transaction?.previousAmount || transaction?.amount,
+      previousAmount: transaction?.previousAmount ?? transaction?.amount,
+      previousDescription: (transaction as any)?.previousDescription ?? transaction?.description,
+      previousCategory: (transaction as any)?.previousCategory ?? transaction?.category,
+      previousBranch: (transaction as any)?.previousBranch ?? transaction?.branch,
+      previousType: (transaction as any)?.previousType ?? transaction?.type,
       date: formData.date,
       branch: formData.branch.trim() || 'عام',
       department: finalDepartment,

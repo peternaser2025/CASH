@@ -23,6 +23,16 @@ export const GOOGLE_APPS_SCRIPT_FULL_CODE = `/**
 // ----------------------------------------------------
 // دوال المساعدة للربط الديناميكي بدون أعمدة ميتة
 // ----------------------------------------------------
+function normalizeHeaderKey(raw) {
+  return String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ى/g, 'ي')
+    .replace(/ة/g, 'ه')
+    .replace(/[\\s_\\-–—()./\\\\:]/g, '');
+}
+
 function buildHeaderMap(sheet) {
   var map = {};
   if (!sheet || sheet.getLastColumn() === 0) return map;
@@ -30,19 +40,29 @@ function buildHeaderMap(sheet) {
   for (var c = 0; c < headers.length; c++) {
     var raw = String(headers[c] || '').trim();
     if (!raw) continue;
-    var norm = raw.toLowerCase().replace(/[\\s_\\-–()]/g, '');
-    map[norm] = c + 1; // 1-indexed column
+    var norm = normalizeHeaderKey(raw);
+    if (norm && map[norm] === undefined) {
+      map[norm] = c + 1; // 1-indexed column
+    }
   }
   return map;
 }
 
-function getColValue(rowValues, headerMap, aliases, fallbackVal) {
+function findHeaderCol(headerMap, aliases) {
   for (var i = 0; i < aliases.length; i++) {
-    var norm = aliases[i].toLowerCase().replace(/[\\s_\\-–()]/g, '');
+    var norm = normalizeHeaderKey(aliases[i]);
     if (headerMap[norm] !== undefined) {
-      var val = rowValues[headerMap[norm] - 1];
-      if (val !== undefined && val !== null && val !== '') return val;
+      return headerMap[norm]; // 1-indexed
     }
+  }
+  return -1;
+}
+
+function getColValue(rowValues, headerMap, aliases, fallbackVal) {
+  var col = findHeaderCol(headerMap, aliases);
+  if (col !== -1) {
+    var val = rowValues[col - 1];
+    if (val !== undefined && val !== null && val !== '') return val;
   }
   return fallbackVal !== undefined ? fallbackVal : '';
 }
@@ -252,7 +272,7 @@ function doPost(e) {
         
         for (var i = 0; i < values.length; i++) {
           var r = values[i];
-          var rId = getColValue(r, hMap, ['الرقم التعريفى', 'الرقم', 'id', 'معرف'], r[0]);
+          var rId = getColValue(r, hMap, ['الرقم التعريفى', 'الرقم التعريفي', 'الرقم', 'id', 'معرف'], r[0]);
           var rawDate = getColValue(r, hMap, ['التاريخ', 'date', 'تاريخ'], r[1]);
           var rDate = '';
           if (rawDate instanceof Date) {
@@ -486,66 +506,10 @@ function doPost(e) {
       return respondJSON({ success: true, message: 'تم تحديث وحفظ الإعدادات بنجاح' });
     }
 
-    // 7. تعديل حركة مالية مسجلة بأمان
+    // 7. تعديل حركة مالية مسجلة بأمان تام (بدون تكرار أو الكتابة فوق صف خاطئ)
     else if (action === 'update' || action === 'updateTransaction') {
-      var targetId = requestData.id || requestData.rowId || requestData.rowIndex || (requestData.data && (requestData.data.id || requestData.data.rowId || requestData.data.rowIndex));
-      var newData = requestData.data || {};
-      var lastRow = mainSheet.getLastRow();
-      
-      if (lastRow > 1) {
-        var hMap = buildHeaderMap(mainSheet);
-        var values = mainSheet.getRange(2, 1, lastRow - 1, Math.max(12, mainSheet.getLastColumn())).getValues();
-        var foundRow = -1;
-
-        for (var i = 0; i < values.length; i++) {
-          var rowIdVal = getColValue(values[i], hMap, ['الرقم التعريفى', 'id', 'معرف'], values[i][0]);
-          if (String(rowIdVal).trim() === String(targetId).trim()) {
-            foundRow = i + 2;
-            break;
-          }
-        }
-
-        if (foundRow === -1) {
-          var rowNum = parseInt(targetId);
-          if (!isNaN(rowNum) && rowNum >= 2 && rowNum <= lastRow) {
-            foundRow = rowNum;
-          }
-        }
-
-        if (foundRow !== -1) {
-          var typeStr = (newData.type === 'Income' || newData.type === 'إيراد') ? 'إيراد' : 'مصروف';
-          
-          function setColSafe(aliases, val, fallbackCol) {
-            var colIdx = fallbackCol;
-            for (var a = 0; a < aliases.length; a++) {
-              var norm = aliases[a].toLowerCase().replace(/[\\s_\\-–()]/g, '');
-              if (hMap[norm] !== undefined) {
-                colIdx = hMap[norm];
-                break;
-              }
-            }
-            if (colIdx && colIdx <= mainSheet.getLastColumn()) {
-              mainSheet.getRange(foundRow, colIdx).setValue(val);
-            }
-          }
-
-          if (newData.date) setColSafe(['التاريخ', 'date'], newData.date, 2);
-          setColSafe(['النوع', 'type'], typeStr, 3);
-          if (newData.category) setColSafe(['البند والتصنيف', 'category'], newData.category, 4);
-          if (newData.employee) setColSafe(['الموظف / الصندوق', 'employee'], newData.employee, 5);
-          if (newData.amount !== undefined) setColSafe(['المبلغ (د.ك)', 'amount'], parseFloat(newData.amount) || 0, 6);
-          if (newData.description !== undefined) setColSafe(['الملاحظات والبيان', 'description'], newData.description, 7);
-          if (newData.branch) setColSafe(['الفرع', 'branch'], newData.branch, 8);
-          if (newData.targetMonth !== undefined) setColSafe(['targetMonth', 'شهر الاستحقاق'], newData.targetMonth, 9);
-          if (newData.vendorName !== undefined) setColSafe(['vendorName', 'اسم المورد'], newData.vendorName, 10);
-          if (newData.linkedAccrualId !== undefined) setColSafe(['linkedAccrualId'], newData.linkedAccrualId, 11);
-          if (newData.isSettlement !== undefined) setColSafe(['isSettlement'], newData.isSettlement, 12);
-
-          logAction(logSheet, 'UPDATE_TRANSACTION', 'تعديل الحركة بالمعرف: ' + targetId, 'نجاح');
-          return respondJSON({ success: true, message: "تم تعديل الحركة بأمان تام" });
-        }
-      }
-      return respondJSON({ success: false, error: "لم يتم العثور على الحركة المالية للتعديل في الشيت" });
+      var updateRes = performSafeTransactionUpdate(ss, mainSheet, requestData);
+      return respondJSON(updateRes);
     }
 
     // 8. حذف حركة مالية بأمان تام
@@ -1472,5 +1436,640 @@ function logAction(logSheet, action, details, status) {
     var now = Utilities.formatDate(new Date(), Session.getScriptTimeZone() || 'GMT+3', 'yyyy-MM-dd HH:mm:ss');
     logSheet.appendRow([now, action, details, status || 'نجاح']);
   } catch (e) {}
+}
+
+/**
+ * ----------------------------------------------------------------------------
+ * دوال المساعدة للتعديل الآمن (Safe Multi-Stage In-Place Transaction Update)
+ * ----------------------------------------------------------------------------
+ */
+function isAutoRowId(val) {
+  var s = String(val === null || val === undefined ? '' : val).trim();
+  return /^row_\\d+$/i.test(s);
+}
+
+function normTextForMatch(val) {
+  return String(val === null || val === undefined ? '' : val)
+    .trim()
+    .toLowerCase()
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ى/g, 'ي')
+    .replace(/ة/g, 'ه')
+    .replace(/\\s+/g, ' ');
+}
+
+function parseAmountForMatch(val) {
+  if (typeof val === 'number') return isNaN(val) ? NaN : val;
+  var s = String(val === null || val === undefined ? '' : val)
+    .replace(/[,٬\\s]/g, '')
+    .replace(/د\\.?ك/g, '')
+    .replace(/kwd/gi, '')
+    .trim();
+  if (!s) return NaN;
+  var n = parseFloat(s);
+  return isNaN(n) ? NaN : n;
+}
+
+function amountsClose(a, b) {
+  if (isNaN(a) || isNaN(b)) return false;
+  return Math.abs(Math.abs(a) - Math.abs(b)) <= 0.005;
+}
+
+function normalizeDateForMatch(val) {
+  if (!val && val !== 0) return '';
+  if (val instanceof Date && !isNaN(val.getTime())) {
+    try {
+      return Utilities.formatDate(val, Session.getScriptTimeZone() || 'GMT', 'yyyy-MM-dd');
+    } catch (e) {
+      var y = val.getUTCFullYear();
+      var m = ('0' + (val.getUTCMonth() + 1)).slice(-2);
+      var d = ('0' + val.getUTCDate()).slice(-2);
+      return y + '-' + m + '-' + d;
+    }
+  }
+  if (typeof val === 'number' && val > 1000) {
+    var epoch = new Date(Date.UTC(1899, 11, 30) + Math.floor(val) * 86400000);
+    var ey = epoch.getUTCFullYear();
+    var em = ('0' + (epoch.getUTCMonth() + 1)).slice(-2);
+    var ed = ('0' + epoch.getUTCDate()).slice(-2);
+    return ey + '-' + em + '-' + ed;
+  }
+  var str = String(val).trim().split('T')[0].split(' ')[0];
+  var mIso = str.match(/^(\\d{4})[\\/\\-](\\d{1,2})[\\/\\-](\\d{1,2})$/);
+  if (mIso) {
+    return mIso[1] + '-' + ('0' + mIso[2]).slice(-2) + '-' + ('0' + mIso[3]).slice(-2);
+  }
+  var mDmy = str.match(/^(\\d{1,2})[\\/\\-](\\d{1,2})[\\/\\-](\\d{4})$/);
+  if (mDmy) {
+    return mDmy[3] + '-' + ('0' + mDmy[2]).slice(-2) + '-' + ('0' + mDmy[1]).slice(-2);
+  }
+  return str;
+}
+
+function resolveUpdatedTypeLabel(rawNewType, existingTypeStr) {
+  var nextT = String(rawNewType === null || rawNewType === undefined ? '' : rawNewType).trim();
+  var prevT = String(existingTypeStr === null || existingTypeStr === undefined ? '' : existingTypeStr).trim();
+  if (!nextT) return prevT;
+
+  var nextNorm = normTextForMatch(nextT);
+  var prevNorm = normTextForMatch(prevT);
+
+  var isSpecialPrev = (
+    prevNorm.indexOf('تحويل') !== -1 ||
+    prevNorm.indexOf('transfer') !== -1 ||
+    prevNorm.indexOf('سداد') !== -1 ||
+    prevNorm.indexOf('settlement') !== -1 ||
+    prevNorm.indexOf('استحقاق') !== -1 ||
+    prevNorm.indexOf('accrual') !== -1
+  );
+
+  if (nextNorm.indexOf('transferin') !== -1 || nextNorm.indexOf('تحويل وارد') !== -1) {
+    return prevNorm.indexOf('تحويل') !== -1 ? prevT : 'تحويل وارد';
+  }
+  if (nextNorm.indexOf('transferout') !== -1 || nextNorm.indexOf('تحويل صادر') !== -1) {
+    return prevNorm.indexOf('تحويل') !== -1 ? prevT : 'تحويل صادر';
+  }
+  if (nextNorm === 'transfer' || nextNorm === 'تحويل' || nextNorm === 'تحويل عهده') {
+    return prevNorm.indexOf('تحويل') !== -1 ? prevT : 'تحويل عهدة';
+  }
+  if (nextNorm === 'settlement' || nextNorm.indexOf('سداد') !== -1) {
+    return prevNorm.indexOf('سداد') !== -1 ? prevT : 'سداد مستحقات';
+  }
+  if (nextNorm === 'accrual' || nextNorm.indexOf('استحقاق') !== -1) {
+    return prevNorm.indexOf('استحقاق') !== -1 ? prevT : 'استحقاق';
+  }
+  if (nextNorm === 'income' || nextNorm === 'ايراد' || nextNorm === 'مقبوضات' || nextNorm === 'وارد') {
+    if (prevNorm === 'تغذيه عهده' || prevNorm === 'رصيد افتتاحي' || prevNorm.indexOf('تحويل') !== -1) {
+      return prevT;
+    }
+    return 'إيراد';
+  }
+  if (nextNorm === 'expense' || nextNorm === 'مصروف' || nextNorm === 'مدفوعات' || nextNorm === 'منصرف') {
+    if (isSpecialPrev) {
+      return prevT;
+    }
+    if (prevNorm === 'صرف عهده') {
+      return prevT;
+    }
+    return 'مصروف';
+  }
+  return nextT;
+}
+
+function isEmployeeIncomeType(typeVal) {
+  var t = normTextForMatch(typeVal);
+  return (
+    t === 'ايراد' ||
+    t === 'income' ||
+    t === 'تغذيه عهده' ||
+    t === 'رصيد افتتاحي' ||
+    t === 'تحويل وارد' ||
+    t === 'transfer-in' ||
+    t === 'transferin'
+  );
+}
+
+function isEmployeeExpenseType(typeVal) {
+  var t = normTextForMatch(typeVal);
+  return (
+    t === 'مصروف' ||
+    t === 'expense' ||
+    t === 'صرف عهده' ||
+    t === 'سداد مشتريات' ||
+    t === 'سداد مستحقات' ||
+    t === 'تحويل صادر' ||
+    t === 'transfer-out' ||
+    t === 'transferout'
+  );
+}
+
+function performSafeTransactionUpdate(ss, mainSheet, requestData) {
+  var newData = requestData.data || {};
+  var rawId = requestData.id !== undefined ? requestData.id
+    : (requestData.rowId !== undefined ? requestData.rowId
+    : (newData.id !== undefined ? newData.id
+    : (newData.rowId !== undefined ? newData.rowId : '')));
+  var targetId = String(rawId === null || rawId === undefined ? '' : rawId).trim();
+
+  var explicitFlag = requestData.hasExplicitId !== undefined
+    ? Boolean(requestData.hasExplicitId)
+    : (newData.hasExplicitId !== undefined ? Boolean(newData.hasExplicitId) : undefined);
+  var hasExplicitId = explicitFlag === true || (explicitFlag === undefined && targetId !== '' && !isAutoRowId(targetId));
+
+  var prevDate = normalizeDateForMatch(requestData.previousDate !== undefined ? requestData.previousDate : (newData.previousDate || ''));
+  var prevEmpRaw = requestData.previousEmployee !== undefined ? requestData.previousEmployee : (newData.previousEmployee || '');
+  var prevEmp = normTextForMatch(prevEmpRaw);
+  var prevAmtRaw = requestData.previousAmount !== undefined ? requestData.previousAmount : newData.previousAmount;
+  var prevAmt = (prevAmtRaw !== undefined && prevAmtRaw !== null && String(prevAmtRaw).trim() !== '') ? parseAmountForMatch(prevAmtRaw) : NaN;
+  var hasPrevAmt = !isNaN(prevAmt);
+  var prevDesc = normTextForMatch(requestData.previousDescription !== undefined ? requestData.previousDescription : (newData.previousDescription || ''));
+  var prevCat = normTextForMatch(requestData.previousCategory !== undefined ? requestData.previousCategory : (newData.previousCategory || ''));
+  var prevBranch = normTextForMatch(requestData.previousBranch !== undefined ? requestData.previousBranch : (newData.previousBranch || ''));
+  var hasIdentity = Boolean(prevDate || prevEmp || hasPrevAmt);
+
+  var lastRow = mainSheet.getLastRow();
+  var lastCol = Math.max(1, mainSheet.getLastColumn());
+  if (lastRow <= 1) {
+    return { success: false, updated: false, code: 'EMPTY_SHEET', error: 'شيت الحركات فارغ، لا توجد حركة لتعديلها' };
+  }
+
+  var ID_ALIASES = ['الرقم التعريفى', 'الرقم التعريفي', 'الرقم', 'id', 'معرف', 'txid', 'transactionid'];
+  var DATE_ALIASES = ['التاريخ', 'date', 'تاريخ'];
+  var TYPE_ALIASES = ['النوع', 'type', 'نوع', 'نوع العملية', 'الحركة'];
+  var CAT_ALIASES = ['البند والتصنيف', 'التصنيف', 'البند', 'category', 'بند', 'تصنيف'];
+  var EMP_ALIASES = ['الموظف / الصندوق', 'الموظف', 'الصندوق', 'العهدة', 'المسؤول', 'employee', 'custody', 'عهدة'];
+  var AMT_ALIASES = ['المبلغ (د.ك)', 'المبلغ د.ك', 'المبلغ', 'القيمة', 'amount', 'المبلغدك'];
+  var INC_ALIASES = ['الوارد', 'المقبوضات', 'دخل', 'مدين', 'income', 'credit', 'receipt'];
+  var EXP_ALIASES = ['المنصرف', 'المدفوعات', 'صرف', 'دائن', 'expense', 'debit', 'payment'];
+  var DESC_ALIASES = ['الملاحظات والبيان', 'البيان', 'الملاحظات', 'الوصف', 'التفاصيل', 'description', 'notes', 'memo', 'ملاحظات'];
+  var BRANCH_ALIASES = ['الفرع', 'branch', 'فرع', 'القسم'];
+  var TARGET_MONTH_ALIASES = ['targetMonth', 'شهر الاستحقاق', 'شهرالاستحقاق'];
+  var VENDOR_ALIASES = ['vendorName', 'اسم المورد', 'المورد'];
+  var LINKED_ACCRUAL_ALIASES = ['linkedAccrualId', 'معرف الالتزام المرتبط'];
+  var IS_SETTLEMENT_ALIASES = ['isSettlement', 'نوع التسوية'];
+
+  var hMap = buildHeaderMap(mainSheet);
+  var amtCol = findHeaderCol(hMap, AMT_ALIASES);
+  var incCol = findHeaderCol(hMap, INC_ALIASES);
+  var expCol = findHeaderCol(hMap, EXP_ALIASES);
+  var hasSplitAmtCols = (incCol !== -1 || expCol !== -1);
+
+  var values = mainSheet.getRange(2, 1, lastRow - 1, lastCol).getValues();
+
+  function readRowAmount(r) {
+    if (amtCol !== -1 && amtCol <= r.length) {
+      var direct = parseAmountForMatch(r[amtCol - 1]);
+      if (!isNaN(direct) && direct !== 0) return direct;
+      if (!hasSplitAmtCols && !isNaN(direct)) return direct;
+    }
+    if (hasSplitAmtCols) {
+      var inV = (incCol !== -1 && incCol <= r.length) ? (parseAmountForMatch(r[incCol - 1]) || 0) : 0;
+      var outV = (expCol !== -1 && expCol <= r.length) ? (parseAmountForMatch(r[expCol - 1]) || 0) : 0;
+      if (inV !== 0) return Math.abs(inV);
+      if (outV !== 0) return Math.abs(outV);
+      return 0;
+    }
+    if (r.length >= 6) {
+      var fb = parseAmountForMatch(r[5]);
+      return isNaN(fb) ? 0 : fb;
+    }
+    return 0;
+  }
+
+  function evaluateIdentity(r) {
+    var conflicts = 0;
+    var score = 0;
+
+    if (prevDate) {
+      var rDate = normalizeDateForMatch(getColValue(r, hMap, DATE_ALIASES, r[1]));
+      if (rDate === prevDate) score += 3;
+      else conflicts += 1;
+    }
+    if (prevEmp) {
+      var rEmp = normTextForMatch(getColValue(r, hMap, EMP_ALIASES, r[4]));
+      if (rEmp === prevEmp) score += 3;
+      else conflicts += 1;
+    }
+    if (hasPrevAmt) {
+      var rAmt = readRowAmount(r);
+      if (amountsClose(rAmt, prevAmt)) score += 3;
+      else conflicts += 1;
+    }
+    if (prevDesc) {
+      var rDesc = normTextForMatch(getColValue(r, hMap, DESC_ALIASES, r[6]));
+      if (rDesc === prevDesc) score += 2;
+    }
+    if (prevCat) {
+      var rCat = normTextForMatch(getColValue(r, hMap, CAT_ALIASES, r[3]));
+      if (rCat === prevCat) score += 1;
+    }
+    if (prevBranch) {
+      var rBranch = normTextForMatch(getColValue(r, hMap, BRANCH_ALIASES, r[7]));
+      if (rBranch === prevBranch) score += 1;
+    }
+    return { ok: conflicts === 0, conflicts: conflicts, score: score };
+  }
+
+  var foundIdx = -1;
+  var matchedBy = '';
+
+  // Stage 1: Explicit non-synthetic ID lookup (with identity verification / duplicate disambiguation)
+  if (hasExplicitId && targetId !== '') {
+    var idMatches = [];
+    for (var i = 0; i < values.length; i++) {
+      var rowIdVal = String(getColValue(values[i], hMap, ID_ALIASES, values[i][0]) || '').trim();
+      if (rowIdVal === targetId) {
+        idMatches.push(i);
+      }
+    }
+    if (idMatches.length === 1) {
+      if (!hasIdentity || evaluateIdentity(values[idMatches[0]]).ok) {
+        foundIdx = idMatches[0];
+        matchedBy = 'id';
+      }
+    } else if (idMatches.length > 1) {
+      var verifiedIdMatches = [];
+      for (var m = 0; m < idMatches.length; m++) {
+        var ev = evaluateIdentity(values[idMatches[m]]);
+        if (ev.ok) verifiedIdMatches.push({ idx: idMatches[m], score: ev.score });
+      }
+      if (verifiedIdMatches.length === 1) {
+        foundIdx = verifiedIdMatches[0].idx;
+        matchedBy = 'id_disambiguated';
+      } else if (verifiedIdMatches.length > 1) {
+        verifiedIdMatches.sort(function(a, b) { return b.score - a.score; });
+        if (verifiedIdMatches[0].score > verifiedIdMatches[1].score) {
+          foundIdx = verifiedIdMatches[0].idx;
+          matchedBy = 'id_scored';
+        }
+      }
+    }
+  }
+
+  // Stage 2: Verified 1-based sheetRowIndex (or originalRowIndex + 2, or synthetic row_N + 2)
+  if (foundIdx === -1) {
+    var candSheetRow = NaN;
+    var sheetRowCandidates = [
+      requestData.sheetRowIndex,
+      newData.sheetRowIndex,
+      requestData.rowIndex,
+      newData.rowIndex
+    ];
+    for (var sr = 0; sr < sheetRowCandidates.length; sr++) {
+      var rawCand = sheetRowCandidates[sr];
+      if (rawCand !== undefined && rawCand !== null && String(rawCand).trim() !== '' && /^\\d+$/.test(String(rawCand).trim())) {
+        var parsedCand = parseInt(String(rawCand).trim(), 10);
+        if (parsedCand >= 2 && parsedCand <= lastRow) {
+          candSheetRow = parsedCand;
+          break;
+        }
+      }
+    }
+    if (isNaN(candSheetRow)) {
+      var rawOrigIdx = requestData.originalRowIndex !== undefined ? requestData.originalRowIndex : newData.originalRowIndex;
+      if (rawOrigIdx !== undefined && rawOrigIdx !== null && String(rawOrigIdx).trim() !== '' && /^\\d+$/.test(String(rawOrigIdx).trim())) {
+        var origNum = parseInt(String(rawOrigIdx).trim(), 10);
+        if (origNum >= 0 && origNum + 2 <= lastRow) {
+          candSheetRow = origNum + 2;
+        }
+      }
+    }
+    if (isNaN(candSheetRow)) {
+      var rowIdMatch = targetId.match(/^row_(\\d+)$/i);
+      if (rowIdMatch) {
+        var syntheticRow = parseInt(rowIdMatch[1], 10) + 2;
+        if (syntheticRow >= 2 && syntheticRow <= lastRow) {
+          candSheetRow = syntheticRow;
+        }
+      }
+    }
+
+    if (!isNaN(candSheetRow) && candSheetRow >= 2 && candSheetRow <= lastRow) {
+      var candIdx = candSheetRow - 2;
+      if (hasIdentity) {
+        if (evaluateIdentity(values[candIdx]).ok) {
+          foundIdx = candIdx;
+          matchedBy = 'sheet_row_verified';
+        }
+      } else if (!hasExplicitId) {
+        foundIdx = candIdx;
+        matchedBy = 'sheet_row';
+      }
+    }
+  }
+
+  // Stage 3: Unique identity match across all rows
+  if (foundIdx === -1 && (prevDate && (prevEmp || hasPrevAmt))) {
+    var coreMatches = [];
+    for (var j = 0; j < values.length; j++) {
+      if (evaluateIdentity(values[j]).ok) {
+        coreMatches.push(j);
+      }
+    }
+    if (coreMatches.length === 1) {
+      foundIdx = coreMatches[0];
+      matchedBy = 'identity_unique';
+    } else if (coreMatches.length > 1) {
+      var narrowed = coreMatches.slice();
+      if (prevDesc) {
+        var byDesc = narrowed.filter(function(idx) {
+          return normTextForMatch(getColValue(values[idx], hMap, DESC_ALIASES, values[idx][6])) === prevDesc;
+        });
+        if (byDesc.length > 0) narrowed = byDesc;
+      }
+      if (narrowed.length > 1 && prevCat) {
+        var byCat = narrowed.filter(function(idx) {
+          return normTextForMatch(getColValue(values[idx], hMap, CAT_ALIASES, values[idx][3])) === prevCat;
+        });
+        if (byCat.length > 0) narrowed = byCat;
+      }
+      if (narrowed.length > 1 && prevBranch) {
+        var byBr = narrowed.filter(function(idx) {
+          return normTextForMatch(getColValue(values[idx], hMap, BRANCH_ALIASES, values[idx][7])) === prevBranch;
+        });
+        if (byBr.length > 0) narrowed = byBr;
+      }
+      if (narrowed.length === 1) {
+        foundIdx = narrowed[0];
+        matchedBy = 'identity_tiebroken';
+      }
+    }
+  }
+
+  // Stage 4: Legacy numeric fallback ONLY when no identity fields were supplied
+  if (foundIdx === -1 && !hasIdentity && /^\\d+$/.test(targetId)) {
+    var legacyRow = parseInt(targetId, 10);
+    if (legacyRow >= 2 && legacyRow <= lastRow) {
+      foundIdx = legacyRow - 2;
+      matchedBy = 'legacy_row';
+    }
+  }
+
+  if (foundIdx === -1) {
+    return {
+      success: false,
+      updated: false,
+      code: 'ROW_NOT_FOUND',
+      error: 'لم يتم العثور على الحركة المالية المطابقة للتعديل في الشيت دون المخاطرة بتعديل صف خاطئ'
+    };
+  }
+
+  var foundRow = foundIdx + 2;
+  var oldRow = values[foundIdx];
+  var existingId = getColValue(oldRow, hMap, ID_ALIASES, oldRow[0]);
+  var existingDate = normalizeDateForMatch(getColValue(oldRow, hMap, DATE_ALIASES, oldRow[1]));
+  var existingType = String(getColValue(oldRow, hMap, TYPE_ALIASES, oldRow[2] || '')).trim();
+  var existingCat = String(getColValue(oldRow, hMap, CAT_ALIASES, oldRow[3] || '')).trim();
+  var existingEmp = String(getColValue(oldRow, hMap, EMP_ALIASES, oldRow[4] || '')).trim();
+  var existingAmt = readRowAmount(oldRow);
+  var existingDesc = String(getColValue(oldRow, hMap, DESC_ALIASES, oldRow[6] || '')).trim();
+  var existingBranch = String(getColValue(oldRow, hMap, BRANCH_ALIASES, oldRow[7] || '')).trim();
+
+  function setColSafe(aliases, val, fallbackCol, allowFallback) {
+    var colIdx = findHeaderCol(hMap, aliases);
+    if (colIdx === -1 && allowFallback) {
+      colIdx = fallbackCol;
+    }
+    if (colIdx >= 1 && colIdx <= lastCol) {
+      mainSheet.getRange(foundRow, colIdx).setValue(val);
+      return true;
+    }
+    return false;
+  }
+
+  var finalDate = newData.date ? normalizeDateForMatch(newData.date) : existingDate;
+  var finalType = (newData.type !== undefined && String(newData.type).trim() !== '')
+    ? resolveUpdatedTypeLabel(newData.type, existingType)
+    : existingType;
+  var finalCat = (newData.category !== undefined && String(newData.category).trim() !== '')
+    ? String(newData.category).trim()
+    : existingCat;
+  var finalEmp = (newData.employee !== undefined && String(newData.employee).trim() !== '')
+    ? String(newData.employee).trim()
+    : existingEmp;
+  var parsedNewAmt = (newData.amount !== undefined && newData.amount !== null && String(newData.amount).trim() !== '')
+    ? parseAmountForMatch(newData.amount)
+    : NaN;
+  var finalAmt = !isNaN(parsedNewAmt) ? parsedNewAmt : existingAmt;
+  var finalDesc = (newData.description !== undefined) ? String(newData.description) : existingDesc;
+  var finalBranch = (newData.branch !== undefined && String(newData.branch).trim() !== '')
+    ? String(newData.branch).trim()
+    : existingBranch;
+
+  var useLegacyFallback = (Object.keys(hMap).length === 0 || lastCol <= 12);
+
+  if (newData.date) setColSafe(DATE_ALIASES, finalDate, 2, useLegacyFallback);
+  if (newData.type !== undefined && String(newData.type).trim() !== '') {
+    setColSafe(TYPE_ALIASES, finalType, 3, useLegacyFallback);
+  }
+  if (newData.category !== undefined && String(newData.category).trim() !== '') {
+    setColSafe(CAT_ALIASES, finalCat, 4, useLegacyFallback);
+  }
+  if (newData.employee !== undefined && String(newData.employee).trim() !== '') {
+    setColSafe(EMP_ALIASES, finalEmp, 5, useLegacyFallback);
+  }
+
+  if (!isNaN(parsedNewAmt)) {
+    if (amtCol !== -1) {
+      mainSheet.getRange(foundRow, amtCol).setValue(finalAmt);
+    }
+    if (hasSplitAmtCols) {
+      var prevInVal = (incCol !== -1 && incCol <= oldRow.length) ? (parseAmountForMatch(oldRow[incCol - 1]) || 0) : 0;
+      var prevOutVal = (expCol !== -1 && expCol <= oldRow.length) ? (parseAmountForMatch(oldRow[expCol - 1]) || 0) : 0;
+      var writeAsIncome = false;
+      if (prevInVal !== 0 && prevOutVal === 0) {
+        writeAsIncome = true;
+      } else if (prevOutVal !== 0 && prevInVal === 0) {
+        writeAsIncome = false;
+      } else {
+        writeAsIncome = isEmployeeIncomeType(finalType);
+      }
+      if (writeAsIncome) {
+        if (incCol !== -1) mainSheet.getRange(foundRow, incCol).setValue(Math.abs(finalAmt));
+        if (expCol !== -1 && prevOutVal !== 0) mainSheet.getRange(foundRow, expCol).setValue(0);
+      } else {
+        if (expCol !== -1) mainSheet.getRange(foundRow, expCol).setValue(Math.abs(finalAmt));
+        if (incCol !== -1 && prevInVal !== 0) mainSheet.getRange(foundRow, incCol).setValue(0);
+      }
+    } else if (amtCol === -1 && useLegacyFallback && lastCol >= 6) {
+      mainSheet.getRange(foundRow, 6).setValue(finalAmt);
+    }
+  }
+
+  if (newData.description !== undefined) setColSafe(DESC_ALIASES, finalDesc, 7, useLegacyFallback);
+  if (newData.branch !== undefined && String(newData.branch).trim() !== '') {
+    setColSafe(BRANCH_ALIASES, finalBranch, 8, useLegacyFallback);
+  }
+  if (newData.targetMonth !== undefined) setColSafe(TARGET_MONTH_ALIASES, newData.targetMonth, 9, false);
+  if (newData.vendorName !== undefined) setColSafe(VENDOR_ALIASES, newData.vendorName, 10, false);
+  if (newData.linkedAccrualId !== undefined) setColSafe(LINKED_ACCRUAL_ALIASES, newData.linkedAccrualId, 11, false);
+  if (newData.isSettlement !== undefined) setColSafe(IS_SETTLEMENT_ALIASES, newData.isSettlement, 12, false);
+
+  // Sync individual employee sheet (if same employee, exists, and matches exactly 1 row)
+  var empUpdated = false;
+  var empStatus = 'no_sheet';
+  var ignoreSheets = [
+    'Balances', 'Settings', 'SetupLog', 'Sheet1', 'الرئيسية', 'عمليات', 'employee',
+    'البيانات', 'Dashboard', 'Sheet2', 'Sheet3', 'Users', 'Employees', 'Transactions',
+    'ProfitLoss_Reports', 'Orders', 'Budgets', 'الموظفين', 'العهد', 'الطلبيات', 'الموازنات'
+  ];
+  var oldEmpName = String(prevEmpRaw || existingEmp || '').trim();
+  var targetEmpName = String(finalEmp || oldEmpName || '').trim();
+  if (oldEmpName && targetEmpName && normTextForMatch(oldEmpName) !== normTextForMatch(targetEmpName)) {
+    empStatus = 'skipped_employee_changed';
+  } else if (targetEmpName && ignoreSheets.indexOf(targetEmpName) === -1) {
+    var empSheet = ss.getSheetByName(targetEmpName);
+    if (empSheet && empSheet.getLastRow() > 1) {
+      var empLastRow = empSheet.getLastRow();
+      var empLastCol = Math.max(7, empSheet.getLastColumn());
+      var empMap = buildHeaderMap(empSheet);
+      var empDateCol = findHeaderCol(empMap, DATE_ALIASES); if (empDateCol === -1) empDateCol = 1;
+      var empTypeCol = findHeaderCol(empMap, TYPE_ALIASES); if (empTypeCol === -1) empTypeCol = 2;
+      var empCatCol = findHeaderCol(empMap, CAT_ALIASES); if (empCatCol === -1) empCatCol = 3;
+      var empAmtCol = findHeaderCol(empMap, AMT_ALIASES); if (empAmtCol === -1) empAmtCol = 4;
+      var empBrCol = findHeaderCol(empMap, BRANCH_ALIASES); if (empBrCol === -1) empBrCol = 5;
+      var empDescCol = findHeaderCol(empMap, DESC_ALIASES); if (empDescCol === -1) empDescCol = 6;
+      var empBalCol = findHeaderCol(empMap, ['الرصيد التراكمي', 'الرصيد', 'balance']); if (empBalCol === -1) empBalCol = 7;
+
+      var empRows = empSheet.getRange(2, 1, empLastRow - 1, empLastCol).getValues();
+      var matchDateForEmp = prevDate || existingDate;
+      var matchAmtForEmp = hasPrevAmt ? prevAmt : existingAmt;
+
+      var empMatches = [];
+      for (var er = 0; er < empRows.length; er++) {
+        var erDate = normalizeDateForMatch(empRows[er][empDateCol - 1]);
+        var erAmt = parseAmountForMatch(empRows[er][empAmtCol - 1]);
+        if (erDate === matchDateForEmp && amountsClose(erAmt, matchAmtForEmp)) {
+          empMatches.push(er);
+        }
+      }
+      if (empMatches.length > 1) {
+        var empNarrow = empMatches.slice();
+        var cmpDesc = prevDesc || normTextForMatch(existingDesc);
+        if (cmpDesc) {
+          var eByDesc = empNarrow.filter(function(idx) {
+            return normTextForMatch(empRows[idx][empDescCol - 1]) === cmpDesc;
+          });
+          if (eByDesc.length > 0) empNarrow = eByDesc;
+        }
+        var cmpCat = prevCat || normTextForMatch(existingCat);
+        if (empNarrow.length > 1 && cmpCat) {
+          var eByCat = empNarrow.filter(function(idx) {
+            return normTextForMatch(empRows[idx][empCatCol - 1]) === cmpCat;
+          });
+          if (eByCat.length > 0) empNarrow = eByCat;
+        }
+        var cmpBr = prevBranch || normTextForMatch(existingBranch);
+        if (empNarrow.length > 1 && cmpBr) {
+          var eByBr = empNarrow.filter(function(idx) {
+            return normTextForMatch(empRows[idx][empBrCol - 1]) === cmpBr;
+          });
+          if (eByBr.length > 0) empNarrow = eByBr;
+        }
+        empMatches = empNarrow;
+      }
+
+      if (empMatches.length === 1) {
+        var eIdx = empMatches[0];
+        var eSheetRow = eIdx + 2;
+        var updatedEmpType = (newData.type !== undefined && String(newData.type).trim() !== '')
+          ? resolveUpdatedTypeLabel(newData.type, empRows[eIdx][empTypeCol - 1])
+          : empRows[eIdx][empTypeCol - 1];
+
+        empSheet.getRange(eSheetRow, empDateCol).setValue(finalDate);
+        empSheet.getRange(eSheetRow, empTypeCol).setValue(updatedEmpType);
+        empSheet.getRange(eSheetRow, empCatCol).setValue(finalCat);
+        empSheet.getRange(eSheetRow, empAmtCol).setValue(finalAmt);
+        empSheet.getRange(eSheetRow, empBrCol).setValue(finalBranch);
+        empSheet.getRange(eSheetRow, empDescCol).setValue(finalDesc);
+
+        empRows[eIdx][empDateCol - 1] = finalDate;
+        empRows[eIdx][empTypeCol - 1] = updatedEmpType;
+        empRows[eIdx][empCatCol - 1] = finalCat;
+        empRows[eIdx][empAmtCol - 1] = finalAmt;
+        empRows[eIdx][empBrCol - 1] = finalBranch;
+        empRows[eIdx][empDescCol - 1] = finalDesc;
+
+        // Recompute running balance column sequentially without inserting/deleting rows
+        var running = 0;
+        var balColValues = [];
+        for (var br = 0; br < empRows.length; br++) {
+          var rowT = empRows[br][empTypeCol - 1];
+          var rowA = parseAmountForMatch(empRows[br][empAmtCol - 1]) || 0;
+          if (isEmployeeIncomeType(rowT)) {
+            running += rowA;
+          } else if (isEmployeeExpenseType(rowT)) {
+            running -= rowA;
+          }
+          balColValues.push([Math.round(running * 1000) / 1000]);
+        }
+        empSheet.getRange(2, empBalCol, balColValues.length, 1).setValues(balColValues);
+        empUpdated = true;
+        empStatus = 'updated';
+      } else if (empMatches.length === 0) {
+        empStatus = 'not_found';
+      } else {
+        empStatus = 'ambiguous_match';
+      }
+    }
+  }
+
+  SpreadsheetApp.flush();
+
+  try {
+    var logSheet = getOrCreateSetupLogSheet(ss);
+    logAction(
+      logSheet,
+      'UPDATE_TRANSACTION',
+      'تعديل الصف ' + foundRow + ' (' + matchedBy + ') | المعرف: ' + (existingId || targetId || 'بدون') + ' | المبلغ: ' + finalAmt + ' | شيت الموظف: ' + empStatus,
+      'نجاح'
+    );
+  } catch (logErr) {}
+
+  var returnId = (existingId !== undefined && existingId !== null && String(existingId).trim() !== '')
+    ? existingId
+    : targetId;
+
+  return {
+    success: true,
+    updated: true,
+    updatedRow: foundRow,
+    matchedBy: matchedBy,
+    id: returnId,
+    employeeSheetUpdated: empUpdated,
+    employeeSheetStatus: empStatus,
+    data: {
+      id: returnId,
+      date: finalDate,
+      type: finalType,
+      category: finalCat,
+      employee: finalEmp,
+      amount: finalAmt,
+      description: finalDesc,
+      branch: finalBranch,
+      rowIndex: foundRow
+    },
+    message: 'تم تعديل الحركة المالية وحفظها بنجاح في الشيت'
+  };
 }
 `;

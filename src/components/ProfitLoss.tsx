@@ -1363,6 +1363,14 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
 
         const updatePayload = {
           id: targetId,
+          hasExplicitId: Boolean(targetRow?.ID !== undefined && targetRow?.ID !== null && String(targetRow.ID).trim() !== '' && !/^row_\d+$/i.test(String(targetRow.ID).trim())),
+          previousEmployee: targetRow?.Employee,
+          previousDate: targetRow?.DateStr,
+          previousAmount: targetRow?.Amount,
+          previousDescription: targetRow?.Description,
+          previousCategory: targetRow?.Category,
+          previousBranch: targetRow?.Branch,
+          previousType: targetRow?.Type,
           date: dateVal,
           branch: branchVal,
           employee: empVal,
@@ -1374,8 +1382,11 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
           isExcluded: isExclVal
         };
 
-        await apiService.updateTransaction(targetId, updatePayload);
-        gasService.updateTransaction(targetId, updatePayload).catch(() => {});
+        const gasRes = await gasService.updateTransaction(targetId, updatePayload);
+        if (!gasRes || gasRes.success !== true || gasRes.updated === false) {
+          toast(`❌ ${gasRes?.error || 'تعذر حفظ التعديل في المصدر الرئيسي — لم يتم تغيير السجل.'}`);
+          return;
+        }
 
         const updatedList = allData.map(r => {
           if (r._uid === (editModalData.targetUid ?? targetRow?._uid)) {

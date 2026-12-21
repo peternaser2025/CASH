@@ -50,7 +50,7 @@ export default function EditTransactionModal({
             isUpdating={isUpdating}
             onCancel={onClose}
             onComplete={async (updatedData) => {
-              await onSubmit({ preventDefault: () => {} } as any, updatedData);
+              return await onSubmit({ preventDefault: () => {} } as any, updatedData);
             }}
           />
         </motion.div>

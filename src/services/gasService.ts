@@ -263,12 +263,21 @@ function formatAbortOrNetworkError(err: any): { reasonCode: GasHealthReasonCode;
 }
 
 // Helper to robustly parse responses from Google Apps Script
-function safeParseGasResponse(text: string, responseOk: boolean = true): { success: boolean; data?: any; error?: string; [key: string]: any } {
+function safeParseGasResponse(
+  text: string,
+  responseOk: boolean = true,
+  strictJson: boolean = false
+): { success: boolean; data?: any; error?: string; [key: string]: any } {
   if (!text || !text.trim()) {
-    if (responseOk) {
+    if (!strictJson && responseOk) {
       return { success: true };
     }
-    return { success: false, error: 'استجابة فارغة من السيرفر' };
+    return {
+      success: false,
+      error: strictJson
+        ? 'استجاب Google Apps Script برد فارغ — لم يتم تأكيد حفظ التعديل'
+        : 'استجابة فارغة من السيرفر'
+    };
   }
 
   const cleaned = text.trim().replace(/^\uFEFF/, '');
@@ -285,18 +294,28 @@ function safeParseGasResponse(text: string, responseOk: boolean = true): { succe
     const parsed = JSON.parse(cleaned);
     if (typeof parsed === 'object' && parsed !== null) {
       if (parsed.success === false) {
-        return { success: false, error: parsed.error || 'فشل تنفيذ العملية على شيت جوجل' };
+        return { ...parsed, success: false, error: parsed.error || 'فشل تنفيذ العملية على شيت جوجل' };
       }
-      return { success: true, ...parsed };
+      if (strictJson && parsed.success !== true) {
+        return {
+          ...parsed,
+          success: false,
+          error: parsed.error || 'لم يؤكد Google Apps Script نجاح الحفظ (success !== true)'
+        };
+      }
+      return { ...parsed, success: parsed.success !== false };
     }
     if (typeof parsed === 'boolean') {
-      return { success: parsed };
+      return { success: strictJson ? parsed === true : parsed };
     }
     if (typeof parsed === 'string') {
       try {
         const inner = JSON.parse(parsed);
         if (typeof inner === 'object' && inner !== null) {
-          return { success: inner.success !== false, ...inner };
+          if (inner.success === false || (strictJson && inner.success !== true)) {
+            return { ...inner, success: false, error: inner.error || 'لم يؤكد Google Apps Script نجاح الحفظ' };
+          }
+          return { ...inner, success: inner.success !== false };
         }
       } catch {
         // ignore
@@ -313,16 +332,33 @@ function safeParseGasResponse(text: string, responseOk: boolean = true): { succe
       const parsed = JSON.parse(jsonMatch[0]);
       if (typeof parsed === 'object' && parsed !== null) {
         if (parsed.success === false) {
-          return { success: false, error: parsed.error || 'فشل تنفيذ العملية على شيت جوجل' };
+          return { ...parsed, success: false, error: parsed.error || 'فشل تنفيذ العملية على شيت جوجل' };
         }
-        return { success: true, ...parsed };
+        if (strictJson && parsed.success !== true) {
+          return {
+            ...parsed,
+            success: false,
+            error: parsed.error || 'لم يؤكد Google Apps Script نجاح الحفظ'
+          };
+        }
+        return { ...parsed, success: parsed.success !== false };
       }
     } catch {
       // ignore
     }
   }
 
-  // 3. String keywords match
+  if (strictJson) {
+    const errMsgMatch = cleaned.match(/Exception:\s*([^\n<]+)/i);
+    return {
+      success: false,
+      error: errMsgMatch
+        ? errMsgMatch[1].trim()
+        : 'استجابة غير متوقعة (ليست JSON صالحاً) من Google Apps Script — لم يتم تأكيد حفظ التعديل'
+    };
+  }
+
+  // 3. String keywords match (legacy non-strict only)
   if (cleaned.toLowerCase().includes('success') || cleaned.toLowerCase().includes('true') || cleaned === 'OK') {
     return { success: true };
   }
@@ -980,51 +1016,101 @@ export const gasService = {
   },
 
   // WRITE OPERATION: STRICTLY ZERO AUTOMATIC RETRIES
-  async updateTransaction(id: number | string, transaction: any): Promise<{ success: boolean; error?: string; data?: any }> {
-    const targetId = String(transaction.id || transaction.rowId || transaction.rowIndex || id);
-    const serverRes = await apiService.updateTransaction(targetId, transaction);
-    this.clearCache();
+  // Source of truth rule: when GAS URL is configured, NEVER mask a GAS failure with Express success.
+  async updateTransaction(
+    id: number | string,
+    transaction: any
+  ): Promise<{ success: boolean; updated?: boolean; updatedRow?: number; error?: string; data?: any }> {
+    const rawTargetId = transaction?.id ?? transaction?.rowId ?? id;
+    const targetId = rawTargetId !== undefined && rawTargetId !== null ? String(rawTargetId).trim() : '';
+    const sheetRowIndexRaw = transaction?.sheetRowIndex ?? transaction?.rowIndex;
+    const parsedSheetRow = parseInt(String(sheetRowIndexRaw ?? ''), 10);
+    const sheetRowIndex = !isNaN(parsedSheetRow) && parsedSheetRow >= 2 ? parsedSheetRow : undefined;
+    const hasExplicitId =
+      transaction?.hasExplicitId !== undefined
+        ? Boolean(transaction.hasExplicitId)
+        : Boolean(targetId && !/^row_\d+$/i.test(targetId));
+
+    const payloadData = {
+      ...transaction,
+      id: targetId,
+      rowId: targetId,
+      hasExplicitId,
+      sheetRowIndex,
+      rowIndex: sheetRowIndex ?? transaction?.rowIndex,
+      originalRowIndex: transaction?.originalRowIndex
+    };
 
     const activeUrl = this.getGasUrl();
     if (!activeUrl || activeUrl.includes('...')) {
+      const serverRes = await apiService.updateTransaction(targetId, payloadData);
+      this.clearCache();
       return serverRes;
     }
 
     try {
-      const response = await fetchWriteWithTimeoutNoRetry(activeUrl, {
-        method: 'POST',
-        mode: 'cors',
-        redirect: 'follow',
-        headers: {
-          'Content-Type': 'text/plain;charset=utf-8',
-        },
-        body: JSON.stringify({
-          action: 'update',
-          id: targetId,
-          rowId: targetId,
-          rowIndex: transaction.rowIndex || targetId,
-          data: {
-            ...transaction,
+      const response = await fetchWriteWithTimeoutNoRetry(
+        activeUrl,
+        {
+          method: 'POST',
+          mode: 'cors',
+          redirect: 'follow',
+          headers: {
+            'Content-Type': 'text/plain;charset=utf-8',
+          },
+          body: JSON.stringify({
+            action: 'update',
             id: targetId,
             rowId: targetId,
-            rowIndex: transaction.rowIndex || targetId
-          }
-        }),
-      }, 20000);
+            hasExplicitId,
+            sheetRowIndex,
+            rowIndex: sheetRowIndex,
+            originalRowIndex: transaction?.originalRowIndex,
+            previousEmployee: transaction?.previousEmployee,
+            previousDate: transaction?.previousDate,
+            previousAmount: transaction?.previousAmount,
+            previousDescription: transaction?.previousDescription,
+            previousCategory: transaction?.previousCategory,
+            previousBranch: transaction?.previousBranch,
+            previousType: transaction?.previousType,
+            data: payloadData
+          }),
+        },
+        25000
+      );
       const text = await response.text();
-      this.clearCache();
-      const parsed = safeParseGasResponse(text, response.ok);
-      if (parsed.success) return parsed;
-      if (serverRes && serverRes.success) {
-        return { success: true, data: serverRes };
+      const parsed = safeParseGasResponse(text, response.ok, true);
+
+      if (!response.ok || parsed.success !== true || parsed.updated === false) {
+        return {
+          success: false,
+          updated: false,
+          error:
+            parsed.error ||
+            `فشل تعديل الحركة في Google Sheets (HTTP ${response.status}). لم يتم تغيير السجل.`
+        };
       }
-      return parsed;
+
+      // Confirmed write to Google Sheets: clear cache and mirror to Express (best effort)
+      this.clearCache();
+      try {
+        apiService.updateTransaction(targetId, payloadData).catch(err => {
+          console.warn('Express mirror update warning:', err);
+        });
+      } catch {}
+
+      return {
+        ...parsed,
+        success: true,
+        updated: true
+      };
     } catch (error: any) {
       console.error('Error updating transaction in GAS:', error);
-      if (serverRes && serverRes.success) {
-        return { success: true, data: serverRes };
-      }
-      return { success: false, error: error?.message || 'تعذر تعديل الحركة في Google Sheets' };
+      return {
+        success: false,
+        updated: false,
+        error: error?.message || 'تعذر الاتصال بـ Google Sheets لتعديل الحركة — لم يتم حفظ التعديل.'
+      };
     }
   },
 

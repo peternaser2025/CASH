@@ -347,7 +347,9 @@ export default function ReportViewer({
   const handleUpdate = async (e: React.FormEvent, customUpdatedData?: any) => {
     e.preventDefault();
     const sourceData = customUpdatedData || editingTransaction;
-    if (!sourceData) return;
+    if (!sourceData) {
+      return { success: false, error: 'لا توجد بيانات حركة لتحديثها.' };
+    }
     
     setIsUpdating(true);
     const amountVal = parseFloat(String(sourceData.amount).replace(/,/g, '').trim()) || 0;
@@ -369,98 +371,123 @@ export default function ReportViewer({
       sender: sourceData.sender,
       receiver: sourceData.receiver
     };
-    
-    // 1. Immediately apply update to local report rows in memory so UI reflects change instantly without deletion or abbreviation!
-    if (report && Array.isArray(report.rows)) {
-      const newRows = report.rows.map((r: any, idx: number) => {
-        const p = parseReportRow(r);
-        const isMatch = (sourceData.id && (
-          String(p.id).trim() === String(sourceData.id).trim() ||
-          (typeof r === 'object' && r && r.id && String(r.id).trim() === String(sourceData.id).trim()) ||
-          (typeof r === 'object' && r && r.rowId && String(r.rowId).trim() === String(sourceData.id).trim())
-        )) || (editingRowIndex !== null && idx === editingRowIndex);
-
-        if (isMatch) {
-          if (typeof r === 'object' && !Array.isArray(r)) {
-            return {
-              ...r,
-              id: r.id || sourceData.id,
-              rowId: r.rowId || sourceData.id,
-              date: updatedData.date,
-              branch: updatedData.branch,
-              category: updatedData.category,
-              department: updatedData.department,
-              description: updatedData.description,
-              amount: amountVal,
-              income: incAmt,
-              expense: expAmt,
-              type: updatedData.type,
-              targetMonth: updatedData.targetMonth,
-              employee: updatedData.employee,
-              isAccrual: Boolean(updatedData.isAccrual),
-              isAccrued: Boolean(updatedData.isAccrual),
-              vendorName: updatedData.vendorName || '',
-              sender: updatedData.sender || '',
-              receiver: updatedData.receiver || ''
-            };
-          } else if (Array.isArray(r)) {
-            const arr = [...r];
-            if (isValidDateLike(arr[1])) {
-              arr[1] = updatedData.date;
-              arr[2] = updatedData.branch;
-              arr[3] = updatedData.category;
-              arr[4] = updatedData.description;
-              arr[5] = incAmt;
-              arr[6] = expAmt;
-              if (arr.length > 8) arr[8] = updatedData.targetMonth || '';
-              if (arr.length > 9) arr[9] = updatedData.employee || arr[9];
-            } else if (isValidDateLike(arr[0])) {
-              arr[0] = updatedData.date;
-              arr[1] = updatedData.type;
-              arr[2] = updatedData.category;
-              arr[3] = updatedData.employee;
-              arr[4] = amountVal;
-              arr[5] = updatedData.description;
-              arr[6] = updatedData.branch;
-              if (arr.length > 7) arr[7] = updatedData.targetMonth || '';
-            }
-            return arr;
-          }
-        }
-        return r;
-      });
-      setReport({ ...report, rows: newRows });
-    }
 
     try {
+      // STRICT: Wait for confirmed backend write BEFORE mutating local state, closing modal, or showing success
       const res = await gasService.updateTransaction(sourceData.id, updatedData);
-      setIsUpdating(false);
-      setIsEditModalOpen(false);
-      
-      if (res && res.success !== false) {
-        invalidateCanonicalData();
-        showToast('تم حفظ وتحديث الحركة المالية وتحديث الرصيد فورياً', 'success');
-        await refreshLiveBalances();
-        handleGenerate(true);
-      } else {
-        showToast(res?.error || 'تعذر تأكيد التحديث مع المصدر، يرجى المحاولة لاحقاً.', 'warning');
+      if (!res || res.success !== true || res.updated === false) {
+        const errMsg = res?.error || 'تعذر تأكيد حفظ التعديل في Google Sheets — لم يتم تغيير السجل.';
+        setIsUpdating(false);
+        showToast(errMsg, 'error');
+        return { success: false, error: errMsg };
       }
-    } catch (err: any) {
+
+      // Apply confirmed update to local state, invalidate cache, close modal, and refresh from server
+      if (report && Array.isArray(report.rows)) {
+        const newRows = report.rows.map((r: any, idx: number) => {
+          const p = parseReportRow(r);
+          const isMatch =
+            (editingRowIndex !== null && idx === editingRowIndex) ||
+            (sourceData.hasExplicitId &&
+              sourceData.id &&
+              (String(p.id).trim() === String(sourceData.id).trim() ||
+                (typeof r === 'object' && r && r.id && String(r.id).trim() === String(sourceData.id).trim()) ||
+                (typeof r === 'object' && r && r.rowId && String(r.rowId).trim() === String(sourceData.id).trim())));
+
+          if (isMatch) {
+            if (typeof r === 'object' && !Array.isArray(r)) {
+              return {
+                ...r,
+                id: r.id || sourceData.id,
+                rowId: r.rowId || sourceData.id,
+                date: updatedData.date,
+                branch: updatedData.branch,
+                category: updatedData.category,
+                department: updatedData.department,
+                description: updatedData.description,
+                amount: amountVal,
+                income: incAmt,
+                expense: expAmt,
+                type: updatedData.type,
+                targetMonth: updatedData.targetMonth,
+                employee: updatedData.employee,
+                isAccrual: Boolean(updatedData.isAccrual),
+                isAccrued: Boolean(updatedData.isAccrual),
+                vendorName: updatedData.vendorName || '',
+                sender: updatedData.sender || '',
+                receiver: updatedData.receiver || ''
+              };
+            } else if (Array.isArray(r)) {
+              const arr = [...r];
+              if (isValidDateLike(arr[1])) {
+                arr[1] = updatedData.date;
+                arr[2] = updatedData.branch;
+                arr[3] = updatedData.category;
+                arr[4] = updatedData.description;
+                arr[5] = incAmt;
+                arr[6] = expAmt;
+                if (arr.length > 8) arr[8] = updatedData.targetMonth || '';
+                if (arr.length > 9) arr[9] = updatedData.employee || arr[9];
+              } else if (isValidDateLike(arr[0])) {
+                arr[0] = updatedData.date;
+                arr[1] = updatedData.type;
+                arr[2] = updatedData.category;
+                arr[3] = updatedData.employee;
+                arr[4] = amountVal;
+                arr[5] = updatedData.description;
+                arr[6] = updatedData.branch;
+                if (arr.length > 7) arr[7] = updatedData.targetMonth || '';
+              }
+              return arr;
+            }
+          }
+          return r;
+        });
+        setReport({ ...report, rows: newRows });
+      }
+
       setIsUpdating(false);
       setIsEditModalOpen(false);
-      showToast('تعذر إتمام التحديث في المصدر الرئيسي، يرجى التحقق من الاتصال.', 'error');
+      invalidateCanonicalData();
+      showToast('تم حفظ وتحديث الحركة المالية وتحديث الرصيد في المصدر بنجاح', 'success');
+      await Promise.all([
+        refreshLiveBalances(),
+        loadStatement(filters, true)
+      ]);
+      return { success: true, data: res };
+    } catch (err: any) {
+      const errMsg = err?.message || 'تعذر إتمام التحديث في المصدر الرئيسي، يرجى التحقق من الاتصال.';
+      setIsUpdating(false);
+      showToast(errMsg, 'error');
+      return { success: false, error: errMsg };
     }
   };
 
-  // Parse raw rows preserving original indices and unique IDs
+  // Parse raw rows preserving original indices, explicit ID flag, and 1-based sheet rowIndex
   const rawRows = useMemo(() => {
     if (!report || !Array.isArray(report.rows)) return [];
     return report.rows.map((row: any, originalIndex: number) => {
       const p = parseReportRow(row);
-      const rowId = p.id || (typeof row === 'object' && (row.id || row.rowId)) || `row_${originalIndex}`;
+      const explicitRawId =
+        typeof row === 'object' && row !== null && !Array.isArray(row)
+          ? (row.id ?? row.rowId ?? null)
+          : p.id;
+      const hasExplicitId =
+        explicitRawId !== null &&
+        explicitRawId !== undefined &&
+        String(explicitRawId).trim() !== '' &&
+        !/^row_\d+$/i.test(String(explicitRawId).trim());
+      const rawSheetRow =
+        typeof row === 'object' && row !== null && !Array.isArray(row)
+          ? parseInt(String(row.rowIndex ?? ''), 10)
+          : NaN;
+      const sheetRowIndex = !isNaN(rawSheetRow) && rawSheetRow >= 2 ? rawSheetRow : originalIndex + 2;
+      const rowId = hasExplicitId ? explicitRawId : `row_${originalIndex}`;
       return {
         ...p,
         id: rowId,
+        hasExplicitId,
+        sheetRowIndex,
         originalRowIndex: originalIndex
       };
     });
@@ -739,8 +766,17 @@ export default function ReportViewer({
   };
 
   const handleEditTransaction = (row: ComputedReportRow, rowIndexInSheet: number) => {
-    const rawIdx = (row as any).originalRowIndex !== undefined ? (row as any).originalRowIndex : rowIndexInSheet;
-    const calculatedRowId = row.id || `row_${rawIdx}`;
+    const rawIdx = (row as any).originalRowIndex !== undefined ? (row as any).originalRowIndex : Math.max(0, rowIndexInSheet - 2);
+    const rawRowObj = typeof row.raw === 'object' && row.raw !== null && !Array.isArray(row.raw) ? row.raw : null;
+    const rawSheetIdx = (row as any).sheetRowIndex ?? parseInt(String(rawRowObj?.rowIndex ?? ''), 10);
+    const sheetRowIndex = !isNaN(Number(rawSheetIdx)) && Number(rawSheetIdx) >= 2
+      ? Number(rawSheetIdx)
+      : (rowIndexInSheet >= 2 ? rowIndexInSheet : rawIdx + 2);
+    const hasExplicitId =
+      (row as any).hasExplicitId !== undefined
+        ? Boolean((row as any).hasExplicitId)
+        : Boolean(row.id !== undefined && row.id !== null && String(row.id).trim() !== '' && !/^row_\d+$/i.test(String(row.id).trim()));
+    const calculatedRowId = hasExplicitId ? row.id : `row_${rawIdx}`;
     const isTransfer = isTransferType(row.type, row.category, row.description);
     const isIncome = row.income > 0 && !isTransfer;
 
@@ -764,20 +800,28 @@ export default function ReportViewer({
       receiver = row.employee;
     }
 
+    const rowAmount = row.income > 0 ? row.income : row.expense;
+
     setEditingRowIndex(rawIdx);
     setEditingTransaction({
       id: calculatedRowId,
-      rowIndex: rawIdx,
+      hasExplicitId,
+      sheetRowIndex,
+      rowIndex: sheetRowIndex,
       originalRowIndex: rawIdx,
       previousEmployee: row.employee,
       previousDate: row.date,
-      previousAmount: row.income > 0 ? row.income : row.expense,
+      previousAmount: rowAmount,
+      previousDescription: row.description,
+      previousCategory: row.category,
+      previousBranch: row.branch,
+      previousType: row.type,
       date: row.date,
       branch: row.branch,
       category: row.category,
       department: row.department,
       description: row.description,
-      amount: row.income > 0 ? row.income : row.expense,
+      amount: rowAmount,
       type: isTransfer ? 'Transfer' : (isIncome ? 'Income' : 'Expense'),
       targetMonth: row.targetMonth || '',
       hasTargetMonth: !!(row.targetMonth && row.targetMonth.trim() !== ''),
