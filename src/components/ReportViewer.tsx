@@ -832,7 +832,7 @@ export default function ReportViewer({
       previousDescription: row.description,
       previousCategory: row.category,
       previousBranch: row.branch,
-      previousType: row.type,
+      previousType: rawRowObj?.type ?? row.type,
       date: row.date,
       branch: row.branch,
       category: row.category,

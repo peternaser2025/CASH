@@ -305,6 +305,120 @@ export const isIncomeType = (type: string, category?: string, description?: stri
 };
 
 /**
+ * Resolves direction for custody transfer rows, including Google Sheets `action: 'report'`
+ * rows where Apps Script flattens `type` to `'Expense'` and keeps `category: 'Transfer'`
+ * with direction encoded in `description`/`branch` (`من: ...` vs `إلى: ...`).
+ */
+export const resolveTransferDirection = (
+  type: string = '',
+  category: string = '',
+  description: string = '',
+  branch: string = ''
+): 'in' | 'out' | null => {
+  const t = String(type || '').trim().toLowerCase();
+  const c = String(category || '').trim().toLowerCase();
+  const d = String(description || '').trim();
+  const b = String(branch || '').trim();
+
+  if (t === 'transfer-in' || t === 'تحويل وارد') return 'in';
+  if (t === 'transfer-out' || t === 'تحويل صادر') return 'out';
+
+  const isTransferRow =
+    c === 'transfer' ||
+    t === 'transfer' ||
+    t === 'تحويل' ||
+    t === 'تحويل مالي' ||
+    t === 'نقل عهدة' ||
+    c.includes('تحويل عهدة') ||
+    c.includes('تحويل مالي') ||
+    c.includes('نقل عهدة') ||
+    c.includes('تغذية عهدة') ||
+    c.includes('استلام عهدة') ||
+    c.includes('تسليم عهدة');
+
+  if (!isTransferRow) return null;
+
+  if (
+    /^[إا]لى\s*:/i.test(d) ||
+    /^[إا]لى\s*:/i.test(b) ||
+    /صادر\s*(?:إلى|الى|الي)/i.test(c) ||
+    c.includes('تسليم عهدة')
+  ) {
+    return 'out';
+  }
+
+  if (
+    /^من\s*:/i.test(d) ||
+    /^من\s*:/i.test(b) ||
+    /وارد\s*من/i.test(c) ||
+    c.includes('تغذية عهدة') ||
+    c.includes('استلام عهدة')
+  ) {
+    return 'in';
+  }
+
+  // Legacy unlabelled transfer leg (e.g. #1787 paired with receiver "من:" leg)
+  return 'out';
+};
+
+/**
+ * Single source of truth for classifying cash-inflow vs cash-outflow when explicit
+ * `income`/`expense` columns are not supplied.
+ */
+export const isIncomingTransactionRow = (
+  type: string = '',
+  category: string = '',
+  description: string = '',
+  branch: string = ''
+): boolean => {
+  const transferDir = resolveTransferDirection(type, category, description, branch);
+  if (transferDir !== null) return transferDir === 'in';
+
+  const t = String(type || '').trim();
+  const tLower = t.toLowerCase();
+  const c = String(category || '').trim();
+
+  if (
+    tLower === 'settlement' ||
+    t === 'سداد' ||
+    t === 'سداد مستحقات' ||
+    t === 'سداد مشتريات' ||
+    t === 'صرف عهدة'
+  ) {
+    return false;
+  }
+
+  if (
+    tLower === 'income' ||
+    t === 'إيراد' ||
+    t === 'ايراد' ||
+    t === 'مبيعات' ||
+    t === 'توريد' ||
+    t === 'إيداع' ||
+    t === 'ايداع' ||
+    t === 'تغذية عهدة' ||
+    t === 'تغذيه عهده' ||
+    t === 'رصيد افتتاحي' ||
+    t === 'رصيد إفتتاحي' ||
+    t === 'قبض' ||
+    t === 'مقبوضات'
+  ) {
+    return true;
+  }
+
+  if (/رصيد\s*[إاأ]فتتاحي|رصيد\s*سابق|رصيد\s*[أا]ول\s*المدة/i.test(`${t} ${c}`)) {
+    return true;
+  }
+
+  // Explicit Expense rows must NOT flip to income due to incidental description words
+  if (tLower === 'expense' || t === 'مصروف' || t === 'مصروفات' || t === 'صرف' || t === 'مشتريات') {
+    return false;
+  }
+
+  return isIncomeType(t, c, description);
+};
+
+/**
  * Determines if a transaction row is an expense type
  */
 export const isExpenseType = (type: string, category?: string, description?: string): boolean => {
@@ -486,6 +600,7 @@ export const calculateRowCashFlow = (row: {
   type?: string;
   category?: string;
   description?: string;
+  branch?: string;
   income?: number | string;
   expense?: number | string;
   amount?: number | string;
@@ -494,22 +609,14 @@ export const calculateRowCashFlow = (row: {
   const typeStr = String(row.type || '');
   const catStr = String(row.category || '');
   const descStr = String(row.description || '');
+  const branchStr = String(row.branch || '');
 
   let rawInc = parseFloat(String(row.income || 0)) || 0;
   let rawExp = parseFloat(String(row.expense || 0)) || 0;
   const rawAmt = parseFloat(String(row.amount || 0)) || 0;
 
   if (rawInc === 0 && rawExp === 0 && rawAmt > 0) {
-    const isIncoming = 
-      isIncomeType(typeStr, catStr, descStr) || 
-      typeStr === 'Income' || 
-      typeStr === 'Transfer-In' || 
-      typeStr === 'إيراد' || 
-      typeStr === 'تغذية عهدة' ||
-      typeStr === 'رصيد إفتتاحي' ||
-      /وارد من|استلام عهدة|تغذية عهدة|قبض|إيداع|ايداع|توريد نقدي|مقبوضات/i.test(catStr + ' ' + descStr);
-
-    if (isIncoming) {
+    if (isIncomingTransactionRow(typeStr, catStr, descStr, branchStr)) {
       rawInc = rawAmt;
     } else {
       rawExp = rawAmt;
@@ -808,9 +915,16 @@ export const parseReportRow = (row: any): NormalizedReportRow => {
     const empStr = String(row.employee || row.emp || row.user || 'عام').trim();
     const branchStr = String(row.branch || row.location || 'المركز الرئيسي').trim();
 
-    // If inc and exp were not explicitly provided, calculate them from amount and type/category
+    const transferDir = resolveTransferDirection(typeStr, catStr, descStr, branchStr);
+    const normalizedTypeStr = transferDir === 'in'
+      ? 'Transfer-In'
+      : transferDir === 'out'
+      ? 'Transfer-Out'
+      : (typeStr || (inc > 0 ? 'إيراد' : 'مصروف'));
+
+    // If inc and exp were not explicitly provided, calculate them from amount and canonical direction
     if (inc === 0 && exp === 0 && rawAmt > 0) {
-      if (isIncomeType(typeStr, catStr, descStr) || typeStr === 'Income' || typeStr === 'إيراد' || typeStr === 'تغذية عهدة' || typeStr === 'رصيد إفتتاحي') {
+      if (isIncomingTransactionRow(typeStr, catStr, descStr, branchStr)) {
         inc = rawAmt;
       } else {
         exp = rawAmt;
@@ -831,7 +945,7 @@ export const parseReportRow = (row: any): NormalizedReportRow => {
       employee: empStr || 'عام',
       branch: branchStr || 'المركز الرئيسي',
       department: row.department ? String(row.department).trim() : null,
-      type: typeStr || (inc > 0 ? 'إيراد' : 'مصروف'),
+      type: normalizedTypeStr,
       category: catStr,
       income: inc,
       expense: exp,
@@ -898,7 +1012,13 @@ export const parseReportRow = (row: any): NormalizedReportRow => {
 
       let inc = 0;
       let exp = 0;
-      if (isIncomeType(typeVal, catVal, descVal) || typeVal === 'Income' || typeVal === 'إيراد' || typeVal === 'تغذية عهدة' || typeVal === 'رصيد إفتتاحي') {
+      const transferDir = resolveTransferDirection(typeVal, catVal, descVal, branchVal);
+      const normalizedTypeVal = transferDir === 'in'
+        ? 'Transfer-In'
+        : transferDir === 'out'
+        ? 'Transfer-Out'
+        : typeVal;
+      if (isIncomingTransactionRow(typeVal, catVal, descVal, branchVal)) {
         inc = amtVal;
       } else {
         exp = amtVal;
@@ -911,7 +1031,7 @@ export const parseReportRow = (row: any): NormalizedReportRow => {
         date: dateVal,
         employee: empVal,
         branch: branchVal,
-        type: typeVal,
+        type: normalizedTypeVal,
         category: catVal,
         income: inc,
         expense: exp,
@@ -940,7 +1060,13 @@ export const parseReportRow = (row: any): NormalizedReportRow => {
 
       let inc = 0;
       let exp = 0;
-      if (isIncomeType(typeVal, catVal, descVal) || typeVal === 'Income' || typeVal === 'إيراد') {
+      const transferDir = resolveTransferDirection(typeVal, catVal, descVal, branchVal);
+      const normalizedTypeVal = transferDir === 'in'
+        ? 'Transfer-In'
+        : transferDir === 'out'
+        ? 'Transfer-Out'
+        : typeVal;
+      if (isIncomingTransactionRow(typeVal, catVal, descVal, branchVal)) {
         inc = amtVal;
       } else {
         exp = amtVal;
@@ -953,7 +1079,7 @@ export const parseReportRow = (row: any): NormalizedReportRow => {
         date: dateVal,
         employee: empVal,
         branch: branchVal,
-        type: typeVal,
+        type: normalizedTypeVal,
         category: catVal,
         income: inc,
         expense: exp,

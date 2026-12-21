@@ -1,7 +1,7 @@
 import { toFils, toKWD, addMoney, subMoney, sumMoney, isMoneyEqual, normalizeEntityId } from '../src/utils/money';
 import { performReconciliation } from '../server/reconciliation';
 import { transactionSchema, orderSchema } from '../server/validation';
-import { normalizeMonthKey, extractTargetMonth, getEffectiveDueMonth, parseReportRow, isArabicSearchMatch, isAccrualType, normalizeExcelDate } from '../src/utils/format';
+import { normalizeMonthKey, extractTargetMonth, getEffectiveDueMonth, parseReportRow, isArabicSearchMatch, isAccrualType, normalizeExcelDate, resolveTransferDirection, isIncomingTransactionRow, calculateRowCashFlow } from '../src/utils/format';
 import { isIgnoredSheetName, parseBalancesPayload, reconcileBalancesWithLedger } from '../src/services/gasService';
 
 console.log('----------------------------------------------------');
@@ -560,6 +560,54 @@ assert(normalizeExcelDate('2026-12-17') === '2026-12-17', 'Plain date 2026-12-17
 assert(normalizeExcelDate('2026-12-16T21:00:00Z') === '2026-12-17', '2026-12-16T21:00:00Z resolves to 2026-12-17 in Asia/Kuwait');
 assert(normalizeExcelDate('2026-12-17T00:00:00+03:00') === '2026-12-17', '2026-12-17T00:00:00+03:00 stays 2026-12-17');
 assert(normalizeExcelDate(46373) === '2026-12-17', 'Excel serial 46373 resolves to 2026-12-17');
+
+// Regression: GAS-flattened Transfer signs, opening balances, and incidental keywords
+console.log('\n[13] Testing Custody Transfer Direction, Opening Balance & Sign Reconciliation...');
+const gasSignRows = [
+  // Opening balance with and without hamza
+  { id: 10, date: '2026-01-01', type: 'Expense', category: 'رصيد افتتاحي', employee: 'بيتر', amount: 500, description: 'رصيد أول المدة', branch: 'دار السلام' },
+  { id: 11, date: '2026-01-01', type: 'رصيد إفتتاحي', category: 'عام', employee: 'حازم فتحي', amount: 200, description: 'افتتاحي', branch: 'الرئيسي' },
+  // GAS-flattened Transfer-In (type='Expense', category='Transfer', description='من: ...')
+  { id: 12, date: '2026-12-05', type: 'Expense', category: 'Transfer', employee: 'بيتر', amount: 4827, description: 'من: السيد جلال - شيك الصليبخات', branch: 'سيتي' },
+  // Matching GAS-flattened Transfer-Out on sender
+  { id: 13, date: '2026-12-05', type: 'Expense', category: 'Transfer', employee: 'السيد جلال', amount: 4827, description: 'إلى: بيتر - شيك الصليبخات', branch: 'سيتي' },
+  // Legacy unlabelled transfer out leg (like #1787) paired with "من:" leg (#1788)
+  { id: 1787, date: '2026-12-06', type: 'Expense', category: 'Transfer', employee: 'بيتر', amount: 25, description: 'باقي شيك بن النصف اتحولت لحسابه الشخصي', branch: 'سيتي' },
+  { id: 1788, date: '2026-12-06', type: 'Expense', category: 'Transfer', employee: 'السيد جلال', amount: 25, description: 'من: بيتر - تحويل', branch: 'سيتي' },
+  // Real Income
+  { id: 14, date: '2026-10-08', type: 'Income', category: 'دار السلام', employee: 'بيتر', amount: 1705, description: 'شيك الحرس', branch: 'دار السلام' },
+  // Normal Expense with incidental "ايداع" / "مبيعات" / "تحويل" words (MUST remain expense!)
+  { id: 15, date: '2026-09-16', type: 'Expense', category: 'نثريات', employee: 'بيتر', amount: 7, description: 'تاكس وقرين يوم ايداع شيكات المصنع', branch: 'دار السلام' },
+  { id: 16, date: '2026-09-28', type: 'Expense', category: 'سداد مستحقات وآجل', employee: 'بيتر', amount: 570, description: 'سداد عمولة اجمالي المبيعات', branch: 'دار السلام' },
+  { id: 17, date: '2026-12-17', type: 'Expense', category: 'نثريات', employee: 'بيتر', amount: 300, description: 'عمولة الصباحية ش11 و12', branch: 'دار السلام' },
+  // Column-shifted junk employee row (MUST be ignored)
+  { id: 18, date: '2026-12-20', type: 'Expense', category: '30', employee: 'مصروف', amount: 30, description: '0', branch: 'دار السلام' },
+  { id: 19, date: '2026-07-24', type: 'Expense', category: 'مشتريات (آجل/مستحق)', employee: 'Expense', amount: 255, description: '[مستحق/آجل] دهب', branch: 'دار السلام' }
+];
+
+assert(resolveTransferDirection('Expense', 'Transfer', 'من: السيد جلال - تحويل', 'سيتي') === 'in', 'GAS Transfer with "من:" resolves to in');
+assert(resolveTransferDirection('Expense', 'Transfer', 'إلى: بيتر - تحويل', 'سيتي') === 'out', 'GAS Transfer with "إلى:" resolves to out');
+assert(resolveTransferDirection('Expense', 'Transfer', 'الى: بيتر - تحويل', 'سيتي') === 'out', 'GAS Transfer with "الى:" resolves to out');
+assert(resolveTransferDirection('Expense', 'Transfer', 'باقي شيك اتحولت لحسابه', 'سيتي') === 'out', 'Legacy unlabelled Transfer resolves to out');
+assert(isIncomingTransactionRow('Expense', 'نثريات', 'تاكس يوم ايداع شيكات المصنع', 'دار السلام') === false, 'Expense mentioning "ايداع" stays Expense');
+assert(isIncomingTransactionRow('Expense', 'سداد مستحقات وآجل', 'سداد اجمالي المبيعات', 'دار السلام') === false, 'Settlement mentioning "المبيعات" stays Expense');
+assert(isIncomingTransactionRow('Expense', 'رصيد افتتاحي', 'رصيد أول المدة', 'دار السلام') === true, 'Opening balance without hamza resolves to incoming');
+
+const parsed12 = parseReportRow(gasSignRows[2]);
+assert(parsed12.type === 'Transfer-In' && parsed12.income === 4827 && parsed12.expense === 0, 'GAS Transfer-In parsed with income=4827, expense=0, type=Transfer-In');
+const parsed13 = parseReportRow(gasSignRows[3]);
+assert(parsed13.type === 'Transfer-Out' && parsed13.income === 0 && parsed13.expense === 4827, 'GAS Transfer-Out parsed with income=0, expense=4827, type=Transfer-Out');
+const flow12 = calculateRowCashFlow(gasSignRows[2]);
+assert(flow12.netCashFils === 4827000, 'calculateRowCashFlow directly returns +4827.000 for raw GAS Transfer-In');
+
+const signRec = reconcileBalancesWithLedger([['محمد راضي', -30]], gasSignRows);
+const signMap = new Map(signRec.balances.map(b => [b.name, b.balance]));
+// بيتر: +500 +4827 -25 +1705 -7 -570 -300 = +6130.000
+assert(signMap.get('بيتر') === 6130, `بيتر balance matches opening+in+transferIn-expense-transferOut = 6130.000 (got ${signMap.get('بيتر')})`);
+// السيد جلال: -4827 +25 = -4802.000
+assert(signMap.get('السيد جلال') === -4802, `السيد جلال balance = -4802.000 (got ${signMap.get('السيد جلال')})`);
+assert(signMap.get('حازم فتحي') === 200, `حازم فتحي opening balance = 200.000 (got ${signMap.get('حازم فتحي')})`);
+assert(!signMap.has('مصروف') && !signMap.has('Expense'), 'Column-shifted junk employees مصروف and Expense are excluded');
 
 console.log('----------------------------------------------------');
 console.log(`🎯 COMPLETED: ${passedTests}/${totalTests} TESTS PASSED`);

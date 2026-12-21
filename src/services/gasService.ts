@@ -14,7 +14,8 @@ const IGNORED_SHEET_NAMES = new Set([
   'audit', 'log', 'logs', 'categories', 'branches', 'vendors',
   'config', 'master', 'summary', 'reports', 'report',
   'name', 'الاسم', 'اسم الموظف', 'الموظف', 'العهده', 'العهدة', 'الصندوق',
-  'الموظف / الصندوق', 'الموظف/الصندوق'
+  'الموظف / الصندوق', 'الموظف/الصندوق',
+  'expense', 'income', 'transfer', 'مصروف', 'مصروفات', 'ايراد', 'إيراد', 'تحويل'
 ]);
 
 const IGNORED_SHEET_PREFIXES = ['أرشيف_', 'ارشيف_', 'archive_', 'backup_', 'نسخة_', 'نسخه_'];
