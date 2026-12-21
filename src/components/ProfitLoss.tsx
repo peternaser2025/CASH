@@ -1378,6 +1378,7 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
           category: catVal,
           amount: cleanAmt,
           description: descVal,
+          relatedId: String((targetRow as any)?.Related_ID ?? (targetRow as any)?.relatedId ?? (targetRow as any)?.ref ?? ''),
           targetMonth: periodKey,
           isExcluded: isExclVal
         };
@@ -1410,37 +1411,26 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
         invalidateCanonicalData();
         toast(`✅ تم تحديث وحفظ ${typeVal === 'Income' ? 'حركة المبيعات / الإيراد' : 'المعاملة'} بنجاح`);
       } else {
-        const newId = Date.now();
-        const txPayload = {
-          id: String(newId),
-          rowId: String(newId),
+        const gasRes = await gasService.addTransaction({
           date: dateVal,
-          branch: branchVal,
           employee: empVal,
+          branch: branchVal,
           type: typeVal,
           category: catVal,
           amount: cleanAmt,
           description: descVal,
-          targetMonth: periodKey
-        };
+          relatedId: ''
+        });
+        if (!gasRes || gasRes.success !== true || gasRes.id === undefined || gasRes.id === null || String(gasRes.id).trim() === '') {
+          toast(`❌ ${gasRes?.error || 'تعذر حفظ الحركة في Google Sheets — لم يتم اعتماد العملية.'}`);
+          return;
+        }
 
-        const serverRes = await apiService.addTransaction(txPayload);
-        const resolvedId = (serverRes && serverRes.id) ? serverRes.id : newId;
-
-        gasService.addTransaction({
-          Date: dateVal,
-          Branch: branchVal,
-          Employee: empVal,
-          Type: typeVal === 'Income' ? 'إيراد' : (typeVal === 'Transfer-In' ? 'تحويل وارد' : (typeVal === 'Transfer-Out' ? 'تحويل صادر' : 'مصروف')),
-          Category: catVal,
-          Amount: cleanAmt,
-          Description: descVal,
-          TargetMonth: periodKey
-        }).catch(() => {});
-
+        const serverIdStr = String(gasRes.id).trim();
+        const serverIdNum = /^\d+$/.test(serverIdStr) ? parseInt(serverIdStr, 10) : 0;
         const newTxn: PLTransaction = {
-          _uid: Number(resolvedId) || newId,
-          ID: Number(resolvedId) || newId,
+          _uid: serverIdNum || allData.length + 1,
+          ID: serverIdNum || serverIdStr,
           Date: dateObj,
           DateStr: dateVal,
           Branch: branchVal,
@@ -1452,11 +1442,12 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
           Description: descVal
         };
 
-        const updatedList = [newTxn, ...allData];
+        const alreadyExists = allData.some(r => String(r.ID ?? '').trim() === serverIdStr);
+        const updatedList = alreadyExists ? allData : [newTxn, ...allData];
         setAllData(updatedList);
         saveCurrentMonthState(false, updatedList);
         invalidateCanonicalData();
-        toast(`✅ تم حفظ وتسجيل ${typeVal === 'Income' ? 'المبيعات / الإيراد المحقق' : 'المعاملة'} بنجاح`);
+        toast(`✅ تم حفظ وتسجيل ${typeVal === 'Income' ? 'المبيعات / الإيراد المحقق' : 'المعاملة'} برقم #${serverIdStr} بنجاح`);
       }
 
       onRefresh?.();
@@ -1546,37 +1537,26 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
 
     setQuickSaleSubmitting(true);
     try {
-      const newId = Date.now();
-      const txPayload = {
-        id: String(newId),
-        rowId: String(newId),
+      const gasRes = await gasService.addTransaction({
         date: dateVal,
-        branch: branchVal,
         employee: empVal,
+        branch: branchVal,
         type: 'Income',
         category: catVal,
         amount: cleanAmt,
         description: descVal,
-        targetMonth: periodKey
-      };
+        relatedId: ''
+      });
+      if (!gasRes || gasRes.success !== true || gasRes.id === undefined || gasRes.id === null || String(gasRes.id).trim() === '') {
+        toast(`❌ ${gasRes?.error || 'تعذر حفظ الإيراد في Google Sheets — لم يتم اعتماد العملية.'}`);
+        return;
+      }
 
-      const serverRes = await apiService.addTransaction(txPayload);
-      const resolvedId = (serverRes && serverRes.id) ? serverRes.id : newId;
-
-      gasService.addTransaction({
-        Date: dateVal,
-        Branch: branchVal,
-        Employee: empVal,
-        Type: 'إيراد',
-        Category: catVal,
-        Amount: cleanAmt,
-        Description: descVal,
-        TargetMonth: periodKey
-      }).catch(() => {});
-
+      const serverIdStr = String(gasRes.id).trim();
+      const serverIdNum = /^\d+$/.test(serverIdStr) ? parseInt(serverIdStr, 10) : 0;
       const newTxn: PLTransaction = {
-        _uid: Number(resolvedId) || newId,
-        ID: Number(resolvedId) || newId,
+        _uid: serverIdNum || allData.length + 1,
+        ID: serverIdNum || serverIdStr,
         Date: dateObj,
         DateStr: dateVal,
         Branch: branchVal,
@@ -1588,14 +1568,15 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
         Description: descVal
       };
 
-      const updatedList = [newTxn, ...allData];
+      const alreadyExists = allData.some(r => String(r.ID ?? '').trim() === serverIdStr);
+      const updatedList = alreadyExists ? allData : [newTxn, ...allData];
       setAllData(updatedList);
       saveCurrentMonthState(false, updatedList);
       invalidateCanonicalData();
 
       setQuickSaleAmount('');
       setQuickSaleDesc('');
-      toast(`✅ تم حفظ وتثبيت إيراد (${descVal}) بمبلغ ${fmtC(cleanAmt)} بنجاح`);
+      toast(`✅ تم حفظ وتثبيت إيراد (${descVal}) بمبلغ ${fmtC(cleanAmt)} برقم #${serverIdStr} بنجاح`);
       onRefresh?.();
     } catch (err: any) {
       console.error('Failed to quick add sale:', err);

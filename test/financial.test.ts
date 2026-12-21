@@ -612,11 +612,11 @@ assert(signMap.get('السيد جلال') === -4802, `السيد جلال balanc
 assert(signMap.get('حازم فتحي') === 200, `حازم فتحي opening balance = 200.000 (got ${signMap.get('حازم فتحي')})`);
 assert(!signMap.has('مصروف') && !signMap.has('Expense'), 'Column-shifted junk employees مصروف and Expense are excluded');
 
-// Regression: CREATE persistence (strict GAS confirmation, idempotency, header-mapped add, Apps Script syntax)
+// Regression: CREATE/UPDATE ID contract (named fields only, sequential server ID, validation, canonical types, Apps Script syntax)
 async function runCreatePersistenceTests() {
-  console.log('\n[14] Testing CREATE Persistence, Idempotency & Header-Mapped Apps Script Add...');
+  console.log('\n[14] Testing Transaction ID Contract, Sequential Server IDs & Header-Mapped Add/Update...');
 
-  // 14a. Syntax validation for both google_apps_script.gs and GOOGLE_APPS_SCRIPT_FULL_CODE
+  // 14a. Syntax validation & zero Date.now() in performSafeTransactionAdd for both copies
   const gsFilePath = join(process.cwd(), 'google_apps_script.gs');
   const gsSource = readFileSync(gsFilePath, 'utf8');
   let gsFileSyntaxOk = false;
@@ -637,7 +637,12 @@ async function runCreatePersistenceTests() {
   }
   assert(tsGsSyntaxOk, 'GOOGLE_APPS_SCRIPT_FULL_CODE parses cleanly with zero JS syntax errors');
 
-  // 14b. Execute performSafeTransactionAdd from google_apps_script.gs against live Transactions column order
+  const gsAddBody = gsSource.slice(gsSource.indexOf('function performSafeTransactionAdd('));
+  const tsAddBody = GOOGLE_APPS_SCRIPT_FULL_CODE.slice(GOOGLE_APPS_SCRIPT_FULL_CODE.indexOf('function performSafeTransactionAdd('));
+  assert(!gsAddBody.includes('Date.now('), 'google_apps_script.gs performSafeTransactionAdd never uses Date.now()');
+  assert(!tsAddBody.includes('Date.now('), 'GOOGLE_APPS_SCRIPT_FULL_CODE performSafeTransactionAdd never uses Date.now()');
+
+  // 14b. Execute performSafeTransactionAdd & performSafeTransactionUpdate against live Transactions column order
   const makeMockSheet = (headers: string[], initialRows: any[][] = []) => {
     const rows: any[][] = [headers.slice(), ...initialRows.map(r => r.slice())];
     return {
@@ -656,6 +661,17 @@ async function runCreatePersistenceTests() {
             out.push(slice);
           }
           return out;
+        },
+        setValue: (val: any) => {
+          while (rows.length < row) rows.push(new Array(headers.length).fill(''));
+          rows[row - 1][col - 1] = val;
+        },
+        setValues: (matrix: any[][]) => {
+          for (let r = 0; r < matrix.length; r++) {
+            for (let c = 0; c < matrix[r].length; c++) {
+              rows[row - 1 + r][col - 1 + c] = matrix[r][c];
+            }
+          }
         }
       }),
       appendRow: (arr: any[]) => {
@@ -667,80 +683,121 @@ async function runCreatePersistenceTests() {
   const sandboxFactory = new Function(
     'SpreadsheetApp',
     'Utilities',
-    `${gsSource}\nreturn { performSafeTransactionAdd };`
+    `${gsSource}\nreturn { performSafeTransactionAdd, performSafeTransactionUpdate, normalizeTransactionTypeCanonical };`
   );
-  const { performSafeTransactionAdd } = sandboxFactory(
+  const { performSafeTransactionAdd, performSafeTransactionUpdate, normalizeTransactionTypeCanonical } = sandboxFactory(
     { flush: () => {} },
     { formatDate: () => '2026-12-21' }
   );
 
+  assert(normalizeTransactionTypeCanonical('مصروف', '') === 'Expense', 'Arabic مصروف normalizes to Expense');
+  assert(normalizeTransactionTypeCanonical('إيراد', '') === 'Income', 'Arabic إيراد normalizes to Income');
+  assert(normalizeTransactionTypeCanonical('تحويل صادر', '') === 'Transfer-Out', 'تحويل صادر normalizes to Transfer-Out');
+  assert(normalizeTransactionTypeCanonical('تحويل وارد', '') === 'Transfer-In', 'تحويل وارد normalizes to Transfer-In');
+  assert(normalizeTransactionTypeCanonical('Transfer', 'من: بيتر - تحويل') === 'Transfer-In', 'Transfer with من: normalizes to Transfer-In');
+  assert(normalizeTransactionTypeCanonical('Transfer', 'إلى: عمرو - تحويل') === 'Transfer-Out', 'Transfer with إلى: normalizes to Transfer-Out');
+  assert(normalizeTransactionTypeCanonical('UnknownType', '') === '', 'Unrecognized type rejected cleanly');
+
   const liveHeaders = ['id', 'date', 'employee', 'branch', 'type', 'category', 'amount', 'description', 'ref', 'createdAt', 'linkedAccrualId', 'targetMonth'];
+  // Include a legacy 13-digit ms timestamp row to prove sequential allocator ignores it
   const mockSheet = makeMockSheet(liveHeaders, [
-    [1862, '2026-12-20', 'بيتر', 'سيتي', 'Expense', 'نثريات', 55, 'تجديد غرفة سيتي جولف', '', '', '', '']
+    [1862, '2026-12-20', 'بيتر', 'سيتي', 'Expense', 'نثريات', 55, 'تجديد غرفة سيتي جولف', '', '', '', ''],
+    [1797838813518, '2026-12-21', 'مصروف', 'نثريات', 'Expense', '30', 0, 'دار السلام', '', '', '', '']
   ]);
 
-  const addPayload = {
+  const addPayloadWithIgnoredClientId = {
     action: 'add',
-    id: '1797899900001',
+    id: '9999999999999',
     data: {
-      id: '1797899900001',
+      id: '9999999999999',
       date: '2026-12-21',
       employee: 'بيتر',
       branch: 'دار السلام',
-      type: 'Expense',
+      type: 'مصروف',
       category: 'نثريات',
       amount: 30,
-      description: 'محمد فانوس الباص'
+      description: 'محمد فانوس الباص',
+      relatedId: ''
     }
   };
 
-  const addResult = performSafeTransactionAdd({}, mockSheet, addPayload);
-  assert(addResult.success === true && addResult.created === true && addResult.duplicate === false, 'performSafeTransactionAdd confirms newly created row');
-  const inserted = mockSheet.rows[2];
-  assert(inserted[0] === '1797899900001', 'id lands in column 0 (id)');
+  const addResult = performSafeTransactionAdd({}, mockSheet, addPayloadWithIgnoredClientId);
+  assert(addResult.success === true && addResult.created === true, 'performSafeTransactionAdd confirms newly created row');
+  assert(addResult.id === 1863, `Server ignores client & legacy timestamp IDs and assigns sequential 1863 (got ${addResult.id})`);
+  assert(Array.isArray(addResult.rows) && addResult.rows.length === 1 && addResult.rows[0].id === 1863, 'Add response includes rows array with assigned id');
+  const inserted = mockSheet.rows[3];
+  assert(inserted[0] === 1863, 'sequential id lands in column 0 (id)');
   assert(inserted[1] === '2026-12-21', 'date lands in column 1 (date)');
   assert(inserted[2] === 'بيتر', 'employee lands in column 2 (employee)');
   assert(inserted[3] === 'دار السلام', 'branch lands in column 3 (branch)');
-  assert(inserted[4] === 'Expense', 'type lands in column 4 (type)');
+  assert(inserted[4] === 'Expense', 'normalized type Expense lands in column 4 (type)');
   assert(inserted[5] === 'نثريات', 'category lands in column 5 (category)');
   assert(inserted[6] === 30, 'amount lands in column 6 (amount) as number 30');
   assert(inserted[7] === 'محمد فانوس الباص', 'description lands in column 7 (description)');
 
-  // Duplicate retry must NOT append a second row
-  const rowCountBeforeDup = mockSheet.rows.length;
-  const dupResult = performSafeTransactionAdd({}, mockSheet, addPayload);
-  assert(dupResult.success === true && dupResult.created === false && dupResult.duplicate === true, 'Duplicate ID retry returns duplicate:true without creating a second row');
-  assert(mockSheet.rows.length === rowCountBeforeDup, 'Row count unchanged after duplicate ID retry');
+  // Validation failures write ZERO rows
+  const rowsBeforeBad = mockSheet.rows.length;
+  const badAmt = performSafeTransactionAdd({}, mockSheet, { data: { date: '2026-12-21', employee: 'بيتر', branch: 'دار السلام', type: 'Expense', category: 'نثريات', amount: 0, description: 'test', relatedId: '' } });
+  const badDate = performSafeTransactionAdd({}, mockSheet, { data: { date: '2026-02-31', employee: 'بيتر', branch: 'دار السلام', type: 'Expense', category: 'نثريات', amount: 10, description: 'test', relatedId: '' } });
+  const badType = performSafeTransactionAdd({}, mockSheet, { data: { date: '2026-12-21', employee: 'بيتر', branch: 'دار السلام', type: 'InvalidType', category: 'نثريات', amount: 10, description: 'test', relatedId: '' } });
+  const badEmp = performSafeTransactionAdd({}, mockSheet, { data: { date: '2026-12-21', employee: '', branch: 'دار السلام', type: 'Expense', category: 'نثريات', amount: 10, description: 'test', relatedId: '' } });
+  const badBranch = performSafeTransactionAdd({}, mockSheet, { data: { date: '2026-12-21', employee: 'بيتر', branch: '', type: 'Expense', category: 'نثريات', amount: 10, description: 'test', relatedId: '' } });
+  const badCat = performSafeTransactionAdd({}, mockSheet, { data: { date: '2026-12-21', employee: 'بيتر', branch: 'دار السلام', type: 'Expense', category: '', amount: 10, description: 'test', relatedId: '' } });
+  assert(badAmt.success === false && badAmt.code === 'VALIDATION_ERROR', 'Zero/non-positive amount rejected with VALIDATION_ERROR');
+  assert(badDate.success === false && badDate.code === 'VALIDATION_ERROR', 'Invalid calendar date rejected with VALIDATION_ERROR');
+  assert(badType.success === false && badType.code === 'VALIDATION_ERROR', 'Invalid type rejected with VALIDATION_ERROR');
+  assert(badEmp.success === false && badEmp.code === 'VALIDATION_ERROR', 'Empty employee rejected with VALIDATION_ERROR');
+  assert(badBranch.success === false && badBranch.code === 'VALIDATION_ERROR', 'Empty branch rejected with VALIDATION_ERROR');
+  assert(badCat.success === false && badCat.code === 'VALIDATION_ERROR', 'Empty category rejected with VALIDATION_ERROR');
+  assert(mockSheet.rows.length === rowsBeforeBad, 'No rows appended on validation failures');
 
   // Header mismatch must fail loudly and write ZERO rows
   const badSheet = makeMockSheet(['colA', 'colB', 'colC'], []);
-  const mismatchRes = performSafeTransactionAdd({}, badSheet, addPayload);
+  const mismatchRes = performSafeTransactionAdd({}, badSheet, addPayloadWithIgnoredClientId);
   assert(mismatchRes.success === false && mismatchRes.created === false && mismatchRes.code === 'HEADER_MISMATCH', 'Missing required headers fail loudly with HEADER_MISMATCH');
   assert(badSheet.rows.length === 1, 'No row appended when headers mismatch');
 
-  // Transfer pair writes two opposing custody legs
+  // Transfer pair writes two opposing custody legs with sequential IDs 1864 & 1865
   const transferRes = performSafeTransactionAdd({}, mockSheet, {
     action: 'add',
-    id: '1797899900002',
     data: {
-      id: '1797899900002',
       date: '2026-12-21',
-      type: 'Transfer',
+      employee: 'بيتر',
       sender: 'بيتر',
       receiver: 'عمرو',
       branch: 'دار السلام',
+      type: 'Transfer-Out',
+      category: 'تحويل عهدة نقدية',
       amount: 50,
-      description: 'تحويل عهدة'
+      description: 'تحويل عهدة',
+      relatedId: ''
     }
   });
-  assert(transferRes.success === true && transferRes.created === true, 'Transfer pair creation succeeds');
+  assert(transferRes.success === true && transferRes.created === true && transferRes.id === 1864 && transferRes.rows.length === 2, 'Transfer pair assigns sequential 1864 & 1865');
   const outLeg = mockSheet.rows[mockSheet.rows.length - 2];
   const inLeg = mockSheet.rows[mockSheet.rows.length - 1];
-  assert(outLeg[2] === 'بيتر' && String(outLeg[7]).startsWith('إلى: عمرو'), 'Transfer-Out leg assigned to sender with إلى: prefix');
-  assert(inLeg[2] === 'عمرو' && String(inLeg[7]).startsWith('من: بيتر'), 'Transfer-In leg assigned to receiver with من: prefix');
-  assert(outLeg[8] === inLeg[8] && String(outLeg[8]).startsWith('TR-'), 'Transfer legs share TR- reference');
+  assert(outLeg[0] === 1864 && outLeg[2] === 'بيتر' && outLeg[4] === 'Transfer-Out' && String(outLeg[7]).startsWith('إلى: عمرو'), 'Transfer-Out leg has id=1864, type=Transfer-Out, إلى: prefix');
+  assert(inLeg[0] === 1865 && inLeg[2] === 'عمرو' && inLeg[4] === 'Transfer-In' && String(inLeg[7]).startsWith('من: بيتر'), 'Transfer-In leg has id=1865, type=Transfer-In, من: prefix');
+  assert(outLeg[8] === 'TR-1864' && inLeg[8] === 'TR-1864', 'Transfer legs share TR-1864 reference in ref column');
 
-  // 14c. Test gasService.addTransaction strict error propagation & confirmation with mocked fetch
+  // Update validates fields and preserves sequential id
+  const mockSs = { getSheetByName: () => null };
+  const badUpdate = performSafeTransactionUpdate(mockSs, mockSheet, {
+    action: 'update',
+    id: 1863,
+    data: { id: 1863, date: '2026-12-21', employee: 'بيتر', branch: 'دار السلام', type: 'Expense', category: 'نثريات', amount: -5, description: 'invalid', relatedId: '' }
+  });
+  assert(badUpdate.success === false && badUpdate.updated === false && badUpdate.code === 'VALIDATION_ERROR', 'Update rejects negative amount with VALIDATION_ERROR');
+
+  const okUpdate = performSafeTransactionUpdate(mockSs, mockSheet, {
+    action: 'update',
+    id: 1863,
+    data: { id: 1863, date: '2026-12-21', employee: 'بيتر', branch: 'دار السلام', type: 'مصروف', category: 'نثريات', amount: 35, description: 'محمد فانوس الباص معدل', relatedId: 'REF-10' }
+  });
+  assert(okUpdate.success === true && okUpdate.updated === true && okUpdate.id === 1863, 'Update confirms sequential id 1863');
+  assert(mockSheet.rows[3][4] === 'Expense' && mockSheet.rows[3][6] === 35 && mockSheet.rows[3][8] === 'REF-10', 'Updated row writes normalized Expense, amount=35, ref=REF-10');
+
+  // 14c. Test gasService.addTransaction & updateTransaction contract with mocked fetch
   const origFetch = globalThis.fetch;
   const origGetGasUrl = gasService.getGasUrl;
   const mockGasUrl = 'https://script.google.com/macros/s/MOCK_DEPLOYMENT/exec';
@@ -748,33 +805,72 @@ async function runCreatePersistenceTests() {
   try {
     gasService.getGasUrl = () => mockGasUrl;
 
-    const makeTx = () => ({
-      id: '1797899900777',
+    const makeCreateTx = () => ({
+      id: '1799999999999', // must be ignored & stripped by addTransaction!
+      rowId: '1799999999999',
       date: '2026-12-21',
       employee: 'بيتر',
       branch: 'دار السلام',
-      type: 'Expense',
+      type: 'مصروف',
       category: 'نثريات',
       amount: 30,
-      description: 'محمد فانوس الباص'
+      description: 'محمد فانوس الباص',
+      relatedId: ''
     });
 
-    // Case 1: GAS returns explicit error JSON -> MUST fail with zero Express fallback calls
+    // Case 1: Named fields only, NO client/timestamp id, adopts server sequential id & rows
+    let sentBody: any = null;
     let gasCalls = 0;
     let apiCalls = 0;
-    globalThis.fetch = (async (url: any) => {
+    let mirrorBody: any = null;
+    globalThis.fetch = (async (url: any, init?: any) => {
       if (String(url).startsWith(mockGasUrl)) {
         gasCalls++;
-        return new Response(JSON.stringify({ success: false, error: 'HEADER_MISMATCH' }), { status: 200 });
+        sentBody = JSON.parse(init?.body || '{}');
+        return new Response(JSON.stringify({ success: true, created: true, id: 1863, rowIndex: 2336, rows: [{ id: 1863, rowIndex: 2336 }] }), { status: 200 });
+      }
+      apiCalls++;
+      mirrorBody = JSON.parse(init?.body || '{}');
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    }) as any;
+    const okRes = await gasService.addTransaction(makeCreateTx());
+    assert(sentBody?.action === 'add' && !('id' in sentBody) && !('rowId' in sentBody), 'Create request root contains action=add and NO client id/rowId');
+    assert(
+      sentBody?.data &&
+      Object.keys(sentBody.data).sort().join(',') === 'amount,branch,category,date,description,employee,relatedId,type',
+      'Create request data contains strictly the 8 named fields'
+    );
+    assert(sentBody?.data?.type === 'Expense', 'Create request normalizes Arabic مصروف to Expense');
+    assert(okRes.success === true && okRes.created === true && okRes.id === 1863 && Array.isArray(okRes.rows), 'addTransaction adopts server-returned sequential id 1863 and rows');
+    assert(mirrorBody?.id === 1863, 'Best-effort Express mirror uses server sequential id 1863 (not client timestamp)');
+
+    // Case 2: GAS returns success without sequential id -> MUST fail loudly
+    globalThis.fetch = (async (url: any) => {
+      if (String(url).startsWith(mockGasUrl)) {
+        return new Response(JSON.stringify({ success: true, created: true }), { status: 200 });
       }
       apiCalls++;
       return new Response(JSON.stringify({ success: true }), { status: 200 });
     }) as any;
-    const errRes = await gasService.addTransaction(makeTx());
-    assert(errRes.success === false && errRes.created === false && errRes.error === 'HEADER_MISMATCH', 'GAS error JSON propagates cleanly as failure');
-    assert(gasCalls === 1 && apiCalls === 0, 'Zero retries and zero Express fallback on GAS error JSON');
+    apiCalls = 0;
+    const noIdRes = await gasService.addTransaction(makeCreateTx());
+    assert(noIdRes.success === false && noIdRes.created === false && apiCalls === 0, 'Missing server id fails loudly without inventing timestamp id or mirroring');
 
-    // Case 2: GAS returns HTML error page -> MUST fail loudly
+    // Case 3: GAS returns validation error JSON -> MUST propagate with zero Express fallback
+    gasCalls = 0; apiCalls = 0;
+    globalThis.fetch = (async (url: any) => {
+      if (String(url).startsWith(mockGasUrl)) {
+        gasCalls++;
+        return new Response(JSON.stringify({ success: false, created: false, code: 'VALIDATION_ERROR', error: 'مبلغ الحركة غير صالح' }), { status: 200 });
+      }
+      apiCalls++;
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    }) as any;
+    const errRes = await gasService.addTransaction(makeCreateTx());
+    assert(errRes.success === false && errRes.created === false && errRes.error === 'مبلغ الحركة غير صالح', 'GAS validation error propagates cleanly');
+    assert(gasCalls === 1 && apiCalls === 0, 'Zero retries and zero Express fallback on GAS validation error');
+
+    // Case 4: Non-JSON HTML response fails loudly
     gasCalls = 0; apiCalls = 0;
     globalThis.fetch = (async (url: any) => {
       if (String(url).startsWith(mockGasUrl)) {
@@ -784,39 +880,10 @@ async function runCreatePersistenceTests() {
       apiCalls++;
       return new Response(JSON.stringify({ success: true }), { status: 200 });
     }) as any;
-    const htmlRes = await gasService.addTransaction(makeTx());
-    assert(htmlRes.success === false && htmlRes.created === false, 'Non-JSON HTML response fails loudly');
-    assert(gasCalls === 1 && apiCalls === 0, 'Zero Express fallback on non-JSON HTML response');
+    const htmlRes = await gasService.addTransaction(makeCreateTx());
+    assert(htmlRes.success === false && htmlRes.created === false && apiCalls === 0, 'Non-JSON HTML response fails loudly with zero fallback');
 
-    // Case 3: GAS returns {} missing success:true -> MUST fail loudly
-    gasCalls = 0; apiCalls = 0;
-    globalThis.fetch = (async (url: any) => {
-      if (String(url).startsWith(mockGasUrl)) {
-        gasCalls++;
-        return new Response('{}', { status: 200 });
-      }
-      apiCalls++;
-      return new Response(JSON.stringify({ success: true }), { status: 200 });
-    }) as any;
-    const emptyRes = await gasService.addTransaction(makeTx());
-    assert(emptyRes.success === false && emptyRes.created === false, 'JSON response missing success:true fails loudly');
-    assert(apiCalls === 0, 'Zero Express fallback on ambiguous empty JSON response');
-
-    // Case 4: GAS returns created:false without duplicate:true -> MUST fail loudly
-    gasCalls = 0; apiCalls = 0;
-    globalThis.fetch = (async (url: any) => {
-      if (String(url).startsWith(mockGasUrl)) {
-        gasCalls++;
-        return new Response(JSON.stringify({ success: true, created: false }), { status: 200 });
-      }
-      apiCalls++;
-      return new Response(JSON.stringify({ success: true }), { status: 200 });
-    }) as any;
-    const unconfirmedRes = await gasService.addTransaction(makeTx());
-    assert(unconfirmedRes.success === false && unconfirmedRes.created === false, 'created:false without duplicate:true fails loudly');
-    assert(apiCalls === 0, 'Zero Express fallback when created:false and not duplicate');
-
-    // Case 5: AbortError timeout -> MUST fail loudly, mention AbortError, zero retries, zero fallback
+    // Case 5: AbortError timeout fails loudly, zero retries, zero fallback
     gasCalls = 0; apiCalls = 0;
     globalThis.fetch = (async (url: any) => {
       if (String(url).startsWith(mockGasUrl)) {
@@ -828,35 +895,41 @@ async function runCreatePersistenceTests() {
       apiCalls++;
       return new Response(JSON.stringify({ success: true }), { status: 200 });
     }) as any;
-    const abortRes = await gasService.addTransaction(makeTx());
+    const abortRes = await gasService.addTransaction(makeCreateTx());
     assert(abortRes.success === false && abortRes.created === false && String(abortRes.error).includes('Timeout'), 'AbortError returns failure mentioning Timeout without masking');
     assert(gasCalls === 1 && apiCalls === 0, 'Strictly 1 fetch call and zero Express fallback on AbortError');
 
-    // Case 6: Confirmed create -> sends stable id in both root and data, returns success:true, created:true
-    let sentBody: any = null;
-    gasCalls = 0; apiCalls = 0;
+    // Case 6: updateTransaction sends sequential id + same 8 named fields and surfaces validation errors
+    let updateSentBody: any = null;
+    apiCalls = 0;
     globalThis.fetch = (async (url: any, init?: any) => {
       if (String(url).startsWith(mockGasUrl)) {
-        gasCalls++;
-        sentBody = JSON.parse(init?.body || '{}');
-        return new Response(JSON.stringify({ success: true, created: true, duplicate: false, id: '1797899900777', rowIndex: 2336 }), { status: 200 });
+        updateSentBody = JSON.parse(init?.body || '{}');
+        return new Response(JSON.stringify({ success: false, updated: false, code: 'VALIDATION_ERROR', error: 'اسم الفرع مطلوب' }), { status: 200 });
       }
       apiCalls++;
       return new Response(JSON.stringify({ success: true }), { status: 200 });
     }) as any;
-    const okRes = await gasService.addTransaction(makeTx());
-    assert(okRes.success === true && okRes.created === true && okRes.duplicate === false && okRes.id === '1797899900777', 'Confirmed GAS create returns success:true, created:true with id');
-    assert(sentBody?.action === 'add' && sentBody?.id === '1797899900777' && sentBody?.data?.id === '1797899900777', 'Request sends action=add and consistent stable id in root and data');
+    const updErrRes = await gasService.updateTransaction(1863, {
+      date: '2026-12-21',
+      employee: 'بيتر',
+      branch: '',
+      type: 'Expense',
+      category: 'نثريات',
+      amount: 30,
+      description: 'اختبار',
+      relatedId: 'REF-1'
+    });
+    assert(updateSentBody?.action === 'update' && updateSentBody?.id === '1863', 'updateTransaction sends action=update and existing sequential id');
+    assert(
+      updateSentBody?.data &&
+      Object.keys(updateSentBody.data).sort().join(',') === 'amount,branch,category,date,description,employee,id,relatedId,type',
+      'updateTransaction data contains id plus strictly the 8 named fields'
+    );
+    assert(updErrRes.success === false && updErrRes.updated === false && updErrRes.error === 'اسم الفرع مطلوب' && apiCalls === 0, 'updateTransaction surfaces script validation error with zero fallback');
 
-    // Case 7: Duplicate confirmation -> returns success:true, created:false, duplicate:true
-    globalThis.fetch = (async (url: any) => {
-      if (String(url).startsWith(mockGasUrl)) {
-        return new Response(JSON.stringify({ success: true, created: false, duplicate: true, id: '1797899900777' }), { status: 200 });
-      }
-      return new Response(JSON.stringify({ success: true }), { status: 200 });
-    }) as any;
-    const dupOkRes = await gasService.addTransaction(makeTx());
-    assert(dupOkRes.success === true && dupOkRes.created === false && dupOkRes.duplicate === true && dupOkRes.id === '1797899900777', 'Confirmed GAS duplicate returns success:true, duplicate:true');
+    const missingIdUpd = await gasService.updateTransaction('', { date: '2026-12-21', employee: 'بيتر', branch: 'دار السلام', type: 'Expense', category: 'نثريات', amount: 30, description: 'اختبار' });
+    assert(missingIdUpd.success === false && missingIdUpd.updated === false, 'updateTransaction rejects empty id cleanly');
   } finally {
     globalThis.fetch = origFetch;
     gasService.getGasUrl = origGetGasUrl;

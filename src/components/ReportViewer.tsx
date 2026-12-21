@@ -354,9 +354,11 @@ export default function ReportViewer({
     const amountVal = parseFloat(String(sourceData.amount).replace(/,/g, '').trim()) || 0;
     const isInc = sourceData.type === 'Income' || sourceData.type === 'إيراد';
     const isExp = sourceData.type === 'Expense' || sourceData.type === 'مصروف';
-    const isTransfer = sourceData.type === 'Transfer';
-    const incAmt = isInc ? amountVal : 0;
-    const expAmt = (isExp || isTransfer) ? amountVal : 0;
+    const isTransferIn = sourceData.type === 'Transfer-In' || sourceData.type === 'تحويل وارد';
+    const isTransferOut = sourceData.type === 'Transfer-Out' || sourceData.type === 'تحويل صادر';
+    const isTransfer = sourceData.type === 'Transfer' || isTransferIn || isTransferOut;
+    const incAmt = (isInc || isTransferIn) ? amountVal : 0;
+    const expAmt = (isExp || isTransferOut || sourceData.type === 'Transfer') ? amountVal : 0;
 
     const updatedData = {
       ...sourceData,
@@ -839,7 +841,8 @@ export default function ReportViewer({
       department: row.department,
       description: row.description,
       amount: rowAmount,
-      type: isTransfer ? 'Transfer' : (isIncome ? 'Income' : 'Expense'),
+      type: isTransfer ? (row.type === 'Transfer-In' ? 'Transfer-In' : 'Transfer-Out') : (isIncome ? 'Income' : 'Expense'),
+      relatedId: String(rawRowObj?.relatedId ?? rawRowObj?.ref ?? rawRowObj?.linkedAccrualId ?? ''),
       targetMonth: row.targetMonth || '',
       hasTargetMonth: !!(row.targetMonth && row.targetMonth.trim() !== ''),
       employee: row.employee,

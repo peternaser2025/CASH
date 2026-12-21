@@ -442,8 +442,7 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
         category: 'سداد مشتريات آجلة ومستحقات (تسوية التزامات)',
         employee: payingEmployee,
         amount: normalizedPay,
-        linkedAccrualId: selectedItemForSettlement.id,
-        isSettlement: true,
+        relatedId: String(selectedItemForSettlement.id || ''),
         description: `[سداد مستحقات/آجل - ACCRUAL_REF:${selectedItemForSettlement.id}] [تخص شهر ${originalMonth}] سداد ${settlementMethod} للبند: [${selectedItemForSettlement.category}] - ${selectedItemForSettlement.description}. ${settlementNotes ? 'ملاحظة: ' + settlementNotes : ''}`
       };
 
@@ -460,7 +459,7 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
         localStorage.setItem('kwd_accrual_settlements', JSON.stringify(updatedSettled));
         invalidateCanonicalData();
 
-        setSettlementSuccess(`تم تسديد مبلغ ${formatKWD(normalizedPay)} د.ك بنجاح وتسجيل عملية الصرف بالمستندات!`);
+        setSettlementSuccess(`تم تسديد مبلغ ${formatKWD(normalizedPay)} د.ك بنجاح وتسجيل عملية الصرف بالمستندات${res.id ? ` (رقم: ${res.id})` : ''}!`);
         setTimeout(() => {
           setSelectedItemForSettlement(null);
           setSettlementSuccess(null);
@@ -521,9 +520,9 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
         branch: newItemData.branch,
         category: `${newItemData.category} (آجل/مستحق)`,
         employee: newItemData.employee,
-        vendorName: newItemData.vendorName.trim(),
         amount: toKWD(toFils(parsedAmt)),
-        description: fullDescription
+        description: fullDescription,
+        relatedId: ''
       });
 
       if (res && res.success) {

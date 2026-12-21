@@ -607,6 +607,93 @@ function safeParseGasResponse(
   return { success: false, error: 'خطأ في معالجة الاستجابة من السيرفر' };
 }
 
+export type CanonicalWriteType = 'Expense' | 'Income' | 'Transfer-Out' | 'Transfer-In';
+
+export interface CanonicalTransactionWriteFields {
+  date: string;
+  employee: string;
+  branch: string;
+  type: CanonicalWriteType;
+  category: string;
+  amount: number;
+  description: string;
+  relatedId: string;
+}
+
+export function normalizeGasTransactionType(
+  rawType: unknown,
+  description?: unknown
+): CanonicalWriteType {
+  const t = String(rawType ?? '').trim().toLowerCase();
+  const desc = String(description ?? '').trim();
+
+  if (
+    t === 'transfer-in' ||
+    t === 'transfer_in' ||
+    t === 'transferin' ||
+    t === 'تحويل وارد' ||
+    t === 'تحويل-وارد'
+  ) {
+    return 'Transfer-In';
+  }
+  if (
+    t === 'transfer-out' ||
+    t === 'transfer_out' ||
+    t === 'transferout' ||
+    t === 'تحويل صادر' ||
+    t === 'تحويل-صادر'
+  ) {
+    return 'Transfer-Out';
+  }
+  if (t === 'transfer' || t === 'تحويل' || t === 'تحويل عهدة' || t === 'تحويل عهده') {
+    return /^من\s*[:：]/.test(desc) ? 'Transfer-In' : 'Transfer-Out';
+  }
+  if (
+    t === 'income' ||
+    t === 'إيراد' ||
+    t === 'ايراد' ||
+    t === 'وارد' ||
+    t === 'مقبوضات' ||
+    t === 'تغذية عهدة' ||
+    t === 'تغذيه عهده' ||
+    t === 'رصيد افتتاحي' ||
+    t === 'رصيد إفتتاحي'
+  ) {
+    return 'Income';
+  }
+  return 'Expense';
+}
+
+export function buildCanonicalGasWriteFields(transaction: any): CanonicalTransactionWriteFields {
+  const rawDate = transaction?.date ?? transaction?.Date ?? '';
+  const rawEmployee = transaction?.employee ?? transaction?.Employee ?? transaction?.sender ?? '';
+  const rawBranch = transaction?.branch ?? transaction?.Branch ?? '';
+  const rawCategory = transaction?.category ?? transaction?.Category ?? '';
+  const rawDescription = transaction?.description ?? transaction?.Description ?? '';
+  const rawType = transaction?.type ?? transaction?.Type ?? 'Expense';
+  const rawAmount = transaction?.amount ?? transaction?.Amount ?? 0;
+  const rawRelatedId =
+    transaction?.relatedId ??
+    transaction?.RelatedId ??
+    transaction?.linkedAccrualId ??
+    transaction?.ref ??
+    '';
+
+  const parsedAmount = parseFloat(String(rawAmount).replace(/,/g, '').trim());
+  const normalizedAmount = Number.isFinite(parsedAmount) ? Math.round(parsedAmount * 1000) / 1000 : 0;
+
+  return {
+    date: String(rawDate).trim(),
+    employee: String(rawEmployee).trim(),
+    branch: String(rawBranch).trim(),
+    type: normalizeGasTransactionType(rawType, rawDescription),
+    category: String(rawCategory).trim(),
+    amount: normalizedAmount,
+    description: String(rawDescription).trim(),
+    relatedId: String(rawRelatedId ?? '').trim()
+  };
+}
+
 export const gasService = {
   getGasUrl(): string {
     GAS_URL = getEffectiveGasUrl();
@@ -1016,24 +1103,16 @@ export const gasService = {
   },
 
   // WRITE OPERATION: STRICTLY ZERO AUTOMATIC RETRIES
-  // Source of truth rule: when GAS URL is configured, NEVER write locally before GAS confirms
-  // and NEVER mask a GAS failure/error/timeout with local Express success.
+  // Source of truth rule: when GAS URL is configured, NEVER write locally before GAS confirms,
+  // send named fields only with NO client/timestamp ID, and adopt the server-assigned sequential ID.
   async addTransaction(
     transaction: any
-  ): Promise<{ success: boolean; created?: boolean; duplicate?: boolean; id?: number | string; rowIndex?: number; error?: string; data?: any }> {
-    const rawId = transaction?.id ?? transaction?.rowId;
-    const stableId = rawId !== undefined && rawId !== null && String(rawId).trim() !== ''
-      ? rawId
-      : Date.now();
-    const payloadData = {
-      ...transaction,
-      id: stableId,
-      rowId: stableId
-    };
+  ): Promise<{ success: boolean; created?: boolean; duplicate?: boolean; id?: number | string; rowIndex?: number; rows?: any[]; error?: string; data?: any }> {
+    const namedFields = buildCanonicalGasWriteFields(transaction);
 
     const activeUrl = this.getGasUrl();
     if (!activeUrl || activeUrl.includes('...')) {
-      const serverRes = await apiService.addTransaction(payloadData);
+      const serverRes = await apiService.addTransaction(namedFields);
       this.clearCache();
       return serverRes;
     }
@@ -1050,8 +1129,7 @@ export const gasService = {
           },
           body: JSON.stringify({
             action: 'add',
-            id: stableId,
-            data: payloadData
+            data: namedFields
           }),
         },
         25000
@@ -1074,11 +1152,23 @@ export const gasService = {
         };
       }
 
-      // Confirmed write to Google Sheets: clear cache and mirror to Express (best effort only)
+      const rowFallbackId = Array.isArray(parsed.rows) && parsed.rows.length > 0
+        ? parsed.rows[0]?.id
+        : undefined;
+      const serverId = parsed.id ?? rowFallbackId;
+      const hasServerId = serverId !== undefined && serverId !== null && String(serverId).trim() !== '';
+      if (!hasServerId) {
+        return {
+          success: false,
+          created: false,
+          error: 'لم يُعد الخادم الرقم التسلسلي (id) للحركة الجديدة. يرجى فحص سجل الحركات قبل إعادة الإرسال.'
+        };
+      }
+
+      // Confirmed write to Google Sheets: clear cache and mirror to Express using server-assigned ID only
       this.clearCache();
-      const confirmedId = parsed.id ?? stableId;
       try {
-        apiService.addTransaction({ ...payloadData, id: confirmedId, rowId: confirmedId }).catch(err => {
+        apiService.addTransaction({ ...namedFields, id: serverId, rowId: serverId }).catch(err => {
           console.warn('Express mirror add warning:', err);
         });
       } catch {}
@@ -1086,7 +1176,8 @@ export const gasService = {
       return {
         ...parsed,
         success: true,
-        id: confirmedId,
+        id: serverId,
+        rows: Array.isArray(parsed.rows) ? parsed.rows : undefined,
         created: parsed.created !== false,
         duplicate: Boolean(parsed.duplicate)
       };
@@ -1352,9 +1443,17 @@ export const gasService = {
   async updateTransaction(
     id: number | string,
     transaction: any
-  ): Promise<{ success: boolean; updated?: boolean; updatedRow?: number; error?: string; data?: any }> {
+  ): Promise<{ success: boolean; updated?: boolean; updatedRow?: number; id?: number | string; error?: string; data?: any }> {
     const rawTargetId = transaction?.id ?? transaction?.rowId ?? id;
     const targetId = rawTargetId !== undefined && rawTargetId !== null ? String(rawTargetId).trim() : '';
+    if (!targetId) {
+      return {
+        success: false,
+        updated: false,
+        error: 'معرّف الحركة غير موجود — تعذر تنفيذ التعديل بدون الرقم التسلسلي للسجل.'
+      };
+    }
+
     const sheetRowIndexRaw = transaction?.sheetRowIndex ?? transaction?.rowIndex;
     const parsedSheetRow = parseInt(String(sheetRowIndexRaw ?? ''), 10);
     const sheetRowIndex = !isNaN(parsedSheetRow) && parsedSheetRow >= 2 ? parsedSheetRow : undefined;
@@ -1363,14 +1462,10 @@ export const gasService = {
         ? Boolean(transaction.hasExplicitId)
         : Boolean(targetId && !/^row_\d+$/i.test(targetId));
 
+    const namedFields = buildCanonicalGasWriteFields(transaction);
     const payloadData = {
-      ...transaction,
       id: targetId,
-      rowId: targetId,
-      hasExplicitId,
-      sheetRowIndex,
-      rowIndex: sheetRowIndex ?? transaction?.rowIndex,
-      originalRowIndex: transaction?.originalRowIndex
+      ...namedFields
     };
 
     const activeUrl = this.getGasUrl();
@@ -1434,7 +1529,8 @@ export const gasService = {
       return {
         ...parsed,
         success: true,
-        updated: true
+        updated: true,
+        id: parsed.id ?? targetId
       };
     } catch (error: any) {
       console.error('Error updating transaction in GAS:', error);

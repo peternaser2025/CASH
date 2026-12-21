@@ -563,8 +563,8 @@ export default function TransactionForm({
         if (result.success) {
           invalidateCanonicalData();
           const msg = result.duplicate
-            ? `الحركة مسجلة مسبقاً في السجل برقم: ${result.id || payload.id} (تم منع التكرار)`
-            : `تم تسجيل العملية وحفظها في Google Sheets بنجاح برقم: ${result.id || payload.id}`;
+            ? `الحركة مسجلة مسبقاً في السجل برقم: ${result.id} (تم منع التكرار)`
+            : `تم تسجيل العملية وحفظها في Google Sheets بنجاح برقم: ${result.id}`;
           setStatus({ type: 'success', message: msg });
           setTimeout(() => onComplete(result), 800);
         } else {
@@ -690,39 +690,58 @@ export default function TransactionForm({
     const isCity = formData.branch.trim() === 'سيتي';
     const finalDepartment = isCity && formData.department ? formData.department.trim() : null;
 
-    const stableTxId = isEditMode ? transaction?.id : (transaction?.id ?? Date.now());
-    const payload = {
-      ...(transaction || {}),
-      id: stableTxId,
-      rowId: stableTxId,
-      hasExplicitId: (transaction as any)?.hasExplicitId,
-      sheetRowIndex: (transaction as any)?.sheetRowIndex ?? transaction?.rowIndex,
-      rowIndex: (transaction as any)?.sheetRowIndex ?? transaction?.rowIndex,
-      originalRowIndex: (transaction as any)?.originalRowIndex,
-      previousEmployee: transaction?.previousEmployee || transaction?.employee,
-      previousDate: transaction?.previousDate || transaction?.date,
-      previousAmount: transaction?.previousAmount ?? transaction?.amount,
-      previousDescription: (transaction as any)?.previousDescription ?? transaction?.description,
-      previousCategory: (transaction as any)?.previousCategory ?? transaction?.category,
-      previousBranch: (transaction as any)?.previousBranch ?? transaction?.branch,
-      previousType: (transaction as any)?.previousType ?? transaction?.type,
-      date: formData.date,
-      branch: formData.branch.trim() || 'عام',
-      department: finalDepartment,
-      employee: finalEmployee,
-      category: finalCategory,
-      description: finalDescription,
-      type: effectiveType,
-      amount: parsedAmount,
-      amountFils: toFils(parsedAmount),
-      sender: formData.sender,
-      receiver: formData.receiver,
-      targetMonth: formData.hasTargetMonth ? formData.targetMonth : '',
-      isAccrual: type === 'Settlement' ? false : formData.isAccrual,
-      isSettlement: type === 'Settlement',
-      vendorName: formData.vendorName.trim(),
-      linkedAccrualId: formData.linkedAccrualId || selectedAccrualId
-    };
+    const canonicalType =
+      effectiveType === 'Transfer'
+        ? 'Transfer-Out'
+        : effectiveType;
+    const relatedId = String(
+      formData.linkedAccrualId ||
+      selectedAccrualId ||
+      (transaction as any)?.relatedId ||
+      ''
+    ).trim();
+
+    const payload = isEditMode
+      ? {
+          ...(transaction || {}),
+          id: transaction?.id,
+          rowId: transaction?.id,
+          hasExplicitId: (transaction as any)?.hasExplicitId,
+          sheetRowIndex: (transaction as any)?.sheetRowIndex ?? transaction?.rowIndex,
+          rowIndex: (transaction as any)?.sheetRowIndex ?? transaction?.rowIndex,
+          originalRowIndex: (transaction as any)?.originalRowIndex,
+          previousEmployee: transaction?.previousEmployee || transaction?.employee,
+          previousDate: transaction?.previousDate || transaction?.date,
+          previousAmount: transaction?.previousAmount ?? transaction?.amount,
+          previousDescription: (transaction as any)?.previousDescription ?? transaction?.description,
+          previousCategory: (transaction as any)?.previousCategory ?? transaction?.category,
+          previousBranch: (transaction as any)?.previousBranch ?? transaction?.branch,
+          previousType: (transaction as any)?.previousType ?? transaction?.type,
+          date: formData.date,
+          branch: formData.branch.trim() || 'عام',
+          department: finalDepartment,
+          employee: finalEmployee,
+          category: finalCategory,
+          description: finalDescription,
+          type: canonicalType,
+          amount: parsedAmount,
+          relatedId,
+          targetMonth: formData.hasTargetMonth ? formData.targetMonth : '',
+          isAccrual: type === 'Settlement' ? false : formData.isAccrual,
+          isSettlement: type === 'Settlement',
+          vendorName: formData.vendorName.trim(),
+          linkedAccrualId: formData.linkedAccrualId || selectedAccrualId
+        }
+      : {
+          date: formData.date,
+          employee: finalEmployee,
+          branch: formData.branch.trim() || 'عام',
+          type: canonicalType,
+          category: finalCategory,
+          amount: parsedAmount,
+          description: finalDescription,
+          relatedId
+        };
 
     // Custody balance & duplicate validation for pre-submit summary
     const custodianName = type === 'Transfer' ? formData.sender.trim() : finalEmployee;

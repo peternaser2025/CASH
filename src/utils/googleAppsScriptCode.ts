@@ -1822,9 +1822,10 @@ function performSafeTransactionUpdate(ss, mainSheet, requestData) {
   }
 
   var finalDate = newData.date ? normalizeDateForMatch(newData.date) : existingDate;
-  var finalType = (newData.type !== undefined && String(newData.type).trim() !== '')
-    ? resolveUpdatedTypeLabel(newData.type, existingType)
+  var finalTypeRaw = (newData.type !== undefined && String(newData.type).trim() !== '')
+    ? newData.type
     : existingType;
+  var finalType = normalizeTransactionTypeCanonical(finalTypeRaw, newData.description !== undefined ? newData.description : existingDesc);
   var finalCat = (newData.category !== undefined && String(newData.category).trim() !== '')
     ? String(newData.category).trim()
     : existingCat;
@@ -1839,6 +1840,22 @@ function performSafeTransactionUpdate(ss, mainSheet, requestData) {
   var finalBranch = (newData.branch !== undefined && String(newData.branch).trim() !== '')
     ? String(newData.branch).trim()
     : existingBranch;
+  var finalRelatedId = (newData.relatedId !== undefined)
+    ? String(newData.relatedId || '').trim()
+    : (newData.ref !== undefined ? String(newData.ref || '').trim() : String(getColValue(oldRow, hMap, ['relatedId', 'ref', 'reference', 'المرجع'], '') || '').trim());
+
+  var updateValidationErr = validateCanonicalTransactionFields({
+    date: finalDate,
+    employee: finalEmp,
+    branch: finalBranch,
+    category: finalCat,
+    type: finalType,
+    amount: finalAmt,
+    relatedId: finalRelatedId
+  });
+  if (updateValidationErr) {
+    return { success: false, updated: false, code: 'VALIDATION_ERROR', error: updateValidationErr };
+  }
 
   var useLegacyFallback = (Object.keys(hMap).length === 0 || lastCol <= 12);
 
@@ -1883,6 +1900,9 @@ function performSafeTransactionUpdate(ss, mainSheet, requestData) {
   if (newData.description !== undefined) setColSafe(DESC_ALIASES, finalDesc, 7, useLegacyFallback);
   if (newData.branch !== undefined && String(newData.branch).trim() !== '') {
     setColSafe(BRANCH_ALIASES, finalBranch, 8, useLegacyFallback);
+  }
+  if (newData.relatedId !== undefined || newData.ref !== undefined) {
+    setColSafe(['relatedId', 'ref', 'reference', 'المرجع'], finalRelatedId, 9, false);
   }
   if (newData.targetMonth !== undefined) setColSafe(TARGET_MONTH_ALIASES, newData.targetMonth, 9, false);
   if (newData.vendorName !== undefined) setColSafe(VENDOR_ALIASES, newData.vendorName, 10, false);
@@ -2031,6 +2051,7 @@ function performSafeTransactionUpdate(ss, mainSheet, requestData) {
       amount: finalAmt,
       description: finalDesc,
       branch: finalBranch,
+      relatedId: finalRelatedId,
       rowIndex: foundRow
     },
     message: 'تم تعديل الحركة المالية وحفظها بنجاح في الشيت'
@@ -2038,27 +2059,132 @@ function performSafeTransactionUpdate(ss, mainSheet, requestData) {
 }
 
 /**
- * Safe, header-mapped, idempotent transaction creator.
- * Writes each field strictly to its matching column from buildHeaderMap(mainSheet)
- * so it NEVER scrambles columns when the sheet order differs from legacy positional appendRow.
+ * Normalizes any Arabic/English transaction type strictly to the canonical contract:
+ * Expense | Income | Transfer-Out | Transfer-In (or '' if unrecognized).
+ */
+function normalizeTransactionTypeCanonical(rawType, description) {
+  var t = String(rawType === null || rawType === undefined ? '' : rawType).trim().toLowerCase();
+  var desc = String(description === null || description === undefined ? '' : description).trim();
+  if (!t) return '';
+  if (t === 'transfer-in' || t === 'transfer_in' || t === 'transferin' || t === 'تحويل وارد' || t === 'تحويل-وارد') {
+    return 'Transfer-In';
+  }
+  if (t === 'transfer-out' || t === 'transfer_out' || t === 'transferout' || t === 'تحويل صادر' || t === 'تحويل-صادر') {
+    return 'Transfer-Out';
+  }
+  if (t === 'transfer' || t === 'تحويل' || t === 'تحويل عهدة' || t === 'تحويل عهده') {
+    return /^من\\s*[:：]/.test(desc) ? 'Transfer-In' : 'Transfer-Out';
+  }
+  if (
+    t === 'income' ||
+    t === 'إيراد' ||
+    t === 'ايراد' ||
+    t === 'وارد' ||
+    t === 'مقبوضات' ||
+    t === 'تغذية عهدة' ||
+    t === 'تغذيه عهده' ||
+    t === 'رصيد افتتاحي' ||
+    t === 'رصيد إفتتاحي'
+  ) {
+    return 'Income';
+  }
+  if (
+    t === 'expense' ||
+    t === 'مصروف' ||
+    t === 'منصرف' ||
+    t === 'مدفوعات' ||
+    t === 'مشتريات' ||
+    t === 'settlement' ||
+    t === 'accrual' ||
+    t === 'سداد مستحقات' ||
+    t === 'استحقاق'
+  ) {
+    return 'Expense';
+  }
+  return '';
+}
+
+/**
+ * Validates canonical transaction fields and returns an Arabic error string or '' if valid.
+ */
+function validateCanonicalTransactionFields(fields) {
+  var dateStr = String(fields.date || '').trim();
+  if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(dateStr)) {
+    return 'تاريخ الحركة غير صالح (يجب أن يكون بصيغة YYYY-MM-DD)';
+  }
+  var parts = dateStr.split('-');
+  var y = parseInt(parts[0], 10);
+  var m = parseInt(parts[1], 10);
+  var d = parseInt(parts[2], 10);
+  var checkDate = new Date(Date.UTC(y, m - 1, d));
+  if (checkDate.getUTCFullYear() !== y || (checkDate.getUTCMonth() + 1) !== m || checkDate.getUTCDate() !== d) {
+    return 'تاريخ الحركة غير موجود في التقويم';
+  }
+  if (!String(fields.employee || '').trim()) {
+    return 'اسم الموظف / الصندوق مطلوب';
+  }
+  if (!String(fields.branch || '').trim()) {
+    return 'اسم الفرع مطلوب';
+  }
+  if (!String(fields.category || '').trim()) {
+    return 'البند / التصنيف مطلوب';
+  }
+  var validTypes = ['Expense', 'Income', 'Transfer-Out', 'Transfer-In'];
+  if (validTypes.indexOf(String(fields.type || '')) === -1) {
+    return 'نوع الحركة غير صالح (المسموح: Expense / Income / Transfer-Out / Transfer-In)';
+  }
+  var amt = Number(fields.amount);
+  if (!isFinite(amt) || amt <= 0) {
+    return 'مبلغ الحركة غير صالح (يجب أن يكون رقماً موجباً أكبر من الصفر)';
+  }
+  var relId = String(fields.relatedId || '');
+  if (relId.length > 120 || /[\\r\\n\\t]/.test(relId)) {
+    return 'المرجع المرتبط (relatedId) غير صالح';
+  }
+  return '';
+}
+
+/**
+ * Allocates the next sequential integer ID from the Transactions id column.
+ * Ignores legacy millisecond-timestamp IDs (>= 1e12) so the sequence never jumps.
+ */
+function getNextSequentialTransactionId(mainSheet, idCol) {
+  var maxId = 0;
+  var lastRow = mainSheet.getLastRow();
+  if (idCol !== -1 && lastRow > 1) {
+    var values = mainSheet.getRange(2, idCol, lastRow - 1, 1).getValues();
+    for (var i = 0; i < values.length; i++) {
+      var raw = String(values[i][0] === null || values[i][0] === undefined ? '' : values[i][0]).trim();
+      if (/^\\d+$/.test(raw)) {
+        var n = parseInt(raw, 10);
+        if (n > 0 && n < 1000000000000 && n > maxId) {
+          maxId = n;
+        }
+      }
+    }
+  }
+  return maxId + 1;
+}
+
+/**
+ * Safe, header-mapped transaction creator.
+ * Ignores any client ID, validates named fields, normalizes type to
+ * Expense / Income / Transfer-Out / Transfer-In, assigns the next sequential integer ID
+ * server-side, and returns { success, created, id, rowIndex, rows }.
  */
 function performSafeTransactionAdd(ss, mainSheet, requestData) {
   var item = (requestData && requestData.data) ? requestData.data : (requestData || {});
-  var rawId = (requestData && requestData.id !== undefined && requestData.id !== null && String(requestData.id).trim() !== '')
-    ? requestData.id
-    : (item.id !== undefined && item.id !== null && String(item.id).trim() !== '' ? item.id : Date.now());
-  var finalId = String(rawId).trim();
 
-  var date = String(item.date || Utilities.formatDate(new Date(), 'Asia/Kuwait', 'yyyy-MM-dd')).trim();
-  var rawType = String(item.type || 'Expense').trim();
-  var category = String(item.category || 'عام').trim();
-  var employee = String(item.employee || '').trim();
-  var amount = parseFloat(item.amount);
-  if (isNaN(amount) || amount <= 0) {
-    return { success: false, created: false, error: 'مبلغ الحركة غير صالح (يجب أن يكون أكبر من الصفر)' };
-  }
+  var date = String(item.date || '').trim();
+  if (date) date = normalizeDateForMatch(date);
+  var rawType = String(item.type || '').trim();
   var description = String(item.description || '').trim();
-  var branch = String(item.branch || 'الفرع الرئيسي').trim();
+  var normalizedType = normalizeTransactionTypeCanonical(rawType, description);
+  var category = String(item.category || '').trim();
+  var employee = String(item.employee || item.sender || '').trim();
+  var branch = String(item.branch || '').trim();
+  var amount = parseFloat(String(item.amount === null || item.amount === undefined ? '' : item.amount).replace(/,/g, '').trim());
+  var relatedId = String(item.relatedId !== undefined && item.relatedId !== null ? item.relatedId : (item.ref || item.linkedAccrualId || '')).trim();
   var department = String(item.department || '').trim();
   var targetMonth = String(item.targetMonth || '').trim();
   var vendorName = String(item.vendorName || '').trim();
@@ -2066,6 +2192,19 @@ function performSafeTransactionAdd(ss, mainSheet, requestData) {
   var isSettlement = Boolean(item.isSettlement);
   var sender = String(item.sender || '').trim();
   var receiver = String(item.receiver || '').trim();
+
+  var validationError = validateCanonicalTransactionFields({
+    date: date,
+    employee: employee,
+    branch: branch,
+    category: category,
+    type: normalizedType,
+    amount: amount,
+    relatedId: relatedId
+  });
+  if (validationError) {
+    return { success: false, created: false, code: 'VALIDATION_ERROR', error: validationError };
+  }
 
   var ID_ALIASES = ['الرقم التعريفى', 'الرقم التعريفي', 'الرقم', 'id', 'معرف', 'txid', 'transactionid'];
   var DATE_ALIASES = ['التاريخ', 'date', 'تاريخ'];
@@ -2079,7 +2218,7 @@ function performSafeTransactionAdd(ss, mainSheet, requestData) {
   var BRANCH_ALIASES = ['الفرع', 'branch', 'فرع', 'القسم'];
   var DEPT_ALIASES = ['department', 'القسم الفرعي', 'قسم'];
   var TARGET_MONTH_ALIASES = ['targetMonth', 'شهر الاستحقاق', 'شهرالاستحقاق'];
-  var REF_ALIASES = ['ref', 'reference', 'المرجع'];
+  var REF_ALIASES = ['relatedId', 'ref', 'reference', 'المرجع'];
   var VENDOR_ALIASES = ['vendorName', 'اسم المورد', 'المورد'];
   var LINKED_ACCRUAL_ALIASES = ['linkedAccrualId', 'معرف الالتزام المرتبط'];
   var IS_SETTLEMENT_ALIASES = ['isSettlement', 'نوع التسوية'];
@@ -2098,34 +2237,17 @@ function performSafeTransactionAdd(ss, mainSheet, requestData) {
   var expCol = findHeaderCol(hMap, EXP_ALIASES);
   var hasAmtCol = (amtCol !== -1 || incCol !== -1 || expCol !== -1);
 
-  if (dateCol === -1 || empCol === -1 || !hasAmtCol) {
+  if (idCol === -1 || dateCol === -1 || empCol === -1 || !hasAmtCol) {
     return {
       success: false,
       created: false,
       code: 'HEADER_MISMATCH',
-      error: 'تعذر مطابقة رؤوس أعمدة شيت الحركات (date/employee/amount) — تم إلغاء الحفظ لمنع إفساد ترتيب الأعمدة.'
+      error: 'تعذر مطابقة رؤوس أعمدة شيت الحركات (id/date/employee/amount) — تم إلغاء الحفظ لمنع إفساد ترتيب الأعمدة.'
     };
   }
 
-  var lastRow = mainSheet.getLastRow();
   var lastCol = Math.max(12, mainSheet.getLastColumn());
-
-  // Idempotency guard: prevent duplicate rows on retries
-  if (idCol !== -1 && finalId && lastRow > 1) {
-    var existingIds = mainSheet.getRange(2, idCol, lastRow - 1, 1).getValues();
-    for (var r = 0; r < existingIds.length; r++) {
-      if (String(existingIds[r][0] === null || existingIds[r][0] === undefined ? '' : existingIds[r][0]).trim() === finalId) {
-        return {
-          success: true,
-          created: false,
-          duplicate: true,
-          id: finalId,
-          rowIndex: r + 2,
-          message: 'الحركة مسجلة مسبقاً بنفس المعرف (تم منع التكرار)'
-        };
-      }
-    }
-  }
+  var nextId = getNextSequentialTransactionId(mainSheet, idCol);
 
   function buildMappedRow(rowObj) {
     var arr = [];
@@ -2141,18 +2263,18 @@ function performSafeTransactionAdd(ss, mainSheet, requestData) {
     setCol(EMP_ALIASES, rowObj.employee);
     if (amtCol !== -1) setCol(AMT_ALIASES, rowObj.amount);
     if (incCol !== -1 || expCol !== -1) {
-      var isIn = (rowObj.type === 'Income' || rowObj.type === 'إيراد' || rowObj.type === 'Transfer-In');
+      var isIn = (rowObj.type === 'Income' || rowObj.type === 'Transfer-In');
       if (incCol !== -1) arr[incCol - 1] = isIn ? rowObj.amount : 0;
       if (expCol !== -1) arr[expCol - 1] = isIn ? 0 : rowObj.amount;
     }
     setCol(DESC_ALIASES, rowObj.description);
     setCol(BRANCH_ALIASES, rowObj.branch);
     if (department) setCol(DEPT_ALIASES, department);
-    if (rowObj.ref) setCol(REF_ALIASES, rowObj.ref);
+    if (rowObj.relatedId) setCol(REF_ALIASES, rowObj.relatedId);
     if (rowObj.targetMonth) {
       if (findHeaderCol(hMap, TARGET_MONTH_ALIASES) !== -1) {
         setCol(TARGET_MONTH_ALIASES, rowObj.targetMonth);
-      } else if (!rowObj.ref) {
+      } else if (!rowObj.relatedId) {
         setCol(REF_ALIASES, rowObj.targetMonth);
       }
     }
@@ -2165,58 +2287,62 @@ function performSafeTransactionAdd(ss, mainSheet, requestData) {
     return arr;
   }
 
-  var isTransferPair = (rawType === 'Transfer' && sender && receiver && sender !== receiver);
-  var appendedRows = [];
+  var isTransferPair = (normalizedType === 'Transfer-Out' && sender && receiver && sender !== receiver);
+  var createdRows = [];
 
   if (isTransferPair) {
-    var transferRef = 'TR-' + finalId;
+    var outId = nextId;
+    var inId = nextId + 1;
+    var transferRef = relatedId || ('TR-' + outId);
     var outDesc = description.indexOf('إلى:') === 0 ? description : ('إلى: ' + receiver + (description ? ' - ' + description : ' - تحويل'));
-    var inDesc = 'من: ' + sender + (description ? ' - ' + description.replace(/^إلى:[^-]+-?\s*/, '') : ' - تحويل');
-    mainSheet.appendRow(buildMappedRow({
-      id: finalId,
+    var inDesc = 'من: ' + sender + (description ? ' - ' + description.replace(/^إلى:[^-]+-?\\s*/, '') : ' - تحويل');
+    var outObj = {
+      id: outId,
       date: date,
-      type: 'Transfer',
-      category: 'Transfer',
+      type: 'Transfer-Out',
+      category: category || 'تحويل عهدة نقدية',
       employee: sender,
       amount: amount,
       description: outDesc,
       branch: branch,
-      ref: transferRef,
+      relatedId: transferRef,
       targetMonth: targetMonth
-    }));
-    appendedRows.push(mainSheet.getLastRow());
-    mainSheet.appendRow(buildMappedRow({
-      id: finalId + '_IN',
+    };
+    mainSheet.appendRow(buildMappedRow(outObj));
+    outObj.rowIndex = mainSheet.getLastRow();
+    createdRows.push(outObj);
+
+    var inObj = {
+      id: inId,
       date: date,
-      type: 'Transfer',
-      category: 'Transfer',
+      type: 'Transfer-In',
+      category: category || 'تحويل عهدة نقدية',
       employee: receiver,
       amount: amount,
       description: inDesc,
       branch: branch,
-      ref: transferRef,
+      relatedId: transferRef,
       targetMonth: targetMonth
-    }));
-    appendedRows.push(mainSheet.getLastRow());
+    };
+    mainSheet.appendRow(buildMappedRow(inObj));
+    inObj.rowIndex = mainSheet.getLastRow();
+    createdRows.push(inObj);
   } else {
-    if (!employee) {
-      return { success: false, created: false, error: 'اسم الموظف / الصندوق مطلوب' };
-    }
-    var storedType = (rawType === 'Income' || rawType === 'إيراد')
-      ? 'Income'
-      : (rawType === 'Transfer' ? 'Transfer' : 'Expense');
-    mainSheet.appendRow(buildMappedRow({
-      id: finalId,
+    var singleObj = {
+      id: nextId,
       date: date,
-      type: storedType,
+      type: normalizedType,
       category: category,
       employee: employee,
       amount: amount,
       description: description,
       branch: branch,
+      relatedId: relatedId,
       targetMonth: targetMonth
-    }));
-    appendedRows.push(mainSheet.getLastRow());
+    };
+    mainSheet.appendRow(buildMappedRow(singleObj));
+    singleObj.rowIndex = mainSheet.getLastRow();
+    createdRows.push(singleObj);
   }
 
   SpreadsheetApp.flush();
@@ -2226,7 +2352,7 @@ function performSafeTransactionAdd(ss, mainSheet, requestData) {
     logAction(
       logSheet,
       'ADD_TRANSACTION',
-      'إضافة صف ' + appendedRows.join(',') + ' | المعرف: ' + finalId + ' | المبلغ: ' + amount + ' | الموظف: ' + (employee || sender),
+      'إضافة صف ' + createdRows.map(function(x) { return x.rowIndex; }).join(',') + ' | المعرف التسلسلي: ' + createdRows[0].id + ' | المبلغ: ' + amount + ' | الموظف: ' + createdRows[0].employee,
       'نجاح'
     );
   } catch (logErr) {}
@@ -2234,9 +2360,9 @@ function performSafeTransactionAdd(ss, mainSheet, requestData) {
   return {
     success: true,
     created: true,
-    duplicate: false,
-    id: finalId,
-    rowIndex: appendedRows[0],
+    id: createdRows[0].id,
+    rowIndex: createdRows[0].rowIndex,
+    rows: createdRows,
     message: 'تم حفظ الحركة المالية بنجاح في شيت الحركات'
   };
 }

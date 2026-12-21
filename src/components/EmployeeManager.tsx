@@ -73,12 +73,12 @@ export default function EmployeeManager({ balances, onRefresh }: EmployeeManager
     const res = await gasService.addTransaction({
       date: getKuwaitTodayISO(),
       employee: closingModal.employeeName,
-      branch: '',
+      branch: 'عام',
       category,
       amount,
       type,
       description,
-      targetMonth: closingMonth
+      relatedId: closingMonth
     });
 
     if (res.success) {
