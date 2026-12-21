@@ -1,7 +1,8 @@
 import { toFils, toKWD, addMoney, subMoney, sumMoney, isMoneyEqual, normalizeEntityId } from '../src/utils/money';
 import { performReconciliation } from '../server/reconciliation';
 import { transactionSchema, orderSchema } from '../server/validation';
-import { normalizeMonthKey, extractTargetMonth, getEffectiveDueMonth, parseReportRow, isArabicSearchMatch, isAccrualType } from '../src/utils/format';
+import { normalizeMonthKey, extractTargetMonth, getEffectiveDueMonth, parseReportRow, isArabicSearchMatch, isAccrualType, normalizeExcelDate } from '../src/utils/format';
+import { isIgnoredSheetName, parseBalancesPayload, reconcileBalancesWithLedger } from '../src/services/gasService';
 
 console.log('----------------------------------------------------');
 console.log('🧪 RUNNING FINANCIAL & RECONCILIATION TEST SUITE');
@@ -501,6 +502,64 @@ periodRowsTest.forEach(t => {
 const stmtPeriodFinalBalance = toKWD(stmtRunningFils);
 assert(stmtPeriodFinalBalance === peterLiveBalance, 'Date-filtered statement ending today strictly equals Live Balance (330.000 === 330.000)');
 assert(Math.abs(stmtPeriodFinalBalance - peterLiveBalance) === 0, 'Reconciliation discrepancy is exactly 0.000 KWD');
+
+// Regression: 1-record employees response + multi-employee transactions dataset
+console.log('\n[12] Testing Single-Record & Inconsistent Employees Source Reconciliation...');
+const singleRecordEmployees = [['محمد راضي', -30]];
+const multiEmployeeLedgerRows = [
+  { id: 1, date: '2026-12-16T21:00:00.000Z', employee: 'بيتر', branch: 'دار السلام', category: 'عهدة', type: 'وارد', amount: 1679.43 },
+  { id: 2303, date: '2026-12-16T21:00:00.000Z', employee: 'بيتر ', branch: 'دار السلام', category: 'نثريات', description: 'ع الصباحية ش11 و12', type: 'منصرف', amount: 245 },
+  { id: 2304, date: '2026-12-17', employee: 'عمرو', branch: 'الرئيسي', category: 'عهدة', type: 'وارد', amount: 500.125 },
+  { id: 2305, date: '2026-12-17', employee: 'محمد راضي', branch: 'الرئيسي', category: 'نثريات', type: 'منصرف', amount: 30 },
+  { id: 2306, date: '2026-12-17', employee: 'Employees', branch: 'الرئيسي', category: 'عام', type: 'وارد', amount: 999 }
+];
+
+const singleRecReconciled = reconcileBalancesWithLedger(singleRecordEmployees, multiEmployeeLedgerRows);
+assert(singleRecReconciled.derivedFromLedger === true, '1-record employees response triggers full ledger derivation');
+assert(singleRecReconciled.reason === 'single_record_direct', 'Reason flagged as single_record_direct');
+assert(singleRecReconciled.ledgerRowCount === multiEmployeeLedgerRows.length, 'ledgerRowCount reflects actual transaction rows used');
+const recMap = new Map(singleRecReconciled.balances.map(b => [b.name, b.balance]));
+assert(recMap.has('بيتر'), 'Derived employees include بيتر');
+assert(recMap.get('بيتر') === 1434.43, `Derived balance for بيتر is exactly 1434.430 KWD (got ${recMap.get('بيتر')})`);
+assert(recMap.get('عمرو') === 500.125, `Derived balance for عمرو is exactly 500.125 KWD (got ${recMap.get('عمرو')})`);
+assert(recMap.get('محمد راضي') === -30, `Derived balance for محمد راضي is exactly -30.000 KWD (got ${recMap.get('محمد راضي')})`);
+assert(!recMap.has('Employees'), 'System sheet name Employees is excluded');
+
+// Also ensure ignored-only response falls back to ledger
+const ignoredOnlyReconciled = reconcileBalancesWithLedger([['Employees', 0]], multiEmployeeLedgerRows);
+assert(ignoredOnlyReconciled.derivedFromLedger === true && ignoredOnlyReconciled.reason === 'empty_or_ignored_direct', 'Ignored-only response triggers full ledger derivation');
+assert(ignoredOnlyReconciled.balances.some(b => b.name === 'بيتر' && b.balance === 1434.43), 'Ignored-only fallback derives بيتر balance 1434.430 KWD');
+
+// Also ensure inconsistent multi-record direct response falls back to ledger
+const staleMultiDirect = [
+  { name: 'محمد راضي', balance: -30 },
+  { name: 'بيتر', balance: 100 } // stale/mismatched vs 1434.430 in ledger
+];
+const inconsistentReconciled = reconcileBalancesWithLedger(staleMultiDirect, multiEmployeeLedgerRows);
+assert(inconsistentReconciled.derivedFromLedger === true && inconsistentReconciled.reason === 'inconsistent_with_ledger', 'Inconsistent multi-record response derives from ledger');
+assert(inconsistentReconciled.balances.find(b => b.name === 'بيتر')?.balance === 1434.43, 'Stale بيتر balance corrected to 1434.430 KWD from ledger');
+
+// Verify consistent multi-record direct response is accepted directly
+const consistentMultiDirect = [
+  { name: 'بيتر', balance: 1434.43 },
+  { name: 'عمرو', balance: 500.125 },
+  { name: 'محمد راضي', balance: -30 }
+];
+const consistentReconciled = reconcileBalancesWithLedger(consistentMultiDirect, multiEmployeeLedgerRows);
+assert(consistentReconciled.derivedFromLedger === false && consistentReconciled.reason === 'direct_consistent', 'Consistent direct response is preserved');
+
+// Verify ignored names & payload parsing
+assert(isIgnoredSheetName('Employees') === true, 'Employees sheet name is ignored');
+assert(isIgnoredSheetName('بيتر') === false, 'بيتر is not ignored');
+assert(parseBalancesPayload([['Employees', 0]]).length === 0, 'parseBalancesPayload strips Employees');
+
+// Verify Kuwait date normalization for entry ع الصباحية ش11 و12 (no UTC off-by-one shift)
+const parsedEntry2303 = parseReportRow(multiEmployeeLedgerRows[1]);
+assert(parsedEntry2303.date === '2026-12-17', `Entry 2303 UTC midnight-Kuwait timestamp resolves to 2026-12-17 (got ${parsedEntry2303.date})`);
+assert(normalizeExcelDate('2026-12-17') === '2026-12-17', 'Plain date 2026-12-17 stays 2026-12-17');
+assert(normalizeExcelDate('2026-12-16T21:00:00Z') === '2026-12-17', '2026-12-16T21:00:00Z resolves to 2026-12-17 in Asia/Kuwait');
+assert(normalizeExcelDate('2026-12-17T00:00:00+03:00') === '2026-12-17', '2026-12-17T00:00:00+03:00 stays 2026-12-17');
+assert(normalizeExcelDate(46373) === '2026-12-17', 'Excel serial 46373 resolves to 2026-12-17');
 
 console.log('----------------------------------------------------');
 console.log(`🎯 COMPLETED: ${passedTests}/${totalTests} TESTS PASSED`);

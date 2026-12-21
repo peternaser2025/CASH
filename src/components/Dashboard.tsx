@@ -14,12 +14,14 @@ interface DashboardProps {
   loading: boolean;
   loadError?: string | null;
   sourceLabel?: string | null;
+  ledgerRowCount?: number;
+  derivedFromLedger?: boolean;
   onRefresh: () => void;
   onFeedCustody?: (employeeName: string) => void;
   onViewReport?: (employeeName: string) => void;
 }
 
-export default function Dashboard({ balances, loading, loadError = null, sourceLabel = null, onRefresh, onFeedCustody, onViewReport }: DashboardProps) {
+export default function Dashboard({ balances, loading, loadError = null, sourceLabel = null, ledgerRowCount = 0, derivedFromLedger = false, onRefresh, onFeedCustody, onViewReport }: DashboardProps) {
   const [searchFilter, setSearchFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'positive' | 'negative'>('all');
   const [lastUpdatedLabel, setLastUpdatedLabel] = useState<string>(() => formatKuwaitDateTime());
@@ -121,7 +123,9 @@ export default function Dashboard({ balances, loading, loadError = null, sourceL
                 : loadError && balances.length === 0
                 ? 'تعذر التحميل من المصدر'
                 : balances.length > 0
-                ? `${sourceLabel || 'المصدر المالي'} (${balances.length} سجل • v${dataVersion})`
+                ? derivedFromLedger && ledgerRowCount > 0
+                  ? `${sourceLabel || 'المصدر المالي'} (${ledgerRowCount.toLocaleString('en-US')} حركة • ${balances.length} عهدة • v${dataVersion})`
+                  : `${sourceLabel || 'المصدر المالي'} (${balances.length} سجل • v${dataVersion})`
                 : 'لا توجد سجلات محملة'}
             </span>
           </div>

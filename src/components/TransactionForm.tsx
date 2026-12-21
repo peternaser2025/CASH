@@ -194,11 +194,23 @@ export default function TransactionForm({
   const [settingsEmployeesList, setSettingsEmployeesList] = useState<string[]>([]);
 
   const activeEmployeesList = useMemo(() => {
-    const combined = [...employees, ...settingsEmployeesList].filter(
-      (n) => Boolean(n && String(n).trim()) && !isIgnoredSheetName(n)
-    );
-    return dedupeStringList(combined);
-  }, [employees, settingsEmployeesList]);
+    const byNorm = new Map<string, string>();
+    const pushName = (raw: unknown) => {
+      const cleaned = String(raw ?? '').trim();
+      if (!cleaned || isIgnoredSheetName(cleaned)) return;
+      const key = normalizeEntityName(cleaned);
+      if (key && !byNorm.has(key)) {
+        byNorm.set(key, cleaned);
+      }
+    };
+    employees.forEach(pushName);
+    settingsEmployeesList.forEach(pushName);
+    cachedLedgerRows.forEach(rawRow => {
+      const parsed = parseReportRow(rawRow);
+      pushName(parsed.employee);
+    });
+    return dedupeStringList(Array.from(byNorm.values()));
+  }, [employees, settingsEmployeesList, cachedLedgerRows]);
 
   const editableEmployeesList = useMemo(() => {
     const base = [...activeEmployeesList];

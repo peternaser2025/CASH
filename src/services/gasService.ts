@@ -2,7 +2,7 @@ import { ReportFilter, EmployeeBalance, ReportData } from '../types';
 import { apiService } from './apiService';
 import { calculateRowCashFlow, parseReportRow } from '../utils/format';
 import { normalizeEntityName } from '../utils/statementMath';
-import { toKWD } from '../utils/money';
+import { toFils, toKWD } from '../utils/money';
 
 const IGNORED_SHEET_NAMES = new Set([
   'balances', 'settings', 'setuplog', 'sheet1', 'sheet2', 'sheet3', 'sheet4', 'sheet5',
@@ -110,6 +110,120 @@ export function deriveBalancesFromReportRows(rows: unknown[]): EmployeeBalance[]
   }));
 }
 
+export interface ReconciledBalancesResult {
+  balances: EmployeeBalance[];
+  derivedFromLedger: boolean;
+  ledgerRowCount: number;
+  reason: 'direct_consistent' | 'empty_or_ignored_direct' | 'single_record_direct' | 'inconsistent_with_ledger' | 'no_ledger_rows';
+}
+
+const FULL_LEDGER_FILTER: ReportFilter = {
+  startDate: '2000-01-01',
+  endDate: '2099-12-31'
+};
+
+/**
+ * Reconciles direct balances from the GAS balances endpoint (or cache/server)
+ * against the full transactions ledger. Whenever the direct source is empty,
+ * returns <= 1 record, or is inconsistent with the transactions ledger
+ * (missing custodians or balance mismatch > 1 fils), derives authoritative
+ * employees and balances from the full transactions dataset.
+ */
+export function reconcileBalancesWithLedger(
+  directBalances: unknown,
+  reportRows: unknown[]
+): ReconciledBalancesResult {
+  const cleanDirect = parseBalancesPayload(directBalances);
+  const safeRows = Array.isArray(reportRows) ? reportRows : [];
+
+  if (safeRows.length === 0) {
+    return {
+      balances: cleanDirect,
+      derivedFromLedger: false,
+      ledgerRowCount: 0,
+      reason: 'no_ledger_rows'
+    };
+  }
+
+  const ledgerBalances = deriveBalancesFromReportRows(safeRows);
+  if (ledgerBalances.length === 0) {
+    return {
+      balances: cleanDirect,
+      derivedFromLedger: false,
+      ledgerRowCount: safeRows.length,
+      reason: 'no_ledger_rows'
+    };
+  }
+
+  if (cleanDirect.length === 0) {
+    return {
+      balances: ledgerBalances,
+      derivedFromLedger: true,
+      ledgerRowCount: safeRows.length,
+      reason: 'empty_or_ignored_direct'
+    };
+  }
+
+  if (cleanDirect.length <= 1) {
+    return {
+      balances: ledgerBalances,
+      derivedFromLedger: true,
+      ledgerRowCount: safeRows.length,
+      reason: 'single_record_direct'
+    };
+  }
+
+  const directByKey = new Map<string, number>();
+  for (const item of cleanDirect) {
+    const key = normalizeEntityName(item.name);
+    if (key) directByKey.set(key, toFils(item.balance));
+  }
+
+  const ledgerByKey = new Map<string, number>();
+  for (const item of ledgerBalances) {
+    const key = normalizeEntityName(item.name);
+    if (key) ledgerByKey.set(key, toFils(item.balance));
+  }
+
+  let isInconsistent = false;
+  for (const [key, ledgerFils] of ledgerByKey.entries()) {
+    if (!directByKey.has(key)) {
+      isInconsistent = true;
+      break;
+    }
+    const directFils = directByKey.get(key)!;
+    if (Math.abs(directFils - ledgerFils) > 1) {
+      isInconsistent = true;
+      break;
+    }
+  }
+
+  if (!isInconsistent) {
+    for (const [key, directFils] of directByKey.entries()) {
+      if (!ledgerByKey.has(key) && Math.abs(directFils) > 1) {
+        isInconsistent = true;
+        break;
+      }
+    }
+  }
+
+  if (isInconsistent) {
+    return {
+      balances: ledgerBalances,
+      derivedFromLedger: true,
+      ledgerRowCount: safeRows.length,
+      reason: 'inconsistent_with_ledger'
+    };
+  }
+
+  return {
+    balances: cleanDirect,
+    derivedFromLedger: false,
+    ledgerRowCount: safeRows.length,
+    reason: 'direct_consistent'
+  };
+}
+
 const DEFAULT_GAS_URL = 'https://script.google.com/macros/s/AKfycbwFEmOuT2zpaXd3eltQLf0GOkllzHjMUQCcYxxiyYpvA0VtCY5L9nZVPm3grJ3x9852iQ/exec';
 
 export type GasHealthReasonCode =
@@ -161,14 +275,20 @@ export function getEffectiveGasUrl(): string {
     const saved = localStorage.getItem('kwd_gas_webapp_url');
     if (saved && saved.trim().startsWith('http')) return saved.trim();
   } catch {}
-  return (import.meta as any).env.VITE_GAS_URL || DEFAULT_GAS_URL;
+  return (import.meta as any)?.env?.VITE_GAS_URL || DEFAULT_GAS_URL;
 }
 
 let GAS_URL = getEffectiveGasUrl();
 
 // Smart Cache Store
 const reportCache: Map<string, { data: ReportData; timestamp: number }> = new Map();
-let balancesCache: { data: EmployeeBalance[]; timestamp: number } | null = null;
+let balancesCache: {
+  data: EmployeeBalance[];
+  timestamp: number;
+  derivedFromLedger?: boolean;
+  ledgerRowCount?: number;
+  source?: 'google_sheets' | 'express_server' | 'cache' | 'error';
+} | null = null;
 const CACHE_TTL_MS = 30000; // 30 seconds fresh cache
 
 // Deduplication registry for concurrent identical READ requests ONLY
@@ -178,10 +298,14 @@ let lastBalancesMeta: {
   source: 'google_sheets' | 'express_server' | 'cache' | 'error';
   error: string | null;
   lastReadAt: string | null;
+  derivedFromLedger?: boolean;
+  ledgerRowCount?: number;
 } = {
   source: 'cache',
   error: null,
-  lastReadAt: null
+  lastReadAt: null,
+  derivedFromLedger: false,
+  ledgerRowCount: 0
 };
 
 let lastReportMeta: {
@@ -709,18 +833,25 @@ export const gasService = {
     const activeUrl = this.getGasUrl();
     if (!activeUrl || activeUrl.includes('...')) {
       const serverBalances = await apiService.getBalances();
-      if (Array.isArray(serverBalances)) {
+      const report = await this.getReport(FULL_LEDGER_FILTER, forceRefresh).catch(() => null);
+      const reportRows = report && Array.isArray(report.rows) ? report.rows : [];
+      if (Array.isArray(serverBalances) || reportRows.length > 0) {
+        const reconciled = reconcileBalancesWithLedger(serverBalances || [], reportRows);
         lastBalancesMeta = {
           source: 'express_server',
           error: null,
-          lastReadAt: new Date().toISOString()
+          lastReadAt: new Date().toISOString(),
+          derivedFromLedger: reconciled.derivedFromLedger,
+          ledgerRowCount: reconciled.ledgerRowCount
         };
-        return serverBalances;
+        return reconciled.balances;
       }
       lastBalancesMeta = {
         source: 'error',
         error: 'رابط Google Apps Script غير مهيأ وتعذر جلب الأرصدة من الخادم.',
-        lastReadAt: null
+        lastReadAt: null,
+        derivedFromLedger: false,
+        ledgerRowCount: 0
       };
       throw new Error(lastBalancesMeta.error);
     }
@@ -728,9 +859,11 @@ export const gasService = {
     const now = Date.now();
     if (!forceRefresh && balancesCache && now - balancesCache.timestamp < CACHE_TTL_MS) {
       lastBalancesMeta = {
-        source: 'cache',
+        source: balancesCache.source || 'cache',
         error: null,
-        lastReadAt: new Date(balancesCache.timestamp).toISOString()
+        lastReadAt: new Date(balancesCache.timestamp).toISOString(),
+        derivedFromLedger: Boolean(balancesCache.derivedFromLedger),
+        ledgerRowCount: balancesCache.ledgerRowCount || 0
       };
       return balancesCache.data;
     }
@@ -758,36 +891,63 @@ export const gasService = {
           throw new Error(data.error || 'فشل جلب أرصدة العهد من Google Sheets');
         }
 
-        let parsedBalances = parseBalancesPayload(data);
+        const directBalances = parseBalancesPayload(data);
 
-        // If GAS returned only ignored/system sheets (e.g. "Employees") or a health payload,
-        // derive real employee custodies and live balances from the full transaction ledger.
-        if (parsedBalances.length === 0) {
-          const report = await this.getReport({}, forceRefresh);
-          if (report && Array.isArray(report.rows) && report.rows.length > 0) {
-            parsedBalances = deriveBalancesFromReportRows(report.rows);
+        // Always cross-check against the full transactions ledger (shared cache key with
+        // fetchCanonicalLedger) so a 0-row, 1-row, or stale/inconsistent balances sheet
+        // can never hide real custodians (e.g. 2,319 transactions vs 1 direct row).
+        let reportRows: unknown[] = [];
+        try {
+          const report = await this.getReport(FULL_LEDGER_FILTER, forceRefresh);
+          if (report && Array.isArray(report.rows)) {
+            reportRows = report.rows;
           }
+        } catch (reportErr) {
+          console.warn('Could not load full ledger rows for balance reconciliation:', reportErr);
+        }
+
+        let reconciled = reconcileBalancesWithLedger(directBalances, reportRows);
+        let parsedBalances = reconciled.balances;
+        let resolvedSource: 'google_sheets' | 'express_server' | 'cache' = 'google_sheets';
+
+        if (reconciled.derivedFromLedger) {
+          const rSource = lastReportMeta.source;
+          if (rSource === 'express_server') resolvedSource = 'express_server';
+          else if (rSource === 'cache') resolvedSource = 'cache';
+          else resolvedSource = 'google_sheets';
         }
 
         if (parsedBalances.length === 0) {
           const serverBalances = await apiService.getBalances();
           if (Array.isArray(serverBalances)) {
-            const cleanServer = parseBalancesPayload(serverBalances);
-            if (cleanServer.length > 0) {
-              parsedBalances = cleanServer;
+            const serverReconciled = reconcileBalancesWithLedger(serverBalances, reportRows);
+            if (serverReconciled.balances.length > 0) {
+              parsedBalances = serverReconciled.balances;
+              reconciled = serverReconciled;
+              resolvedSource = serverReconciled.derivedFromLedger ? resolvedSource : 'express_server';
             }
           }
         }
 
-        balancesCache = { data: parsedBalances, timestamp: Date.now() };
+        const readTs = Date.now();
+        balancesCache = {
+          data: parsedBalances,
+          timestamp: readTs,
+          derivedFromLedger: reconciled.derivedFromLedger,
+          ledgerRowCount: reconciled.ledgerRowCount,
+          source: resolvedSource
+        };
         lastBalancesMeta = {
-          source: 'google_sheets',
+          source: resolvedSource,
           error: null,
-          lastReadAt: new Date().toISOString()
+          lastReadAt: new Date(readTs).toISOString(),
+          derivedFromLedger: reconciled.derivedFromLedger,
+          ledgerRowCount: reconciled.ledgerRowCount
         };
 
-        // Background sync with server backend ONLY when real non-ignored employees exist
-        if (parsedBalances.length > 0) {
+        // Background sync with server backend ONLY when we have consistent multi-custodian
+        // balances (or ledger-derived balances), never overwriting with a suspect 1-row response.
+        if (parsedBalances.length > 1 || (parsedBalances.length === 1 && reconciled.derivedFromLedger)) {
           try {
             apiService.syncAll({ employees: parsedBalances }).catch(() => {});
           } catch {}
@@ -800,34 +960,54 @@ export const gasService = {
           : (error?.message || 'تعذر جلب أرصدة العهد من Google Sheets.');
         console.error('Error fetching balances from GAS:', error);
 
-        const serverBalances = await apiService.getBalances();
-        if (Array.isArray(serverBalances) && serverBalances.length > 0) {
-          const cleanServer = parseBalancesPayload(serverBalances);
-          if (cleanServer.length > 0) {
-            lastBalancesMeta = {
-              source: 'express_server',
-              error: errMsg,
-              lastReadAt: new Date().toISOString()
-            };
-            return cleanServer;
+        let fallbackReportRows: unknown[] = [];
+        try {
+          const report = await this.getReport(FULL_LEDGER_FILTER, false);
+          if (report && Array.isArray(report.rows)) {
+            fallbackReportRows = report.rows;
           }
+        } catch {}
+
+        const serverBalances = await apiService.getBalances();
+        const serverReconciled = reconcileBalancesWithLedger(
+          Array.isArray(serverBalances) ? serverBalances : [],
+          fallbackReportRows
+        );
+        if (serverReconciled.balances.length > 0) {
+          const rSource = lastReportMeta.source;
+          const resolvedSource: 'google_sheets' | 'express_server' | 'cache' =
+            serverReconciled.derivedFromLedger && rSource === 'google_sheets'
+              ? 'google_sheets'
+              : 'express_server';
+          lastBalancesMeta = {
+            source: resolvedSource,
+            error: serverReconciled.derivedFromLedger ? null : errMsg,
+            lastReadAt: new Date().toISOString(),
+            derivedFromLedger: serverReconciled.derivedFromLedger,
+            ledgerRowCount: serverReconciled.ledgerRowCount
+          };
+          return serverReconciled.balances;
         }
         if (balancesCache) {
-          const cleanCache = parseBalancesPayload(balancesCache.data);
-          if (cleanCache.length > 0) {
+          const cacheReconciled = reconcileBalancesWithLedger(balancesCache.data, fallbackReportRows);
+          if (cacheReconciled.balances.length > 0) {
             lastBalancesMeta = {
               source: 'cache',
               error: errMsg,
-              lastReadAt: new Date(balancesCache.timestamp).toISOString()
+              lastReadAt: new Date(balancesCache.timestamp).toISOString(),
+              derivedFromLedger: cacheReconciled.derivedFromLedger,
+              ledgerRowCount: cacheReconciled.ledgerRowCount
             };
-            return cleanCache;
+            return cacheReconciled.balances;
           }
         }
 
         lastBalancesMeta = {
           source: 'error',
           error: errMsg,
-          lastReadAt: null
+          lastReadAt: null,
+          derivedFromLedger: false,
+          ledgerRowCount: 0
         };
         throw new Error(errMsg);
       }

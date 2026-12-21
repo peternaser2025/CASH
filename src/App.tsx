@@ -62,6 +62,8 @@ export default function App() {
   const [hasLoadedBalances, setHasLoadedBalances] = useState(false);
   const [dataLoadError, setDataLoadError] = useState<string | null>(null);
   const [balancesSourceLabel, setBalancesSourceLabel] = useState<string | null>(null);
+  const [balancesLedgerRowCount, setBalancesLedgerRowCount] = useState<number>(0);
+  const [balancesDerivedFromLedger, setBalancesDerivedFromLedger] = useState<boolean>(false);
   const [prefilledEmployee, setPrefilledEmployee] = useState<string | undefined>(undefined);
 
   // Custody Alert Threshold & Counter
@@ -137,6 +139,8 @@ export default function App() {
       const canonical = await fetchCanonicalBalances(forceRefresh);
       setBalances(canonical.balances);
       setBalancesSourceLabel(canonical.meta.sourceLabelAr);
+      setBalancesLedgerRowCount(Number(canonical.meta.ledgerRowCount || 0));
+      setBalancesDerivedFromLedger(Boolean(canonical.meta.derivedFromLedger));
       if (canonical.meta.error) {
         setDataLoadError(canonical.meta.error);
       }
@@ -220,6 +224,8 @@ export default function App() {
     setBalances([]);
     setHasLoadedBalances(false);
     setDataLoadError(null);
+    setBalancesLedgerRowCount(0);
+    setBalancesDerivedFromLedger(false);
     signOut(auth).then(() => {
       setUser(null);
       setUserRole(null);
@@ -417,6 +423,8 @@ export default function App() {
                   loading={loadingData || (!hasLoadedBalances && !dataLoadError)} 
                   loadError={dataLoadError}
                   sourceLabel={balancesSourceLabel}
+                  ledgerRowCount={balancesLedgerRowCount}
+                  derivedFromLedger={balancesDerivedFromLedger}
                   onRefresh={() => fetchData(true)}
                   onFeedCustody={(emp) => {
                     setPrefilledEmployee(emp);

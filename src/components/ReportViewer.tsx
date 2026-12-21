@@ -113,10 +113,6 @@ export default function ReportViewer({
     setCurrentBalances(balances);
   }, [balances]);
 
-  const uniqueEmployees = useMemo(
-    () => dedupeStringList(employees.filter(e => !isIgnoredSheetName(e))),
-    [employees]
-  );
   const uniqueBranches = useMemo(() => dedupeStringList(branches), [branches]);
   const uniqueCategories = useMemo(() => dedupeStringList(categories), [categories]);
 
@@ -495,6 +491,24 @@ export default function ReportViewer({
       };
     });
   }, [report]);
+
+  // Always derive the complete custodian dropdown list from props, live balances,
+  // and the loaded transactions dataset so no custodian (e.g. بيتر) can ever be hidden.
+  const uniqueEmployees = useMemo(() => {
+    const byNorm = new Map<string, string>();
+    const pushName = (raw: unknown) => {
+      const cleaned = String(raw ?? '').trim();
+      if (!cleaned || isIgnoredSheetName(cleaned)) return;
+      const key = normalizeEntityName(cleaned);
+      if (key && !byNorm.has(key)) {
+        byNorm.set(key, cleaned);
+      }
+    };
+    employees.forEach(pushName);
+    currentBalances.forEach(b => pushName(b.name));
+    rawRows.forEach(r => pushName(r.employee));
+    return dedupeStringList(Array.from(byNorm.values()));
+  }, [employees, currentBalances, rawRows]);
 
   // Available unique due months across all raw rows for filter selector
   const availableTargetMonths = useMemo(() => {

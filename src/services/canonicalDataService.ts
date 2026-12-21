@@ -15,6 +15,8 @@ export interface CanonicalDataMeta {
   asOfIso: string;
   version: number;
   error: string | null;
+  derivedFromLedger?: boolean;
+  ledgerRowCount?: number;
 }
 
 export interface CanonicalLedgerResult {
@@ -189,17 +191,21 @@ export async function fetchCanonicalBalances(forceRefresh: boolean = false): Pro
 
     if (Array.isArray(balances)) {
       const split = splitCustodiesAndSuspense(balances);
+      const ledgerRowCount = Number(bMeta.ledgerRowCount || 0);
+      const derivedFromLedger = Boolean(bMeta.derivedFromLedger && ledgerRowCount > 0);
       return {
         balances,
         ...split,
         meta: {
           source: resolvedSource,
           sourceLabelAr: getSourceLabelAr(resolvedSource),
-          rowCount: balances.length,
+          rowCount: derivedFromLedger ? ledgerRowCount : balances.length,
           asOf,
           asOfIso,
           version: currentVersion,
-          error: bMeta.error
+          error: bMeta.error,
+          derivedFromLedger,
+          ledgerRowCount
         }
       };
     }
