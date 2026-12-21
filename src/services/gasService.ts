@@ -1,7 +1,114 @@
 import { ReportFilter, EmployeeBalance, ReportData } from '../types';
 import { apiService } from './apiService';
-import { calculateRowCashFlow } from '../utils/format';
-import { toFils, toKWD } from '../utils/money';
+import { calculateRowCashFlow, parseReportRow } from '../utils/format';
+import { normalizeEntityName } from '../utils/statementMath';
+import { toKWD } from '../utils/money';
+
+const IGNORED_SHEET_NAMES = new Set([
+  'balances', 'settings', 'setuplog', 'sheet1', 'sheet2', 'sheet3', 'sheet4', 'sheet5',
+  'الرئيسيه', 'الرئيسية', 'عمليات', 'العمليات', 'employee', 'employees',
+  'الموظفون', 'الموظفين', 'العهد', 'البيانات', 'transactions', 'الحركات',
+  'dashboard', 'users', 'المستخدمين', 'المستخدمون',
+  'profitloss_reports', 'profitloss', 'pnl', 'الارباح_والخسائر', 'الأرباح_والخسائر',
+  'orders', 'الطلبيات', 'budgets', 'الموازنات',
+  'audit', 'log', 'logs', 'categories', 'branches', 'vendors',
+  'config', 'master', 'summary', 'reports', 'report',
+  'name', 'الاسم', 'اسم الموظف', 'الموظف', 'العهده', 'العهدة', 'الصندوق',
+  'الموظف / الصندوق', 'الموظف/الصندوق'
+]);
+
+const IGNORED_SHEET_PREFIXES = ['أرشيف_', 'ارشيف_', 'archive_', 'backup_', 'نسخة_', 'نسخه_'];
+
+export function isIgnoredSheetName(rawName: unknown): boolean {
+  const cleaned = String(rawName ?? '').trim();
+  if (!cleaned) return true;
+  if (/^\d+$/.test(cleaned)) return true;
+  const lower = cleaned.toLowerCase();
+  if (IGNORED_SHEET_PREFIXES.some(prefix => lower.startsWith(prefix))) return true;
+  if (IGNORED_SHEET_NAMES.has(lower)) return true;
+  const norm = normalizeEntityName(cleaned);
+  if (!norm || IGNORED_SHEET_NAMES.has(norm)) return true;
+  return false;
+}
+
+export function parseBalancesPayload(data: unknown): EmployeeBalance[] {
+  let rawEntries: unknown[] = [];
+
+  if (Array.isArray(data)) {
+    rawEntries = data;
+  } else if (data && typeof data === 'object') {
+    const obj = data as Record<string, unknown>;
+    // Ignore read-only health/ping payloads so caller derives real custodies from ledger
+    if (obj.ok === true && Array.isArray(obj.sheets)) {
+      return [];
+    }
+    if (Array.isArray(obj.balances)) {
+      rawEntries = obj.balances;
+    } else if (Array.isArray(obj.employees)) {
+      rawEntries = obj.employees;
+    } else if (Array.isArray(obj.data)) {
+      rawEntries = obj.data;
+    }
+  }
+
+  const map = new Map<string, EmployeeBalance>();
+  for (const entry of rawEntries) {
+    let rawName: unknown = '';
+    let rawBal: unknown = 0;
+
+    if (Array.isArray(entry)) {
+      rawName = entry[0];
+      rawBal = entry[1];
+    } else if (entry && typeof entry === 'object') {
+      const obj = entry as Record<string, unknown>;
+      rawName = obj.name ?? obj.employee ?? obj.custody ?? obj['الاسم'] ?? obj['الموظف'];
+      rawBal = obj.balance ?? obj.amount ?? obj['الرصيد'] ?? 0;
+    } else {
+      continue;
+    }
+
+    const name = String(rawName ?? '').trim();
+    if (!name || isIgnoredSheetName(name)) continue;
+
+    const numBal = typeof rawBal === 'number'
+      ? rawBal
+      : parseFloat(String(rawBal ?? '').replace(/[,٬\s]/g, ''));
+    const balance = Number.isFinite(numBal) ? numBal : 0;
+
+    const key = normalizeEntityName(name);
+    if (!map.has(key)) {
+      map.set(key, { name, balance });
+    }
+  }
+
+  return Array.from(map.values());
+}
+
+export function deriveBalancesFromReportRows(rows: unknown[]): EmployeeBalance[] {
+  const map = new Map<string, { name: string; fils: number }>();
+
+  for (const row of rows) {
+    const parsed = parseReportRow(row);
+    const emp = String(parsed.employee || '').trim();
+    if (!emp || isIgnoredSheetName(emp)) continue;
+
+    const key = normalizeEntityName(emp);
+    if (!key) continue;
+
+    const flow = calculateRowCashFlow(parsed);
+    const existing = map.get(key);
+    if (existing) {
+      existing.fils += flow.netCashFils;
+    } else {
+      map.set(key, { name: emp, fils: flow.netCashFils });
+    }
+  }
+
+  return Array.from(map.values()).map(({ name, fils }) => ({
+    name,
+    balance: toKWD(fils)
+  }));
+}
 
 const DEFAULT_GAS_URL = 'https://script.google.com/macros/s/AKfycbwFEmOuT2zpaXd3eltQLf0GOkllzHjMUQCcYxxiyYpvA0VtCY5L9nZVPm3grJ3x9852iQ/exec';
 
@@ -651,36 +758,26 @@ export const gasService = {
           throw new Error(data.error || 'فشل جلب أرصدة العهد من Google Sheets');
         }
 
-        const ignoreSheets = ['Balances', 'Settings', 'Sheet1', 'الرئيسية', 'عمليات', 'employee', 'البيانات', 'Dashboard', 'Sheet2', 'Sheet3', 'Users'];
-        const balancesMap = new Map<string, number>();
+        let parsedBalances = parseBalancesPayload(data);
 
-        if (Array.isArray(data) && data.length > 0) {
-          data
-            .filter(([name]: [string, any]) => name && !ignoreSheets.includes(name))
-            .forEach(([name, balance]: [string, number]) => {
-              balancesMap.set(String(name).trim(), parseFloat(String(balance)) || 0);
-            });
-        }
-
-        // If balancesMap is empty, derive from report transactions
-        if (balancesMap.size === 0) {
+        // If GAS returned only ignored/system sheets (e.g. "Employees") or a health payload,
+        // derive real employee custodies and live balances from the full transaction ledger.
+        if (parsedBalances.length === 0) {
           const report = await this.getReport({}, forceRefresh);
           if (report && Array.isArray(report.rows) && report.rows.length > 0) {
-            report.rows.forEach((row: any) => {
-              const emp = String(row.employee || row[9] || row[1] || '').trim();
-              if (emp && !ignoreSheets.includes(emp)) {
-                const flow = calculateRowCashFlow(row);
-                const currentFils = toFils(balancesMap.get(emp) || 0);
-                balancesMap.set(emp, toKWD(currentFils + flow.netCashFils));
-              }
-            });
+            parsedBalances = deriveBalancesFromReportRows(report.rows);
           }
         }
 
-        const parsedBalances: EmployeeBalance[] = Array.from(balancesMap.entries()).map(([name, balance]) => ({
-          name,
-          balance
-        }));
+        if (parsedBalances.length === 0) {
+          const serverBalances = await apiService.getBalances();
+          if (Array.isArray(serverBalances)) {
+            const cleanServer = parseBalancesPayload(serverBalances);
+            if (cleanServer.length > 0) {
+              parsedBalances = cleanServer;
+            }
+          }
+        }
 
         balancesCache = { data: parsedBalances, timestamp: Date.now() };
         lastBalancesMeta = {
@@ -689,10 +786,12 @@ export const gasService = {
           lastReadAt: new Date().toISOString()
         };
 
-        // Background sync with server backend
-        try {
-          apiService.syncAll({ employees: parsedBalances }).catch(() => {});
-        } catch {}
+        // Background sync with server backend ONLY when real non-ignored employees exist
+        if (parsedBalances.length > 0) {
+          try {
+            apiService.syncAll({ employees: parsedBalances }).catch(() => {});
+          } catch {}
+        }
 
         return parsedBalances;
       } catch (error: any) {
@@ -703,20 +802,26 @@ export const gasService = {
 
         const serverBalances = await apiService.getBalances();
         if (Array.isArray(serverBalances) && serverBalances.length > 0) {
-          lastBalancesMeta = {
-            source: 'express_server',
-            error: errMsg,
-            lastReadAt: new Date().toISOString()
-          };
-          return serverBalances;
+          const cleanServer = parseBalancesPayload(serverBalances);
+          if (cleanServer.length > 0) {
+            lastBalancesMeta = {
+              source: 'express_server',
+              error: errMsg,
+              lastReadAt: new Date().toISOString()
+            };
+            return cleanServer;
+          }
         }
         if (balancesCache) {
-          lastBalancesMeta = {
-            source: 'cache',
-            error: errMsg,
-            lastReadAt: new Date(balancesCache.timestamp).toISOString()
-          };
-          return balancesCache.data;
+          const cleanCache = parseBalancesPayload(balancesCache.data);
+          if (cleanCache.length > 0) {
+            lastBalancesMeta = {
+              source: 'cache',
+              error: errMsg,
+              lastReadAt: new Date(balancesCache.timestamp).toISOString()
+            };
+            return cleanCache;
+          }
         }
 
         lastBalancesMeta = {

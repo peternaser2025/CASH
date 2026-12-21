@@ -24,8 +24,9 @@ import {
   AlertTriangle,
   ShieldCheck
 } from 'lucide-react';
-import { gasService } from '../services/gasService';
+import { gasService, isIgnoredSheetName } from '../services/gasService';
 import { fetchCanonicalLedger, invalidateCanonicalData } from '../services/canonicalDataService';
+import { normalizeEntityName } from '../utils/statementMath';
 import { TransactionType, EmployeeBalance } from '../types';
 import { CITY_DEPARTMENTS } from '../constants';
 import { 
@@ -190,7 +191,44 @@ export default function TransactionForm({
     return uniqueCats.map(c => ({ name: c, parentCategory: 'عام' }));
   });
   const [activeVendorsList, setActiveVendorsList] = useState<string[]>([]);
-  const [activeEmployeesList, setActiveEmployeesList] = useState<string[]>(() => dedupeStringList(employees));
+  const [settingsEmployeesList, setSettingsEmployeesList] = useState<string[]>([]);
+
+  const activeEmployeesList = useMemo(() => {
+    const combined = [...employees, ...settingsEmployeesList].filter(
+      (n) => Boolean(n && String(n).trim()) && !isIgnoredSheetName(n)
+    );
+    return dedupeStringList(combined);
+  }, [employees, settingsEmployeesList]);
+
+  const editableEmployeesList = useMemo(() => {
+    const base = [...activeEmployeesList];
+    const currentEmp = String(formData.employee || '').trim();
+    if (isEditMode && currentEmp && !isIgnoredSheetName(currentEmp)) {
+      const exists = base.some(e => normalizeEntityName(e) === normalizeEntityName(currentEmp));
+      if (!exists) base.unshift(currentEmp);
+    }
+    return base;
+  }, [activeEmployeesList, formData.employee, isEditMode]);
+
+  const editableSenderList = useMemo(() => {
+    const base = [...activeEmployeesList];
+    const cur = String(formData.sender || '').trim();
+    if (isEditMode && cur && !isIgnoredSheetName(cur)) {
+      const exists = base.some(e => normalizeEntityName(e) === normalizeEntityName(cur));
+      if (!exists) base.unshift(cur);
+    }
+    return base;
+  }, [activeEmployeesList, formData.sender, isEditMode]);
+
+  const editableReceiverList = useMemo(() => {
+    const base = [...activeEmployeesList];
+    const cur = String(formData.receiver || '').trim();
+    if (isEditMode && cur && !isIgnoredSheetName(cur)) {
+      const exists = base.some(e => normalizeEntityName(e) === normalizeEntityName(cur));
+      if (!exists) base.unshift(cur);
+    }
+    return base;
+  }, [activeEmployeesList, formData.receiver, isEditMode]);
 
   useEffect(() => {
     gasService.getSettings()
@@ -219,8 +257,12 @@ export default function TransactionForm({
             if (v.length > 0) setActiveVendorsList(v);
           }
           if (Array.isArray(s.employees)) {
-            const e = dedupeStringList(s.employees.filter((x: any) => x.isActive).map((x: any) => x.name));
-            if (e.length > 0) setActiveEmployeesList(e);
+            const e = dedupeStringList(
+              s.employees
+                .filter((x: any) => x.isActive && !isIgnoredSheetName(x.name))
+                .map((x: any) => x.name)
+            );
+            if (e.length > 0) setSettingsEmployeesList(e);
           }
         } else if (res) {
           if (Array.isArray(res.branches) && res.branches.length > 0) setActiveBranchesList(dedupeStringList(res.branches));
@@ -228,7 +270,10 @@ export default function TransactionForm({
             setActiveCategoriesList(dedupeStringList(res.categories).map((c: string) => ({ name: c, parentCategory: 'عام' })));
           }
           if (Array.isArray(res.vendors) && res.vendors.length > 0) setActiveVendorsList(dedupeStringList(res.vendors));
-          if (Array.isArray(res.employees) && res.employees.length > 0) setActiveEmployeesList(dedupeStringList(res.employees));
+          if (Array.isArray(res.employees) && res.employees.length > 0) {
+            const e = dedupeStringList(res.employees.filter((x: string) => !isIgnoredSheetName(x)));
+            if (e.length > 0) setSettingsEmployeesList(e);
+          }
         }
       })
       .catch(err => console.warn('Could not load dynamic settings for form dropdowns:', err));
@@ -390,14 +435,14 @@ export default function TransactionForm({
 
       setFormData({
         date: normalizeExcelDate(transaction.date) || getKuwaitTodayISO(),
-        employee: transaction.employee || '',
+        employee: String(transaction.employee || '').trim(),
         branch: transaction.branch || '',
         department: transaction.department || '',
         category: transaction.category || '',
         amount: amountVal,
         description: cleanDesc,
-        sender: sender || transaction.employee || '',
-        receiver: receiver || '',
+        sender: String(sender || transaction.employee || '').trim(),
+        receiver: String(receiver || '').trim(),
         hasTargetMonth,
         targetMonth: targetMonthVal || getKuwaitYearMonth(),
         isAccrual: isAccrualVal,
@@ -413,6 +458,26 @@ export default function TransactionForm({
       }));
     }
   }, [transaction, isEditMode, initialEmployee, initialType]);
+
+  // Snap edited employee/sender/receiver to the canonical option label when list loads
+  useEffect(() => {
+    if (!activeEmployeesList.length) return;
+    setFormData(prev => {
+      const snap = (val: string) => {
+        const clean = String(val || '').trim();
+        if (!clean) return val;
+        const match = activeEmployeesList.find(e => normalizeEntityName(e) === normalizeEntityName(clean));
+        return match || val;
+      };
+      const nextEmp = snap(prev.employee);
+      const nextSender = snap(prev.sender);
+      const nextReceiver = snap(prev.receiver);
+      if (nextEmp === prev.employee && nextSender === prev.sender && nextReceiver === prev.receiver) {
+        return prev;
+      }
+      return { ...prev, employee: nextEmp, sender: nextSender, receiver: nextReceiver };
+    });
+  }, [activeEmployeesList]);
 
   // When user selects a pending accrual in Settlement mode
   const handleSelectPendingAccrual = (accrualId: string) => {
@@ -541,8 +606,8 @@ export default function TransactionForm({
         finalDescription = `تحويل عهدة نقدية من ${formData.sender.trim()} إلى ${formData.receiver.trim()}`;
       }
     } else if (type === 'Settlement') {
-      if (!finalEmployee) {
-        setStatus({ type: 'error', message: 'يرجى اختيار الموظف/الصندوق القائم بسداد الالتزام' });
+      if (!finalEmployee || isIgnoredSheetName(finalEmployee)) {
+        setStatus({ type: 'error', message: 'يرجى اختيار الموظف/الصندوق القائم بسداد الالتزام من القائمة' });
         return;
       }
       const linkedId = formData.linkedAccrualId || selectedAccrualId;
@@ -564,8 +629,8 @@ export default function TransactionForm({
         finalDescription = `${finalDescription} [ACCRUAL_REF:${linkedId}]`.trim();
       }
     } else {
-      if (!finalEmployee) {
-        setStatus({ type: 'error', message: 'يرجى اختيار الموظف المسؤول عن العملية' });
+      if (!finalEmployee || isIgnoredSheetName(finalEmployee)) {
+        setStatus({ type: 'error', message: 'يرجى اختيار موظف أو صندوق صحيح من القائمة' });
         return;
       }
       if (!finalCategory) {
@@ -964,7 +1029,7 @@ export default function TransactionForm({
                   className="w-full min-h-[42px] px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-900 focus:bg-white focus:border-blue-500 outline-none transition-all"
                 >
                   <option value="">اختر الموظف المرسل</option>
-                  {activeEmployeesList.map(e => <option key={e} value={e}>{e}</option>)}
+                  {editableSenderList.map(e => <option key={e} value={e}>{e}</option>)}
                 </select>
               </div>
               <div className="min-w-0">
@@ -979,7 +1044,7 @@ export default function TransactionForm({
                   className="w-full min-h-[42px] px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-900 focus:bg-white focus:border-blue-500 outline-none transition-all"
                 >
                   <option value="">اختر الموظف المستلم</option>
-                  {activeEmployeesList.map(e => <option key={e} value={e}>{e}</option>)}
+                  {editableReceiverList.map(e => <option key={e} value={e}>{e}</option>)}
                 </select>
               </div>
             </div>
@@ -996,16 +1061,16 @@ export default function TransactionForm({
                   onBlur={() => setTouchedFields(prev => ({ ...prev, employee: true }))}
                   onChange={(e) => setFormData({ ...formData, employee: e.target.value })}
                   className={`w-full min-h-[42px] px-3.5 py-2.5 bg-slate-50 border rounded-xl text-xs font-bold text-slate-900 focus:bg-white focus:border-emerald-500 outline-none transition-all ${
-                    (submitAttempted || touchedFields.employee) && !formData.employee.trim()
+                    (submitAttempted || touchedFields.employee) && (!formData.employee.trim() || isIgnoredSheetName(formData.employee))
                       ? 'border-rose-400 bg-rose-50/40'
                       : 'border-slate-200'
                   }`}
                 >
                   <option value="">اختر الموظف</option>
-                  {activeEmployeesList.map(e => <option key={e} value={e}>{e}</option>)}
+                  {editableEmployeesList.map(e => <option key={e} value={e}>{e}</option>)}
                 </select>
-                {(submitAttempted || touchedFields.employee) && !formData.employee.trim() && (
-                  <p className="text-[11px] font-bold text-rose-600 mt-1">يرجى اختيار الموظف المسؤول / الصندوق</p>
+                {(submitAttempted || touchedFields.employee) && (!formData.employee.trim() || isIgnoredSheetName(formData.employee)) && (
+                  <p className="text-[11px] font-bold text-rose-600 mt-1">يرجى اختيار الموظف المسؤول / الصندوق من القائمة</p>
                 )}
               </div>
 

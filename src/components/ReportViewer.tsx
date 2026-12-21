@@ -25,7 +25,7 @@ import PrintHeader from './print/PrintHeader';
 import PrintWatermark from './print/PrintWatermark';
 import PrintToolbar from './print/PrintToolbar';
 import PrintSettingsModal from './PrintSettingsModal';
-import { gasService } from '../services/gasService';
+import { gasService, isIgnoredSheetName } from '../services/gasService';
 import {
   fetchCanonicalLedger,
   fetchCanonicalBalances,
@@ -113,7 +113,10 @@ export default function ReportViewer({
     setCurrentBalances(balances);
   }, [balances]);
 
-  const uniqueEmployees = useMemo(() => dedupeStringList(employees), [employees]);
+  const uniqueEmployees = useMemo(
+    () => dedupeStringList(employees.filter(e => !isIgnoredSheetName(e))),
+    [employees]
+  );
   const uniqueBranches = useMemo(() => dedupeStringList(branches), [branches]);
   const uniqueCategories = useMemo(() => dedupeStringList(categories), [categories]);
 

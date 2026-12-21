@@ -77,7 +77,18 @@ export const normalizeExcelDate = (val: any): string => {
     return '';
   }
 
-  // 5. ISO format: YYYY-MM-DD
+  // 4b. Full ISO timestamp WITH explicit timezone offset (e.g. "2026-12-16T21:00:00.000Z" === Kuwait "2026-12-17")
+  // Convert to Asia/Kuwait instead of blindly stripping the time/offset and causing a UTC off-by-one shift.
+  if (/^\d{4}-\d{1,2}-\d{1,2}[T ]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/i.test(str)) {
+    const normalizedTs = str.replace(' ', 'T');
+    const parsedTs = new Date(normalizedTs);
+    if (!isNaN(parsedTs.getTime())) {
+      const iso = getKuwaitTodayISO(parsedTs);
+      return isPlausibleFiscalDate(iso) ? iso : '';
+    }
+  }
+
+  // 5. ISO format: YYYY-MM-DD (plain calendar date or timestamp with NO timezone offset)
   const isoMatch = str.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/);
   if (isoMatch) {
     const y = isoMatch[1];

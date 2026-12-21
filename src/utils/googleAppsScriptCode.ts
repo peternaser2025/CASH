@@ -148,10 +148,10 @@ function doGet(e) {
   // جلب أرصدة العهد المستقلة مع استبعاد الشيتات الإدارية لمنع الأرصدة الوهمية
   var sheets = ss.getSheets();
   var ignoreSheets = [
-    'Balances', 'Settings', 'SetupLog', 'Sheet1', 'الرئيسية', 'عمليات', 
-    'employee', 'البيانات', 'Transactions', 'Dashboard', 'Sheet2', 'Sheet3', 
-    'Users', 'ProfitLoss_Reports', 'الارباح_والخسائر', 'الأرباح_والخسائر', 
-    'Orders', 'الطلبيات', 'Budgets', 'الموازنات'
+    'balances', 'settings', 'setuplog', 'sheet1', 'الرئيسية', 'عمليات',
+    'employee', 'employees', 'الموظفين', 'العهد', 'البيانات', 'transactions', 'الحركات',
+    'dashboard', 'sheet2', 'sheet3', 'users', 'profitloss_reports',
+    'الارباح_والخسائر', 'الأرباح_والخسائر', 'orders', 'الطلبيات', 'budgets', 'الموازنات'
   ];
   
   var balances = [];
@@ -159,7 +159,7 @@ function doGet(e) {
   for (var i = 0; i < sheets.length; i++) {
     var sheetName = sheets[i].getName().trim();
     if (sheetName.indexOf('أرشيف_') === 0) continue;
-    if (ignoreSheets.indexOf(sheetName) === -1) {
+    if (ignoreSheets.indexOf(sheetName.toLowerCase()) === -1) {
       var lastRow = sheets[i].getLastRow();
       var balance = 0;
       if (lastRow > 1) {
@@ -276,7 +276,7 @@ function doPost(e) {
           var rawDate = getColValue(r, hMap, ['التاريخ', 'date', 'تاريخ'], r[1]);
           var rDate = '';
           if (rawDate instanceof Date) {
-            rDate = Utilities.formatDate(rawDate, Session.getScriptTimeZone() || 'GMT', 'yyyy-MM-dd');
+            rDate = Utilities.formatDate(rawDate, 'Asia/Kuwait', 'yyyy-MM-dd');
           } else if (typeof rawDate === 'number' && rawDate > 1000) {
             var epoch = new Date(Date.UTC(1899, 11, 30) + Math.floor(rawDate) * 86400000);
             rDate = Utilities.formatDate(epoch, 'GMT', 'yyyy-MM-dd');
@@ -1479,7 +1479,7 @@ function normalizeDateForMatch(val) {
   if (!val && val !== 0) return '';
   if (val instanceof Date && !isNaN(val.getTime())) {
     try {
-      return Utilities.formatDate(val, Session.getScriptTimeZone() || 'GMT', 'yyyy-MM-dd');
+      return Utilities.formatDate(val, 'Asia/Kuwait', 'yyyy-MM-dd');
     } catch (e) {
       var y = val.getUTCFullYear();
       var m = ('0' + (val.getUTCMonth() + 1)).slice(-2);
