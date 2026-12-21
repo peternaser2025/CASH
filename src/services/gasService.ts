@@ -1016,44 +1016,90 @@ export const gasService = {
   },
 
   // WRITE OPERATION: STRICTLY ZERO AUTOMATIC RETRIES
-  async addTransaction(transaction: any): Promise<{ success: boolean; id?: number | string; error?: string }> {
-    this.clearCache();
-    try {
-      apiService.addTransaction(transaction).catch(err => console.warn('Server sync transaction warning:', err));
-    } catch {}
+  // Source of truth rule: when GAS URL is configured, NEVER write locally before GAS confirms
+  // and NEVER mask a GAS failure/error/timeout with local Express success.
+  async addTransaction(
+    transaction: any
+  ): Promise<{ success: boolean; created?: boolean; duplicate?: boolean; id?: number | string; rowIndex?: number; error?: string; data?: any }> {
+    const rawId = transaction?.id ?? transaction?.rowId;
+    const stableId = rawId !== undefined && rawId !== null && String(rawId).trim() !== ''
+      ? rawId
+      : Date.now();
+    const payloadData = {
+      ...transaction,
+      id: stableId,
+      rowId: stableId
+    };
 
     const activeUrl = this.getGasUrl();
     if (!activeUrl || activeUrl.includes('...')) {
-      const serverRes = await apiService.addTransaction(transaction);
+      const serverRes = await apiService.addTransaction(payloadData);
       this.clearCache();
       return serverRes;
     }
 
     try {
-      const response = await fetchWriteWithTimeoutNoRetry(activeUrl, {
-        method: 'POST',
-        mode: 'cors',
-        redirect: 'follow',
-        headers: {
-          'Content-Type': 'text/plain;charset=utf-8',
+      const response = await fetchWriteWithTimeoutNoRetry(
+        activeUrl,
+        {
+          method: 'POST',
+          mode: 'cors',
+          redirect: 'follow',
+          headers: {
+            'Content-Type': 'text/plain;charset=utf-8',
+          },
+          body: JSON.stringify({
+            action: 'add',
+            id: stableId,
+            data: payloadData
+          }),
         },
-        body: JSON.stringify({ action: 'add', data: transaction }),
-      }, 20000);
+        25000
+      );
       const text = await response.text();
-      this.clearCache();
-      const parsed = safeParseGasResponse(text, response.ok);
-      if (parsed.success) return parsed;
+      const parsed = safeParseGasResponse(text, response.ok, true);
 
-      const serverRes = await apiService.addTransaction(transaction);
-      if (serverRes.success) return serverRes;
-      return parsed;
+      const confirmed =
+        response.ok &&
+        parsed.success === true &&
+        (parsed.created !== false || parsed.duplicate === true);
+
+      if (!confirmed) {
+        return {
+          success: false,
+          created: false,
+          error:
+            parsed.error ||
+            `فشل حفظ الحركة الجديدة في Google Sheets (HTTP ${response.status}). لم يتم اعتماد العملية.`
+        };
+      }
+
+      // Confirmed write to Google Sheets: clear cache and mirror to Express (best effort only)
+      this.clearCache();
+      const confirmedId = parsed.id ?? stableId;
+      try {
+        apiService.addTransaction({ ...payloadData, id: confirmedId, rowId: confirmedId }).catch(err => {
+          console.warn('Express mirror add warning:', err);
+        });
+      } catch {}
+
+      return {
+        ...parsed,
+        success: true,
+        id: confirmedId,
+        created: parsed.created !== false,
+        duplicate: Boolean(parsed.duplicate)
+      };
     } catch (error: any) {
       console.error('Error adding transaction to GAS:', error);
-      const serverRes = await apiService.addTransaction(transaction);
-      if (serverRes.success) {
-        return serverRes;
-      }
-      return { success: false, error: error?.message || 'خطأ في الاتصال. يرجى التأكد من نشر السكريبت بصلاحية "Anyone" أو التحقق من اتصال الإنترنت.' };
+      const errMsg = error?.name === 'AbortError'
+        ? 'انتهت مهلة الاتصال بـ Google Sheets أثناء الحفظ (AbortError). لم يتم تأكيد العملية — يرجى فحص سجل الحركات قبل إعادة الإرسال لتجنب التكرار.'
+        : (error?.message || 'تعذر الاتصال بـ Google Sheets لحفظ الحركة الجديدة. يرجى التأكد من نشر السكريبت بصلاحية "Anyone" والإنترنت.');
+      return {
+        success: false,
+        created: false,
+        error: errMsg
+      };
     }
   },
 

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
   Save, 
@@ -154,6 +154,7 @@ export default function TransactionForm({
   const [loading, setLoading] = useState(false);
   const [status, setStatus] = useState<{ type: 'success' | 'error', message: string } | null>(null);
   const [confirmSummary, setConfirmSummary] = useState<PreSubmitSummary | null>(null);
+  const saveInFlightRef = useRef(false);
 
   // Advanced Options Collapsible (UX Cleanup - Hides clutter for everyday transactions)
   const [showAdvancedOptions, setShowAdvancedOptions] = useState(false);
@@ -523,6 +524,8 @@ export default function TransactionForm({
   }, [balances]);
 
   const executeSave = async (summaryToSave: PreSubmitSummary) => {
+    if (saveInFlightRef.current) return;
+    saveInFlightRef.current = true;
     setConfirmSummary(null);
     setLoading(true);
     setStatus(null);
@@ -551,6 +554,7 @@ export default function TransactionForm({
       } catch (err: any) {
         setStatus({ type: 'error', message: err.message || 'حدث خطأ غير متوقع' });
       } finally {
+        saveInFlightRef.current = false;
         setLoading(false);
       }
     } else {
@@ -558,14 +562,18 @@ export default function TransactionForm({
         const result = await gasService.addTransaction(payload);
         if (result.success) {
           invalidateCanonicalData();
-          setStatus({ type: 'success', message: `تم تسجيل العملية بنجاح برقم: ${result.id || 'جديد'}` });
+          const msg = result.duplicate
+            ? `الحركة مسجلة مسبقاً في السجل برقم: ${result.id || payload.id} (تم منع التكرار)`
+            : `تم تسجيل العملية وحفظها في Google Sheets بنجاح برقم: ${result.id || payload.id}`;
+          setStatus({ type: 'success', message: msg });
           setTimeout(() => onComplete(result), 800);
         } else {
-          setStatus({ type: 'error', message: result.error || 'حدث خطأ أثناء التسجيل' });
+          setStatus({ type: 'error', message: result.error || 'فشل حفظ العملية في Google Sheets' });
         }
       } catch (err: any) {
-        setStatus({ type: 'error', message: err.message || 'حدث خطأ غير متوقع' });
+        setStatus({ type: 'error', message: err.message || 'حدث خطأ غير متوقع أثناء الحفظ' });
       } finally {
+        saveInFlightRef.current = false;
         setLoading(false);
       }
     }
@@ -682,10 +690,11 @@ export default function TransactionForm({
     const isCity = formData.branch.trim() === 'سيتي';
     const finalDepartment = isCity && formData.department ? formData.department.trim() : null;
 
+    const stableTxId = isEditMode ? transaction?.id : (transaction?.id ?? Date.now());
     const payload = {
       ...(transaction || {}),
-      id: transaction?.id,
-      rowId: transaction?.id,
+      id: stableTxId,
+      rowId: stableTxId,
       hasExplicitId: (transaction as any)?.hasExplicitId,
       sheetRowIndex: (transaction as any)?.sheetRowIndex ?? transaction?.rowIndex,
       rowIndex: (transaction as any)?.sheetRowIndex ?? transaction?.rowIndex,

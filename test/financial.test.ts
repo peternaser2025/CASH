@@ -1,8 +1,11 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { toFils, toKWD, addMoney, subMoney, sumMoney, isMoneyEqual, normalizeEntityId } from '../src/utils/money';
 import { performReconciliation } from '../server/reconciliation';
 import { transactionSchema, orderSchema } from '../server/validation';
 import { normalizeMonthKey, extractTargetMonth, getEffectiveDueMonth, parseReportRow, isArabicSearchMatch, isAccrualType, normalizeExcelDate, resolveTransferDirection, isIncomingTransactionRow, calculateRowCashFlow } from '../src/utils/format';
-import { isIgnoredSheetName, parseBalancesPayload, reconcileBalancesWithLedger } from '../src/services/gasService';
+import { gasService, isIgnoredSheetName, parseBalancesPayload, reconcileBalancesWithLedger } from '../src/services/gasService';
+import { GOOGLE_APPS_SCRIPT_FULL_CODE } from '../src/utils/googleAppsScriptCode';
 
 console.log('----------------------------------------------------');
 console.log('🧪 RUNNING FINANCIAL & RECONCILIATION TEST SUITE');
@@ -609,6 +612,263 @@ assert(signMap.get('السيد جلال') === -4802, `السيد جلال balanc
 assert(signMap.get('حازم فتحي') === 200, `حازم فتحي opening balance = 200.000 (got ${signMap.get('حازم فتحي')})`);
 assert(!signMap.has('مصروف') && !signMap.has('Expense'), 'Column-shifted junk employees مصروف and Expense are excluded');
 
-console.log('----------------------------------------------------');
-console.log(`🎯 COMPLETED: ${passedTests}/${totalTests} TESTS PASSED`);
-console.log('----------------------------------------------------');
+// Regression: CREATE persistence (strict GAS confirmation, idempotency, header-mapped add, Apps Script syntax)
+async function runCreatePersistenceTests() {
+  console.log('\n[14] Testing CREATE Persistence, Idempotency & Header-Mapped Apps Script Add...');
+
+  // 14a. Syntax validation for both google_apps_script.gs and GOOGLE_APPS_SCRIPT_FULL_CODE
+  const gsFilePath = join(process.cwd(), 'google_apps_script.gs');
+  const gsSource = readFileSync(gsFilePath, 'utf8');
+  let gsFileSyntaxOk = false;
+  try {
+    new Function(gsSource);
+    gsFileSyntaxOk = true;
+  } catch (err: any) {
+    console.error('google_apps_script.gs syntax error:', err?.message);
+  }
+  assert(gsFileSyntaxOk, 'google_apps_script.gs parses cleanly with zero JS syntax errors');
+
+  let tsGsSyntaxOk = false;
+  try {
+    new Function(GOOGLE_APPS_SCRIPT_FULL_CODE);
+    tsGsSyntaxOk = true;
+  } catch (err: any) {
+    console.error('GOOGLE_APPS_SCRIPT_FULL_CODE syntax error:', err?.message);
+  }
+  assert(tsGsSyntaxOk, 'GOOGLE_APPS_SCRIPT_FULL_CODE parses cleanly with zero JS syntax errors');
+
+  // 14b. Execute performSafeTransactionAdd from google_apps_script.gs against live Transactions column order
+  const makeMockSheet = (headers: string[], initialRows: any[][] = []) => {
+    const rows: any[][] = [headers.slice(), ...initialRows.map(r => r.slice())];
+    return {
+      rows,
+      getLastRow: () => rows.length,
+      getLastColumn: () => headers.length,
+      getRange: (row: number, col: number, numRows: number, numCols: number) => ({
+        getValues: () => {
+          const out: any[][] = [];
+          for (let r = 0; r < numRows; r++) {
+            const src = rows[row - 1 + r] || [];
+            const slice: any[] = [];
+            for (let c = 0; c < numCols; c++) {
+              slice.push(src[col - 1 + c] ?? '');
+            }
+            out.push(slice);
+          }
+          return out;
+        }
+      }),
+      appendRow: (arr: any[]) => {
+        rows.push(arr.slice());
+      }
+    };
+  };
+
+  const sandboxFactory = new Function(
+    'SpreadsheetApp',
+    'Utilities',
+    `${gsSource}\nreturn { performSafeTransactionAdd };`
+  );
+  const { performSafeTransactionAdd } = sandboxFactory(
+    { flush: () => {} },
+    { formatDate: () => '2026-12-21' }
+  );
+
+  const liveHeaders = ['id', 'date', 'employee', 'branch', 'type', 'category', 'amount', 'description', 'ref', 'createdAt', 'linkedAccrualId', 'targetMonth'];
+  const mockSheet = makeMockSheet(liveHeaders, [
+    [1862, '2026-12-20', 'بيتر', 'سيتي', 'Expense', 'نثريات', 55, 'تجديد غرفة سيتي جولف', '', '', '', '']
+  ]);
+
+  const addPayload = {
+    action: 'add',
+    id: '1797899900001',
+    data: {
+      id: '1797899900001',
+      date: '2026-12-21',
+      employee: 'بيتر',
+      branch: 'دار السلام',
+      type: 'Expense',
+      category: 'نثريات',
+      amount: 30,
+      description: 'محمد فانوس الباص'
+    }
+  };
+
+  const addResult = performSafeTransactionAdd({}, mockSheet, addPayload);
+  assert(addResult.success === true && addResult.created === true && addResult.duplicate === false, 'performSafeTransactionAdd confirms newly created row');
+  const inserted = mockSheet.rows[2];
+  assert(inserted[0] === '1797899900001', 'id lands in column 0 (id)');
+  assert(inserted[1] === '2026-12-21', 'date lands in column 1 (date)');
+  assert(inserted[2] === 'بيتر', 'employee lands in column 2 (employee)');
+  assert(inserted[3] === 'دار السلام', 'branch lands in column 3 (branch)');
+  assert(inserted[4] === 'Expense', 'type lands in column 4 (type)');
+  assert(inserted[5] === 'نثريات', 'category lands in column 5 (category)');
+  assert(inserted[6] === 30, 'amount lands in column 6 (amount) as number 30');
+  assert(inserted[7] === 'محمد فانوس الباص', 'description lands in column 7 (description)');
+
+  // Duplicate retry must NOT append a second row
+  const rowCountBeforeDup = mockSheet.rows.length;
+  const dupResult = performSafeTransactionAdd({}, mockSheet, addPayload);
+  assert(dupResult.success === true && dupResult.created === false && dupResult.duplicate === true, 'Duplicate ID retry returns duplicate:true without creating a second row');
+  assert(mockSheet.rows.length === rowCountBeforeDup, 'Row count unchanged after duplicate ID retry');
+
+  // Header mismatch must fail loudly and write ZERO rows
+  const badSheet = makeMockSheet(['colA', 'colB', 'colC'], []);
+  const mismatchRes = performSafeTransactionAdd({}, badSheet, addPayload);
+  assert(mismatchRes.success === false && mismatchRes.created === false && mismatchRes.code === 'HEADER_MISMATCH', 'Missing required headers fail loudly with HEADER_MISMATCH');
+  assert(badSheet.rows.length === 1, 'No row appended when headers mismatch');
+
+  // Transfer pair writes two opposing custody legs
+  const transferRes = performSafeTransactionAdd({}, mockSheet, {
+    action: 'add',
+    id: '1797899900002',
+    data: {
+      id: '1797899900002',
+      date: '2026-12-21',
+      type: 'Transfer',
+      sender: 'بيتر',
+      receiver: 'عمرو',
+      branch: 'دار السلام',
+      amount: 50,
+      description: 'تحويل عهدة'
+    }
+  });
+  assert(transferRes.success === true && transferRes.created === true, 'Transfer pair creation succeeds');
+  const outLeg = mockSheet.rows[mockSheet.rows.length - 2];
+  const inLeg = mockSheet.rows[mockSheet.rows.length - 1];
+  assert(outLeg[2] === 'بيتر' && String(outLeg[7]).startsWith('إلى: عمرو'), 'Transfer-Out leg assigned to sender with إلى: prefix');
+  assert(inLeg[2] === 'عمرو' && String(inLeg[7]).startsWith('من: بيتر'), 'Transfer-In leg assigned to receiver with من: prefix');
+  assert(outLeg[8] === inLeg[8] && String(outLeg[8]).startsWith('TR-'), 'Transfer legs share TR- reference');
+
+  // 14c. Test gasService.addTransaction strict error propagation & confirmation with mocked fetch
+  const origFetch = globalThis.fetch;
+  const origGetGasUrl = gasService.getGasUrl;
+  const mockGasUrl = 'https://script.google.com/macros/s/MOCK_DEPLOYMENT/exec';
+
+  try {
+    gasService.getGasUrl = () => mockGasUrl;
+
+    const makeTx = () => ({
+      id: '1797899900777',
+      date: '2026-12-21',
+      employee: 'بيتر',
+      branch: 'دار السلام',
+      type: 'Expense',
+      category: 'نثريات',
+      amount: 30,
+      description: 'محمد فانوس الباص'
+    });
+
+    // Case 1: GAS returns explicit error JSON -> MUST fail with zero Express fallback calls
+    let gasCalls = 0;
+    let apiCalls = 0;
+    globalThis.fetch = (async (url: any) => {
+      if (String(url).startsWith(mockGasUrl)) {
+        gasCalls++;
+        return new Response(JSON.stringify({ success: false, error: 'HEADER_MISMATCH' }), { status: 200 });
+      }
+      apiCalls++;
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    }) as any;
+    const errRes = await gasService.addTransaction(makeTx());
+    assert(errRes.success === false && errRes.created === false && errRes.error === 'HEADER_MISMATCH', 'GAS error JSON propagates cleanly as failure');
+    assert(gasCalls === 1 && apiCalls === 0, 'Zero retries and zero Express fallback on GAS error JSON');
+
+    // Case 2: GAS returns HTML error page -> MUST fail loudly
+    gasCalls = 0; apiCalls = 0;
+    globalThis.fetch = (async (url: any) => {
+      if (String(url).startsWith(mockGasUrl)) {
+        gasCalls++;
+        return new Response('<html><body>Script Error</body></html>', { status: 200 });
+      }
+      apiCalls++;
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    }) as any;
+    const htmlRes = await gasService.addTransaction(makeTx());
+    assert(htmlRes.success === false && htmlRes.created === false, 'Non-JSON HTML response fails loudly');
+    assert(gasCalls === 1 && apiCalls === 0, 'Zero Express fallback on non-JSON HTML response');
+
+    // Case 3: GAS returns {} missing success:true -> MUST fail loudly
+    gasCalls = 0; apiCalls = 0;
+    globalThis.fetch = (async (url: any) => {
+      if (String(url).startsWith(mockGasUrl)) {
+        gasCalls++;
+        return new Response('{}', { status: 200 });
+      }
+      apiCalls++;
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    }) as any;
+    const emptyRes = await gasService.addTransaction(makeTx());
+    assert(emptyRes.success === false && emptyRes.created === false, 'JSON response missing success:true fails loudly');
+    assert(apiCalls === 0, 'Zero Express fallback on ambiguous empty JSON response');
+
+    // Case 4: GAS returns created:false without duplicate:true -> MUST fail loudly
+    gasCalls = 0; apiCalls = 0;
+    globalThis.fetch = (async (url: any) => {
+      if (String(url).startsWith(mockGasUrl)) {
+        gasCalls++;
+        return new Response(JSON.stringify({ success: true, created: false }), { status: 200 });
+      }
+      apiCalls++;
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    }) as any;
+    const unconfirmedRes = await gasService.addTransaction(makeTx());
+    assert(unconfirmedRes.success === false && unconfirmedRes.created === false, 'created:false without duplicate:true fails loudly');
+    assert(apiCalls === 0, 'Zero Express fallback when created:false and not duplicate');
+
+    // Case 5: AbortError timeout -> MUST fail loudly, mention AbortError, zero retries, zero fallback
+    gasCalls = 0; apiCalls = 0;
+    globalThis.fetch = (async (url: any) => {
+      if (String(url).startsWith(mockGasUrl)) {
+        gasCalls++;
+        const abortErr = new Error('The operation was aborted.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+      apiCalls++;
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    }) as any;
+    const abortRes = await gasService.addTransaction(makeTx());
+    assert(abortRes.success === false && abortRes.created === false && String(abortRes.error).includes('Timeout'), 'AbortError returns failure mentioning Timeout without masking');
+    assert(gasCalls === 1 && apiCalls === 0, 'Strictly 1 fetch call and zero Express fallback on AbortError');
+
+    // Case 6: Confirmed create -> sends stable id in both root and data, returns success:true, created:true
+    let sentBody: any = null;
+    gasCalls = 0; apiCalls = 0;
+    globalThis.fetch = (async (url: any, init?: any) => {
+      if (String(url).startsWith(mockGasUrl)) {
+        gasCalls++;
+        sentBody = JSON.parse(init?.body || '{}');
+        return new Response(JSON.stringify({ success: true, created: true, duplicate: false, id: '1797899900777', rowIndex: 2336 }), { status: 200 });
+      }
+      apiCalls++;
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    }) as any;
+    const okRes = await gasService.addTransaction(makeTx());
+    assert(okRes.success === true && okRes.created === true && okRes.duplicate === false && okRes.id === '1797899900777', 'Confirmed GAS create returns success:true, created:true with id');
+    assert(sentBody?.action === 'add' && sentBody?.id === '1797899900777' && sentBody?.data?.id === '1797899900777', 'Request sends action=add and consistent stable id in root and data');
+
+    // Case 7: Duplicate confirmation -> returns success:true, created:false, duplicate:true
+    globalThis.fetch = (async (url: any) => {
+      if (String(url).startsWith(mockGasUrl)) {
+        return new Response(JSON.stringify({ success: true, created: false, duplicate: true, id: '1797899900777' }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    }) as any;
+    const dupOkRes = await gasService.addTransaction(makeTx());
+    assert(dupOkRes.success === true && dupOkRes.created === false && dupOkRes.duplicate === true && dupOkRes.id === '1797899900777', 'Confirmed GAS duplicate returns success:true, duplicate:true');
+  } finally {
+    globalThis.fetch = origFetch;
+    gasService.getGasUrl = origGetGasUrl;
+  }
+
+  console.log('----------------------------------------------------');
+  console.log(`🎯 COMPLETED: ${passedTests}/${totalTests} TESTS PASSED`);
+  console.log('----------------------------------------------------');
+}
+
+runCreatePersistenceTests().catch(err => {
+  console.error('Unexpected error in CREATE persistence tests:', err);
+  process.exitCode = 1;
+});
+

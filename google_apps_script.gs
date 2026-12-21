@@ -63,42 +63,10 @@ function doPost(e) {
       mainSheet.appendRow(['الرقم التعريفى', 'التاريخ', 'النوع', 'البند والتصنيف', 'الموظف / الصندوق', 'المبلغ (د.ك)', 'الملاحظات والبيان', 'الفرع', 'targetMonth', 'vendorName', 'linkedAccrualId', 'isSettlement']);
     }
 
-    // 1. تسجيل حركة مالية جديدة
-    if (action === 'add') {
-      var item = requestData.data || {};
-      var id = item.id || Date.now();
-      var date = item.date || new Date().toISOString().split('T')[0];
-      var type = item.type === 'Income' ? 'إيراد' : 'مصروف';
-      var category = item.category || 'عام';
-      var employee = item.employee || 'إدارة';
-      var amount = parseFloat(item.amount) || 0;
-      var description = item.description || '';
-      var branch = item.branch || 'الفرع الرئيسي';
-      var targetMonth = item.targetMonth || '';
-      var vendorName = item.vendorName || '';
-      var linkedAccrualId = item.linkedAccrualId || '';
-      var isSettlement = item.isSettlement ? true : false;
-
-      mainSheet.appendRow([id, date, type, category, employee, amount, description, branch, targetMonth, vendorName, linkedAccrualId, isSettlement]);
-
-      if (employee && employee !== 'إدارة') {
-        var empSheet = ss.getSheetByName(employee);
-        if (!empSheet) {
-          empSheet = ss.insertSheet(employee);
-          empSheet.appendRow(['التاريخ', 'النوع', 'البند والتصنيف', 'المبلغ (د.ك)', 'الفرع', 'الملاحظات والبيان', 'الرصيد التراكمي']);
-        }
-        
-        var lastEmpRow = empSheet.getLastRow();
-        var prevBalance = 0;
-        if (lastEmpRow > 1) {
-          var lastVal = empSheet.getRange(lastEmpRow, 7).getValue();
-          prevBalance = parseFloat(lastVal) || 0;
-        }
-        var newBalance = (type === 'إيراد' || type === 'Income') ? (prevBalance + amount) : (prevBalance - amount);
-        empSheet.appendRow([date, type, category, amount, branch, description, newBalance]);
-      }
-
-      return respondJSON({ success: true, id: id });
+    // 1. تسجيل حركة مالية جديدة بالربط الديناميكي لرؤوس الأعمدة ومنع التكرار
+    if (action === 'add' || action === 'create' || action === 'addTransaction') {
+      var addRes = performSafeTransactionAdd(ss, mainSheet, requestData);
+      return respondJSON(addRes);
     }
     
     // 2. استعلام التقرير
@@ -1233,3 +1201,204 @@ function performSafeTransactionUpdate(ss, mainSheet, requestData) {
   };
 }
 
+/**
+ * Safe, header-mapped, idempotent transaction creator.
+ * Writes each field strictly to its matching column from buildHeaderMap(mainSheet).
+ */
+function performSafeTransactionAdd(ss, mainSheet, requestData) {
+  var item = (requestData && requestData.data) ? requestData.data : (requestData || {});
+  var rawId = (requestData && requestData.id !== undefined && requestData.id !== null && String(requestData.id).trim() !== '')
+    ? requestData.id
+    : (item.id !== undefined && item.id !== null && String(item.id).trim() !== '' ? item.id : Date.now());
+  var finalId = String(rawId).trim();
+
+  var date = String(item.date || Utilities.formatDate(new Date(), 'Asia/Kuwait', 'yyyy-MM-dd')).trim();
+  var rawType = String(item.type || 'Expense').trim();
+  var category = String(item.category || 'عام').trim();
+  var employee = String(item.employee || '').trim();
+  var amount = parseFloat(item.amount);
+  if (isNaN(amount) || amount <= 0) {
+    return { success: false, created: false, error: 'مبلغ الحركة غير صالح (يجب أن يكون أكبر من الصفر)' };
+  }
+  var description = String(item.description || '').trim();
+  var branch = String(item.branch || 'الفرع الرئيسي').trim();
+  var department = String(item.department || '').trim();
+  var targetMonth = String(item.targetMonth || '').trim();
+  var vendorName = String(item.vendorName || '').trim();
+  var linkedAccrualId = String(item.linkedAccrualId || '').trim();
+  var isSettlement = Boolean(item.isSettlement);
+  var sender = String(item.sender || '').trim();
+  var receiver = String(item.receiver || '').trim();
+
+  var ID_ALIASES = ['الرقم التعريفى', 'الرقم التعريفي', 'الرقم', 'id', 'معرف', 'txid', 'transactionid'];
+  var DATE_ALIASES = ['التاريخ', 'date', 'تاريخ'];
+  var TYPE_ALIASES = ['النوع', 'type', 'نوع', 'نوع العملية', 'الحركة'];
+  var CAT_ALIASES = ['البند والتصنيف', 'التصنيف', 'البند', 'category', 'بند', 'تصنيف'];
+  var EMP_ALIASES = ['الموظف / الصندوق', 'الموظف', 'الصندوق', 'العهدة', 'المسؤول', 'employee', 'custody', 'عهدة'];
+  var AMT_ALIASES = ['المبلغ (د.ك)', 'المبلغ د.ك', 'المبلغ', 'القيمة', 'amount', 'المبلغدك'];
+  var INC_ALIASES = ['الوارد', 'المقبوضات', 'دخل', 'مدين', 'income', 'credit', 'receipt'];
+  var EXP_ALIASES = ['المنصرف', 'المدفوعات', 'صرف', 'دائن', 'expense', 'debit', 'payment'];
+  var DESC_ALIASES = ['الملاحظات والبيان', 'البيان', 'الملاحظات', 'الوصف', 'التفاصيل', 'description', 'notes', 'memo', 'ملاحظات'];
+  var BRANCH_ALIASES = ['الفرع', 'branch', 'فرع', 'القسم'];
+  var DEPT_ALIASES = ['department', 'القسم الفرعي', 'قسم'];
+  var TARGET_MONTH_ALIASES = ['targetMonth', 'شهر الاستحقاق', 'شهرالاستحقاق'];
+  var REF_ALIASES = ['ref', 'reference', 'المرجع'];
+  var VENDOR_ALIASES = ['vendorName', 'اسم المورد', 'المورد'];
+  var LINKED_ACCRUAL_ALIASES = ['linkedAccrualId', 'معرف الالتزام المرتبط'];
+  var IS_SETTLEMENT_ALIASES = ['isSettlement', 'نوع التسوية'];
+  var CREATED_AT_ALIASES = ['createdAt', 'timestamp', 'تاريخ التسجيل', 'وقت التسجيل'];
+
+  if (mainSheet.getLastColumn() === 0) {
+    mainSheet.appendRow(['id', 'date', 'employee', 'branch', 'type', 'category', 'amount', 'description', 'ref', 'createdAt', 'linkedAccrualId', 'targetMonth']);
+  }
+
+  var hMap = buildHeaderMap(mainSheet);
+  var idCol = findHeaderCol(hMap, ID_ALIASES);
+  var dateCol = findHeaderCol(hMap, DATE_ALIASES);
+  var empCol = findHeaderCol(hMap, EMP_ALIASES);
+  var amtCol = findHeaderCol(hMap, AMT_ALIASES);
+  var incCol = findHeaderCol(hMap, INC_ALIASES);
+  var expCol = findHeaderCol(hMap, EXP_ALIASES);
+  var hasAmtCol = (amtCol !== -1 || incCol !== -1 || expCol !== -1);
+
+  if (dateCol === -1 || empCol === -1 || !hasAmtCol) {
+    return {
+      success: false,
+      created: false,
+      code: 'HEADER_MISMATCH',
+      error: 'تعذر مطابقة رؤوس أعمدة شيت الحركات (date/employee/amount) — تم إلغاء الحفظ لمنع إفساد ترتيب الأعمدة.'
+    };
+  }
+
+  var lastRow = mainSheet.getLastRow();
+  var lastCol = Math.max(12, mainSheet.getLastColumn());
+
+  if (idCol !== -1 && finalId && lastRow > 1) {
+    var existingIds = mainSheet.getRange(2, idCol, lastRow - 1, 1).getValues();
+    for (var r = 0; r < existingIds.length; r++) {
+      if (String(existingIds[r][0] === null || existingIds[r][0] === undefined ? '' : existingIds[r][0]).trim() === finalId) {
+        return {
+          success: true,
+          created: false,
+          duplicate: true,
+          id: finalId,
+          rowIndex: r + 2,
+          message: 'الحركة مسجلة مسبقاً بنفس المعرف (تم منع التكرار)'
+        };
+      }
+    }
+  }
+
+  function buildMappedRow(rowObj) {
+    var arr = [];
+    for (var c = 0; c < lastCol; c++) arr.push('');
+    function setCol(aliases, val) {
+      var col = findHeaderCol(hMap, aliases);
+      if (col !== -1 && col <= arr.length) arr[col - 1] = val;
+    }
+    setCol(ID_ALIASES, rowObj.id);
+    setCol(DATE_ALIASES, rowObj.date);
+    setCol(TYPE_ALIASES, rowObj.type);
+    setCol(CAT_ALIASES, rowObj.category);
+    setCol(EMP_ALIASES, rowObj.employee);
+    if (amtCol !== -1) setCol(AMT_ALIASES, rowObj.amount);
+    if (incCol !== -1 || expCol !== -1) {
+      var isIn = (rowObj.type === 'Income' || rowObj.type === 'إيراد' || rowObj.type === 'Transfer-In');
+      if (incCol !== -1) arr[incCol - 1] = isIn ? rowObj.amount : 0;
+      if (expCol !== -1) arr[expCol - 1] = isIn ? 0 : rowObj.amount;
+    }
+    setCol(DESC_ALIASES, rowObj.description);
+    setCol(BRANCH_ALIASES, rowObj.branch);
+    if (department) setCol(DEPT_ALIASES, department);
+    if (rowObj.ref) setCol(REF_ALIASES, rowObj.ref);
+    if (rowObj.targetMonth) {
+      if (findHeaderCol(hMap, TARGET_MONTH_ALIASES) !== -1) {
+        setCol(TARGET_MONTH_ALIASES, rowObj.targetMonth);
+      } else if (!rowObj.ref) {
+        setCol(REF_ALIASES, rowObj.targetMonth);
+      }
+    }
+    if (vendorName) setCol(VENDOR_ALIASES, vendorName);
+    if (linkedAccrualId) setCol(LINKED_ACCRUAL_ALIASES, linkedAccrualId);
+    var settleCol = findHeaderCol(hMap, IS_SETTLEMENT_ALIASES);
+    if (settleCol !== -1 && settleCol <= arr.length) arr[settleCol - 1] = isSettlement;
+    var createdCol = findHeaderCol(hMap, CREATED_AT_ALIASES);
+    if (createdCol !== -1 && createdCol <= arr.length) arr[createdCol - 1] = new Date();
+    return arr;
+  }
+
+  var isTransferPair = (rawType === 'Transfer' && sender && receiver && sender !== receiver);
+  var appendedRows = [];
+
+  if (isTransferPair) {
+    var transferRef = 'TR-' + finalId;
+    var outDesc = description.indexOf('إلى:') === 0 ? description : ('إلى: ' + receiver + (description ? ' - ' + description : ' - تحويل'));
+    var inDesc = 'من: ' + sender + (description ? ' - ' + description.replace(/^إلى:[^-]+-?\s*/, '') : ' - تحويل');
+    mainSheet.appendRow(buildMappedRow({
+      id: finalId,
+      date: date,
+      type: 'Transfer',
+      category: 'Transfer',
+      employee: sender,
+      amount: amount,
+      description: outDesc,
+      branch: branch,
+      ref: transferRef,
+      targetMonth: targetMonth
+    }));
+    appendedRows.push(mainSheet.getLastRow());
+    mainSheet.appendRow(buildMappedRow({
+      id: finalId + '_IN',
+      date: date,
+      type: 'Transfer',
+      category: 'Transfer',
+      employee: receiver,
+      amount: amount,
+      description: inDesc,
+      branch: branch,
+      ref: transferRef,
+      targetMonth: targetMonth
+    }));
+    appendedRows.push(mainSheet.getLastRow());
+  } else {
+    if (!employee) {
+      return { success: false, created: false, error: 'اسم الموظف / الصندوق مطلوب' };
+    }
+    var storedType = (rawType === 'Income' || rawType === 'إيراد')
+      ? 'Income'
+      : (rawType === 'Transfer' ? 'Transfer' : 'Expense');
+    mainSheet.appendRow(buildMappedRow({
+      id: finalId,
+      date: date,
+      type: storedType,
+      category: category,
+      employee: employee,
+      amount: amount,
+      description: description,
+      branch: branch,
+      targetMonth: targetMonth
+    }));
+    appendedRows.push(mainSheet.getLastRow());
+  }
+
+  SpreadsheetApp.flush();
+
+  try {
+    var logSheet = getOrCreateSetupLogSheet(ss);
+    logAction(
+      logSheet,
+      'ADD_TRANSACTION',
+      'إضافة صف ' + appendedRows.join(',') + ' | المعرف: ' + finalId + ' | المبلغ: ' + amount + ' | الموظف: ' + (employee || sender),
+      'نجاح'
+    );
+  } catch (logErr) {}
+
+  return {
+    success: true,
+    created: true,
+    duplicate: false,
+    id: finalId,
+    rowIndex: appendedRows[0],
+    message: 'تم حفظ الحركة المالية بنجاح في شيت الحركات'
+  };
+}
