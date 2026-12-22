@@ -80,6 +80,9 @@ interface PendingAccrualOption {
 
 interface PreSubmitSummary {
   payload: any;
+  isTransferCreate?: boolean;
+  transferSender?: string;
+  transferReceiver?: string;
   parsedAmount: number;
   effectiveType: string;
   opLabel: string;
@@ -559,16 +562,43 @@ export default function TransactionForm({
       }
     } else {
       try {
-        const result = await gasService.addTransaction(payload);
-        if (result.success) {
-          invalidateCanonicalData();
-          const msg = result.duplicate
-            ? `الحركة مسجلة مسبقاً في السجل برقم: ${result.id} (تم منع التكرار)`
-            : `تم تسجيل العملية وحفظها في Google Sheets بنجاح برقم: ${result.id}`;
-          setStatus({ type: 'success', message: msg });
-          setTimeout(() => onComplete(result), 800);
+        if (summaryToSave.isTransferCreate && summaryToSave.transferSender && summaryToSave.transferReceiver) {
+          const transferResult = await gasService.addTransfer({
+            date: payload.date,
+            sender: summaryToSave.transferSender,
+            receiver: summaryToSave.transferReceiver,
+            branch: payload.branch,
+            category: payload.category,
+            amount: payload.amount,
+            description: payload.description,
+            related_id: payload.related_id
+          });
+          if (transferResult.success) {
+            invalidateCanonicalData();
+            const pairIds = Array.isArray(transferResult.rows) && transferResult.rows.length >= 2
+              ? `${transferResult.rows[0].id} / ${transferResult.rows[1].id}`
+              : String(transferResult.id || '');
+            const refLabel = transferResult.related_id ? ` • مرجع: ${transferResult.related_id}` : '';
+            setStatus({
+              type: 'success',
+              message: `تم تسجيل تحويل العهدة (صادر ووارد) بنجاح برقم: ${pairIds}${refLabel}`
+            });
+            setTimeout(() => onComplete(transferResult), 800);
+          } else {
+            setStatus({ type: 'error', message: transferResult.error || 'فشل حفظ تحويل العهدة في Google Sheets' });
+          }
         } else {
-          setStatus({ type: 'error', message: result.error || 'فشل حفظ العملية في Google Sheets' });
+          const result = await gasService.addTransaction(payload);
+          if (result.success) {
+            invalidateCanonicalData();
+            const msg = result.duplicate
+              ? `الحركة مسجلة مسبقاً في السجل برقم: ${result.id} (تم منع التكرار)`
+              : `تم تسجيل العملية وحفظها في Google Sheets بنجاح برقم: ${result.id}`;
+            setStatus({ type: 'success', message: msg });
+            setTimeout(() => onComplete(result), 800);
+          } else {
+            setStatus({ type: 'error', message: result.error || 'فشل حفظ العملية في Google Sheets' });
+          }
         }
       } catch (err: any) {
         setStatus({ type: 'error', message: err.message || 'حدث خطأ غير متوقع أثناء الحفظ' });
@@ -694,9 +724,10 @@ export default function TransactionForm({
       effectiveType === 'Transfer'
         ? 'Transfer-Out'
         : effectiveType;
-    const relatedId = String(
+    const related_id = String(
       formData.linkedAccrualId ||
       selectedAccrualId ||
+      (transaction as any)?.related_id ||
       (transaction as any)?.relatedId ||
       ''
     ).trim();
@@ -725,7 +756,7 @@ export default function TransactionForm({
           description: finalDescription,
           type: canonicalType,
           amount: parsedAmount,
-          relatedId,
+          related_id,
           targetMonth: formData.hasTargetMonth ? formData.targetMonth : '',
           isAccrual: type === 'Settlement' ? false : formData.isAccrual,
           isSettlement: type === 'Settlement',
@@ -740,7 +771,7 @@ export default function TransactionForm({
           category: finalCategory,
           amount: parsedAmount,
           description: finalDescription,
-          relatedId
+          related_id
         };
 
     // Custody balance & duplicate validation for pre-submit summary
@@ -818,6 +849,9 @@ export default function TransactionForm({
     // Always show pre-submit confirmation summary modal so operators verify accounting impact & balances
     setConfirmSummary({
       payload,
+      isTransferCreate: !isEditMode && type === 'Transfer',
+      transferSender: type === 'Transfer' ? formData.sender.trim() : undefined,
+      transferReceiver: type === 'Transfer' ? formData.receiver.trim() : undefined,
       parsedAmount,
       effectiveType,
       opLabel,

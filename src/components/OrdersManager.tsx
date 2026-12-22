@@ -365,11 +365,16 @@ export default function OrdersManager({
   // Add Item row in modal
   const handleAddItemRow = () => {
     const currentItems = formData.items || [];
+    const nextItemSeq = currentItems.reduce((max, it) => {
+      const m = String(it.id || '').match(/(\d+)$/);
+      const n = m ? parseInt(m[1], 10) : 0;
+      return n > max && n < 1000000 ? n : max;
+    }, 0) + 1;
     setFormData({
       ...formData,
       items: [
         ...currentItems,
-        { id: String(Date.now()), name: '', quantity: 1, unit: 'حبة', unitPrice: 0, totalPrice: 0 }
+        { id: `item-${nextItemSeq}`, name: '', quantity: 1, unit: 'حبة', unitPrice: 0, totalPrice: 0 }
       ]
     });
   };
@@ -443,9 +448,14 @@ export default function OrdersManager({
     const kwTodayStr = getKuwaitTodayISO();
     const cleanItems = (formData.items || []).filter(it => it.name.trim() !== '');
 
+    const nextOrderSeq = orders.reduce((max, o) => {
+      const m = String(o.orderNumber || o.id || '').match(/(\d+)$/);
+      const n = m ? parseInt(m[1], 10) : 0;
+      return n > max && n < 1000000 ? n : max;
+    }, 0) + 1;
     const orderToSave: Order = {
-      id: editingOrder ? editingOrder.id : `ord-${Date.now()}`,
-      orderNumber: formData.orderNumber || `ORD-${Date.now().toString().slice(-4)}`,
+      id: editingOrder ? editingOrder.id : `ORD-${String(nextOrderSeq).padStart(4, '0')}`,
+      orderNumber: formData.orderNumber || `ORD-${String(nextOrderSeq).padStart(4, '0')}`,
       title: formData.title.trim(),
       type: formData.type || 'purchase',
       supplierOrCustomer: formData.supplierOrCustomer.trim(),

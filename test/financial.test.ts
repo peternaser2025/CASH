@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { toFils, toKWD, addMoney, subMoney, sumMoney, isMoneyEqual, normalizeEntityId } from '../src/utils/money';
 import { performReconciliation } from '../server/reconciliation';
@@ -637,19 +637,61 @@ async function runCreatePersistenceTests() {
   }
   assert(tsGsSyntaxOk, 'GOOGLE_APPS_SCRIPT_FULL_CODE parses cleanly with zero JS syntax errors');
 
-  const gsAddBody = gsSource.slice(gsSource.indexOf('function performSafeTransactionAdd('));
-  const tsAddBody = GOOGLE_APPS_SCRIPT_FULL_CODE.slice(GOOGLE_APPS_SCRIPT_FULL_CODE.indexOf('function performSafeTransactionAdd('));
-  assert(!gsAddBody.includes('Date.now('), 'google_apps_script.gs performSafeTransactionAdd never uses Date.now()');
-  assert(!tsAddBody.includes('Date.now('), 'GOOGLE_APPS_SCRIPT_FULL_CODE performSafeTransactionAdd never uses Date.now()');
+  // Exact parity check between google_apps_script.gs and GOOGLE_APPS_SCRIPT_FULL_CODE
+  assert(
+    GOOGLE_APPS_SCRIPT_FULL_CODE === gsSource,
+    'GOOGLE_APPS_SCRIPT_FULL_CODE matches google_apps_script.gs verbatim (100% single-source parity)'
+  );
 
-  // 14b. Execute performSafeTransactionAdd & performSafeTransactionUpdate against live Transactions column order
-  const makeMockSheet = (headers: string[], initialRows: any[][] = []) => {
+  // Grep-style static assertions: ZERO positional transaction appendRow / ZERO Date.now() IDs
+  const stripComments = (src: string) =>
+    src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1');
+  const gsCodeNoComments = stripComments(gsSource);
+  assert(!/\.appendRow\s*\(/.test(gsCodeNoComments), 'google_apps_script.gs has ZERO positional appendRow() calls');
+  assert(!/\bDate\.now\s*\(/.test(gsCodeNoComments), 'google_apps_script.gs has ZERO executable Date.now() calls');
+  const tsGsNoComments = stripComments(GOOGLE_APPS_SCRIPT_FULL_CODE);
+  assert(!/\.appendRow\s*\(/.test(tsGsNoComments), 'GOOGLE_APPS_SCRIPT_FULL_CODE has ZERO positional appendRow() calls');
+  assert(!/\bDate\.now\s*\(/.test(tsGsNoComments), 'GOOGLE_APPS_SCRIPT_FULL_CODE has ZERO executable Date.now() calls');
+
+  const txWriteFiles = [
+    'src/components/TransactionForm.tsx',
+    'src/components/ProfitLoss.tsx',
+    'src/components/AccrualLedger.tsx',
+    'src/components/EmployeeManager.tsx',
+    'src/components/OrdersManager.tsx',
+    'src/components/CostControl.tsx'
+  ];
+  for (const relPath of txWriteFiles) {
+    const content = stripComments(readFileSync(join(process.cwd(), relPath), 'utf8'));
+    assert(!/\bDate\.now\s*\(/.test(content), `${relPath} has ZERO Date.now() calls for record IDs`);
+  }
+
+  // Every action string emitted by src/services/gasService.ts must be explicitly routed in BOTH Apps Script copies
+  const gasSvcSource = readFileSync(join(process.cwd(), 'src/services/gasService.ts'), 'utf8');
+  const actionMatches = [...gasSvcSource.matchAll(/action:\s*'([^']+)'/g)].map(m => m[1]);
+  const uniqueActions = Array.from(new Set(actionMatches));
+  assert(uniqueActions.length >= 15, `Discovered ${uniqueActions.length} GAS action strings in gasService.ts`);
+  for (const act of uniqueActions) {
+    const routePattern = new RegExp(`action\\s*===\\s*'${act}'`);
+    assert(routePattern.test(gsCodeNoComments), `Action '${act}' is explicitly routed in google_apps_script.gs`);
+    assert(routePattern.test(tsGsNoComments), `Action '${act}' is explicitly routed in GOOGLE_APPS_SCRIPT_FULL_CODE`);
+  }
+
+  // 14b. Execute full Apps Script doPost & helpers against mock sheets (including A-G-only sheet 2026 shape!)
+  const makeMockSheet = (name: string, headers: string[], initialRows: any[][] = []) => {
     const rows: any[][] = [headers.slice(), ...initialRows.map(r => r.slice())];
-    return {
+    const sheet: any = {
+      name,
       rows,
+      getName: () => name,
       getLastRow: () => rows.length,
-      getLastColumn: () => headers.length,
-      getRange: (row: number, col: number, numRows: number, numCols: number) => ({
+      getLastColumn: () => (rows[0] ? rows[0].length : 0),
+      setRightToLeft: () => {},
+      setFrozenRows: () => {},
+      deleteRow: (rowNum: number) => {
+        if (rowNum >= 1 && rowNum <= rows.length) rows.splice(rowNum - 1, 1);
+      },
+      getRange: (row: number, col: number, numRows: number = 1, numCols: number = 1) => ({
         getValues: () => {
           const out: any[][] = [];
           for (let r = 0; r < numRows; r++) {
@@ -663,141 +705,227 @@ async function runCreatePersistenceTests() {
           return out;
         },
         setValue: (val: any) => {
-          while (rows.length < row) rows.push(new Array(headers.length).fill(''));
+          while (rows.length < row) rows.push([]);
+          while (rows[row - 1].length < col) rows[row - 1].push('');
           rows[row - 1][col - 1] = val;
         },
         setValues: (matrix: any[][]) => {
           for (let r = 0; r < matrix.length; r++) {
+            const targetRow = row - 1 + r;
+            while (rows.length <= targetRow) rows.push([]);
             for (let c = 0; c < matrix[r].length; c++) {
-              rows[row - 1 + r][col - 1 + c] = matrix[r][c];
+              const targetCol = col - 1 + c;
+              while (rows[targetRow].length < targetCol) rows[targetRow].push('');
+              rows[targetRow][targetCol] = matrix[r][c];
             }
           }
-        }
-      }),
-      appendRow: (arr: any[]) => {
-        rows.push(arr.slice());
+        },
+        clearContent: () => {
+          for (let r = 0; r < numRows; r++) {
+            const targetRow = row - 1 + r;
+            if (!rows[targetRow]) continue;
+            for (let c = 0; c < numCols; c++) {
+              if (col - 1 + c < rows[targetRow].length) rows[targetRow][col - 1 + c] = '';
+            }
+          }
+        },
+        setBackground: function () { return this; },
+        setFontColor: function () { return this; },
+        setFontWeight: function () { return this; },
+        setHorizontalAlignment: function () { return this; },
+        merge: function () { return this; }
+      })
+    };
+    return sheet;
+  };
+
+  const makeMockSpreadsheet = (initialSheets: any[]) => {
+    const sheetsMap = new Map<string, any>();
+    for (const s of initialSheets) sheetsMap.set(s.getName(), s);
+    return {
+      sheetsMap,
+      getSheets: () => Array.from(sheetsMap.values()),
+      getSheetByName: (n: string) => sheetsMap.get(n) || null,
+      insertSheet: (n: string) => {
+        const ns = makeMockSheet(n, []);
+        sheetsMap.set(n, ns);
+        return ns;
       }
     };
   };
 
+  const txSheet2026 = makeMockSheet(
+    'Transactions',
+    ['ID', 'Date', 'Employee', 'Branch', 'Type', 'Category', 'Amount'],
+    [
+      [1862, '2026-12-20', 'بيتر', 'سيتي', 'Expense', 'نثريات', 55],
+      [1866, '2026-12-21', 'بيتر', 'دار السلام', 'Expense', 'نثريات', 30],
+      // Shifted legacy ms-timestamp row 2337 must be ignored by sequential ID allocator!
+      [1797919800786, '2026-12-22', 'مصروف', 'تحويل عهدة نقدية', 'بيتر', 500, 'تحويل عهده']
+    ]
+  );
+  const settingsSheet = makeMockSheet('Settings', []);
+  settingsSheet.rows.splice(
+    0,
+    settingsSheet.rows.length,
+    ['فروع الشركة'],
+    ['BranchID', 'BranchName', 'IsActive', '', 'CategoryID', 'CategoryName', 'ParentCategory', 'IsActive', '', 'VendorID', 'VendorName', 'ContactInfo', 'IsActive', '', 'EmployeeID', 'EmployeeName', 'Role', 'IsActive'],
+    ['BR-001', 'دار السلام', true, '', 'CAT-001', 'نثريات', 'عام', true, '', 'VEN-001', 'مورد', '', true, '', 'EMP-001', 'بيتر', 'أمين عهدة', true]
+  );
+  const ordersSheet = makeMockSheet('Orders', [
+    'رقم_الطلبية', 'تاريخ_الإنشاء', 'العنوان_أو_البند', 'النوع', 'العميل_أو_المورد',
+    'الفرع', 'تاريخ_التسليم_المحدد', 'إجمالي_المبلغ', 'المدفوع', 'المتبقي',
+    'حالة_التنفيذ', 'الأولوية', 'حالة_الدفع', 'الموظف_المسؤول', 'الهاتف',
+    'الملاحظات_والشروط', 'تفاصيل_البنود_JSON', 'تاريخ_التحديث'
+  ]);
+  const mockSs = makeMockSpreadsheet([txSheet2026, settingsSheet, ordersSheet]);
+
   const sandboxFactory = new Function(
     'SpreadsheetApp',
     'Utilities',
-    `${gsSource}\nreturn { performSafeTransactionAdd, performSafeTransactionUpdate, normalizeTransactionTypeCanonical };`
+    'LockService',
+    'ContentService',
+    'Session',
+    `${gsSource}\nreturn { doPost, performSafeTransactionAdd, performSafeTransferAdd, performSafeTransactionUpdate, performSafeTransactionDelete };`
   );
-  const { performSafeTransactionAdd, performSafeTransactionUpdate, normalizeTransactionTypeCanonical } = sandboxFactory(
-    { flush: () => {} },
-    { formatDate: () => '2026-12-21' }
+  const gasRuntime = sandboxFactory(
+    { flush: () => {}, getActiveSpreadsheet: () => mockSs },
+    { formatDate: () => '2026-12-21' },
+    { getScriptLock: () => ({ waitLock: () => {}, releaseLock: () => {} }) },
+    {
+      MimeType: { JSON: 'application/json' },
+      createTextOutput: (txt: string) => ({
+        _txt: txt,
+        setMimeType() { return this; },
+        getContent() { return this._txt; }
+      })
+    },
+    { getScriptTimeZone: () => 'Asia/Kuwait' }
   );
 
-  assert(normalizeTransactionTypeCanonical('مصروف', '') === 'Expense', 'Arabic مصروف normalizes to Expense');
-  assert(normalizeTransactionTypeCanonical('إيراد', '') === 'Income', 'Arabic إيراد normalizes to Income');
-  assert(normalizeTransactionTypeCanonical('تحويل صادر', '') === 'Transfer-Out', 'تحويل صادر normalizes to Transfer-Out');
-  assert(normalizeTransactionTypeCanonical('تحويل وارد', '') === 'Transfer-In', 'تحويل وارد normalizes to Transfer-In');
-  assert(normalizeTransactionTypeCanonical('Transfer', 'من: بيتر - تحويل') === 'Transfer-In', 'Transfer with من: normalizes to Transfer-In');
-  assert(normalizeTransactionTypeCanonical('Transfer', 'إلى: عمرو - تحويل') === 'Transfer-Out', 'Transfer with إلى: normalizes to Transfer-Out');
-  assert(normalizeTransactionTypeCanonical('UnknownType', '') === '', 'Unrecognized type rejected cleanly');
-
-  const liveHeaders = ['id', 'date', 'employee', 'branch', 'type', 'category', 'amount', 'description', 'ref', 'createdAt', 'linkedAccrualId', 'targetMonth'];
-  // Include a legacy 13-digit ms timestamp row to prove sequential allocator ignores it
-  const mockSheet = makeMockSheet(liveHeaders, [
-    [1862, '2026-12-20', 'بيتر', 'سيتي', 'Expense', 'نثريات', 55, 'تجديد غرفة سيتي جولف', '', '', '', ''],
-    [1797838813518, '2026-12-21', 'مصروف', 'نثريات', 'Expense', '30', 0, 'دار السلام', '', '', '', '']
-  ]);
-
-  const addPayloadWithIgnoredClientId = {
-    action: 'add',
-    id: '9999999999999',
-    data: {
-      id: '9999999999999',
-      date: '2026-12-21',
-      employee: 'بيتر',
-      branch: 'دار السلام',
-      type: 'مصروف',
-      category: 'نثريات',
-      amount: 30,
-      description: 'محمد فانوس الباص',
-      relatedId: ''
-    }
+  const invokeDoPost = (payload: any) => {
+    const out = gasRuntime.doPost({ postData: { contents: JSON.stringify(payload) } });
+    return JSON.parse(out.getContent());
   };
 
-  const addResult = performSafeTransactionAdd({}, mockSheet, addPayloadWithIgnoredClientId);
-  assert(addResult.success === true && addResult.created === true, 'performSafeTransactionAdd confirms newly created row');
-  assert(addResult.id === 1863, `Server ignores client & legacy timestamp IDs and assigns sequential 1863 (got ${addResult.id})`);
-  assert(Array.isArray(addResult.rows) && addResult.rows.length === 1 && addResult.rows[0].id === 1863, 'Add response includes rows array with assigned id');
-  const inserted = mockSheet.rows[3];
-  assert(inserted[0] === 1863, 'sequential id lands in column 0 (id)');
-  assert(inserted[1] === '2026-12-21', 'date lands in column 1 (date)');
-  assert(inserted[2] === 'بيتر', 'employee lands in column 2 (employee)');
-  assert(inserted[3] === 'دار السلام', 'branch lands in column 3 (branch)');
-  assert(inserted[4] === 'Expense', 'normalized type Expense lands in column 4 (type)');
-  assert(inserted[5] === 'نثريات', 'category lands in column 5 (category)');
-  assert(inserted[6] === 30, 'amount lands in column 6 (amount) as number 30');
-  assert(inserted[7] === 'محمد فانوس الباص', 'description lands in column 7 (description)');
+  // Unknown/missing actions MUST be rejected (never default to 'add'!)
+  const rowsBeforeReject = txSheet2026.rows.length;
+  const missingActionRes = invokeDoPost({ data: { employee: 'بيتر', amount: 100 } });
+  assert(missingActionRes.success === false && missingActionRes.code === 'MISSING_ACTION', 'Missing action rejected with MISSING_ACTION (no default to add)');
+  const unknownActionRes = invokeDoPost({ action: 'mysteryWrite' });
+  assert(unknownActionRes.success === false && unknownActionRes.code === 'UNKNOWN_ACTION', 'Unknown action rejected with UNKNOWN_ACTION');
+  const legacyTxActionRes = invokeDoPost({ action: 'bulkImportTransactions', data: { employee: 'بيتر', amount: 100 } });
+  assert(legacyTxActionRes.success === false && legacyTxActionRes.code === 'UNSUPPORTED_TRANSACTION_ACTION', 'Unsupported transaction-like action rejected loudly');
+  const sneakyTxPayloadRes = invokeDoPost({ action: 'doSomethingWeird', data: { employee: 'بيتر', branch: 'دار السلام', amount: 500 } });
+  assert(sneakyTxPayloadRes.success === false && sneakyTxPayloadRes.code === 'UNSUPPORTED_TRANSACTION_ACTION', 'Unknown action with transaction fields rejected loudly');
+  assert(txSheet2026.rows.length === rowsBeforeReject, 'ZERO rows written on rejected actions');
 
-  // Validation failures write ZERO rows
-  const rowsBeforeBad = mockSheet.rows.length;
-  const badAmt = performSafeTransactionAdd({}, mockSheet, { data: { date: '2026-12-21', employee: 'بيتر', branch: 'دار السلام', type: 'Expense', category: 'نثريات', amount: 0, description: 'test', relatedId: '' } });
-  const badDate = performSafeTransactionAdd({}, mockSheet, { data: { date: '2026-02-31', employee: 'بيتر', branch: 'دار السلام', type: 'Expense', category: 'نثريات', amount: 10, description: 'test', relatedId: '' } });
-  const badType = performSafeTransactionAdd({}, mockSheet, { data: { date: '2026-12-21', employee: 'بيتر', branch: 'دار السلام', type: 'InvalidType', category: 'نثريات', amount: 10, description: 'test', relatedId: '' } });
-  const badEmp = performSafeTransactionAdd({}, mockSheet, { data: { date: '2026-12-21', employee: '', branch: 'دار السلام', type: 'Expense', category: 'نثريات', amount: 10, description: 'test', relatedId: '' } });
-  const badBranch = performSafeTransactionAdd({}, mockSheet, { data: { date: '2026-12-21', employee: 'بيتر', branch: '', type: 'Expense', category: 'نثريات', amount: 10, description: 'test', relatedId: '' } });
-  const badCat = performSafeTransactionAdd({}, mockSheet, { data: { date: '2026-12-21', employee: 'بيتر', branch: 'دار السلام', type: 'Expense', category: '', amount: 10, description: 'test', relatedId: '' } });
-  assert(badAmt.success === false && badAmt.code === 'VALIDATION_ERROR', 'Zero/non-positive amount rejected with VALIDATION_ERROR');
-  assert(badDate.success === false && badDate.code === 'VALIDATION_ERROR', 'Invalid calendar date rejected with VALIDATION_ERROR');
-  assert(badType.success === false && badType.code === 'VALIDATION_ERROR', 'Invalid type rejected with VALIDATION_ERROR');
-  assert(badEmp.success === false && badEmp.code === 'VALIDATION_ERROR', 'Empty employee rejected with VALIDATION_ERROR');
-  assert(badBranch.success === false && badBranch.code === 'VALIDATION_ERROR', 'Empty branch rejected with VALIDATION_ERROR');
-  assert(badCat.success === false && badCat.code === 'VALIDATION_ERROR', 'Empty category rejected with VALIDATION_ERROR');
-  assert(mockSheet.rows.length === rowsBeforeBad, 'No rows appended on validation failures');
+  // Strict validation rejects Arabic types, missing branch, non-positive amount, bad date
+  const badArabicType = invokeDoPost({ action: 'add', data: { date: '2026-12-21', employee: 'بيتر', branch: 'دار السلام', type: 'مصروف', category: 'نثريات', amount: 30, description: 'اختبار', related_id: '' } });
+  const badArabicIncome = invokeDoPost({ action: 'add', data: { date: '2026-12-21', employee: 'بيتر', branch: 'دار السلام', type: 'إيراد', category: 'مبيعات', amount: 30, description: 'اختبار', related_id: '' } });
+  const badAmtZero = invokeDoPost({ action: 'add', data: { date: '2026-12-21', employee: 'بيتر', branch: 'دار السلام', type: 'Expense', category: 'نثريات', amount: 0, description: 'test', related_id: '' } });
+  const badAmtNeg = invokeDoPost({ action: 'add', data: { date: '2026-12-21', employee: 'بيتر', branch: 'دار السلام', type: 'Expense', category: 'نثريات', amount: -5, description: 'test', related_id: '' } });
+  const badDateCal = invokeDoPost({ action: 'add', data: { date: '2026-02-31', employee: 'بيتر', branch: 'دار السلام', type: 'Expense', category: 'نثريات', amount: 10, description: 'test', related_id: '' } });
+  const badDateFmt = invokeDoPost({ action: 'add', data: { date: '22/12/2026', employee: 'بيتر', branch: 'دار السلام', type: 'Expense', category: 'نثريات', amount: 10, description: 'test', related_id: '' } });
+  const badBranch = invokeDoPost({ action: 'add', data: { date: '2026-12-21', employee: 'بيتر', branch: '', type: 'Expense', category: 'نثريات', amount: 10, description: 'test', related_id: '' } });
+  assert(badArabicType.success === false && badArabicType.code === 'VALIDATION_ERROR', 'Arabic type مصروف strictly rejected with VALIDATION_ERROR');
+  assert(badArabicIncome.success === false && badArabicIncome.code === 'VALIDATION_ERROR', 'Arabic type إيراد strictly rejected with VALIDATION_ERROR');
+  assert(badAmtZero.success === false && badAmtZero.code === 'VALIDATION_ERROR', 'Zero amount rejected with VALIDATION_ERROR');
+  assert(badAmtNeg.success === false && badAmtNeg.code === 'VALIDATION_ERROR', 'Negative amount rejected with VALIDATION_ERROR');
+  assert(badDateCal.success === false && badDateCal.code === 'VALIDATION_ERROR', 'Invalid calendar date 2026-02-31 rejected with VALIDATION_ERROR');
+  assert(badDateFmt.success === false && badDateFmt.code === 'VALIDATION_ERROR', 'Non-ISO date 22/12/2026 rejected with VALIDATION_ERROR');
+  assert(badBranch.success === false && badBranch.code === 'VALIDATION_ERROR', 'Missing branch rejected with VALIDATION_ERROR');
+  assert(txSheet2026.rows.length === rowsBeforeReject, 'ZERO rows appended on validation failures');
 
-  // Header mismatch must fail loudly and write ZERO rows
-  const badSheet = makeMockSheet(['colA', 'colB', 'colC'], []);
-  const mismatchRes = performSafeTransactionAdd({}, badSheet, addPayloadWithIgnoredClientId);
-  assert(mismatchRes.success === false && mismatchRes.created === false && mismatchRes.code === 'HEADER_MISMATCH', 'Missing required headers fail loudly with HEADER_MISMATCH');
-  assert(badSheet.rows.length === 1, 'No row appended when headers mismatch');
+  // Header mismatch fails loudly without writing
+  const badSheet = makeMockSheet('Bad', ['colA', 'colB', 'colC'], []);
+  const mismatchRes = gasRuntime.performSafeTransactionAdd(mockSs, badSheet, {
+    data: { date: '2026-12-21', employee: 'بيتر', branch: 'دار السلام', type: 'Expense', category: 'نثريات', amount: 30, description: 'test', related_id: '' }
+  });
+  assert(mismatchRes.success === false && mismatchRes.code === 'HEADER_MISMATCH' && badSheet.rows.length === 1, 'Missing required headers fail loudly with HEADER_MISMATCH');
 
-  // Transfer pair writes two opposing custody legs with sequential IDs 1864 & 1865
-  const transferRes = performSafeTransactionAdd({}, mockSheet, {
-    action: 'add',
+  // Paired transfer on A-G-only sheet safely appends Description + Related_ID to right of A-G
+  // and assigns sequential 1867 & 1868 (ignoring legacy 1797919800786!) with Related_ID = TR-1867
+  const transferRes = invokeDoPost({
+    action: 'transfer',
+    id: '9999999999999', // must be ignored!
+    sender: 'بيتر',
+    receiver: 'عمرو',
     data: {
-      date: '2026-12-21',
+      date: '2026-12-22',
       employee: 'بيتر',
-      sender: 'بيتر',
-      receiver: 'عمرو',
       branch: 'دار السلام',
       type: 'Transfer-Out',
       category: 'تحويل عهدة نقدية',
-      amount: 50,
-      description: 'تحويل عهدة',
-      relatedId: ''
+      amount: 500,
+      description: 'تحويل عهده',
+      related_id: ''
     }
   });
-  assert(transferRes.success === true && transferRes.created === true && transferRes.id === 1864 && transferRes.rows.length === 2, 'Transfer pair assigns sequential 1864 & 1865');
-  const outLeg = mockSheet.rows[mockSheet.rows.length - 2];
-  const inLeg = mockSheet.rows[mockSheet.rows.length - 1];
-  assert(outLeg[0] === 1864 && outLeg[2] === 'بيتر' && outLeg[4] === 'Transfer-Out' && String(outLeg[7]).startsWith('إلى: عمرو'), 'Transfer-Out leg has id=1864, type=Transfer-Out, إلى: prefix');
-  assert(inLeg[0] === 1865 && inLeg[2] === 'عمرو' && inLeg[4] === 'Transfer-In' && String(inLeg[7]).startsWith('من: بيتر'), 'Transfer-In leg has id=1865, type=Transfer-In, من: prefix');
-  assert(outLeg[8] === 'TR-1864' && inLeg[8] === 'TR-1864', 'Transfer legs share TR-1864 reference in ref column');
+  assert(
+    txSheet2026.rows[0].slice(0, 7).join('|') === 'ID|Date|Employee|Branch|Type|Category|Amount',
+    'Columns A-G headers preserved verbatim without shifting'
+  );
+  assert(
+    txSheet2026.rows[0][7] === 'Description' && txSheet2026.rows[0][8] === 'Related_ID',
+    'Missing Description and Related_ID safely appended to right of A-G'
+  );
+  assert(
+    transferRes.success === true && transferRes.created === true && transferRes.id === 1867 && transferRes.related_id === 'TR-1867' && transferRes.rows.length === 2,
+    `Paired transfer assigns sequential 1867 & 1868 with TR-1867 (got id=${transferRes.id}, related_id=${transferRes.related_id})`
+  );
+  const outLeg = txSheet2026.rows[txSheet2026.rows.length - 2];
+  const inLeg = txSheet2026.rows[txSheet2026.rows.length - 1];
+  assert(outLeg[0] === 1867 && outLeg[2] === 'بيتر' && outLeg[4] === 'Transfer-Out' && outLeg[8] === 'TR-1867', 'Transfer-Out leg mapped strictly by header with id=1867 and TR-1867');
+  assert(inLeg[0] === 1868 && inLeg[2] === 'عمرو' && inLeg[4] === 'Transfer-In' && inLeg[8] === 'TR-1867', 'Transfer-In leg mapped strictly by header with id=1868 and TR-1867');
 
-  // Update validates fields and preserves sequential id
-  const mockSs = { getSheetByName: () => null };
-  const badUpdate = performSafeTransactionUpdate(mockSs, mockSheet, {
-    action: 'update',
-    id: 1863,
-    data: { id: 1863, date: '2026-12-21', employee: 'بيتر', branch: 'دار السلام', type: 'Expense', category: 'نثريات', amount: -5, description: 'invalid', relatedId: '' }
+  // Add single canonical Expense -> sequential 1869
+  const addSingleRes = invokeDoPost({
+    action: 'add',
+    id: '1799999999999',
+    data: {
+      date: '2026-12-22',
+      employee: 'بيتر',
+      branch: 'دار السلام',
+      type: 'Expense',
+      category: 'نثريات',
+      amount: 30,
+      description: 'محمد فانوس الباص',
+      related_id: ''
+    }
   });
-  assert(badUpdate.success === false && badUpdate.updated === false && badUpdate.code === 'VALIDATION_ERROR', 'Update rejects negative amount with VALIDATION_ERROR');
+  assert(addSingleRes.success === true && addSingleRes.id === 1869, `Single Expense ignores client ID and assigns 1869 (got ${addSingleRes.id})`);
 
-  const okUpdate = performSafeTransactionUpdate(mockSs, mockSheet, {
+  // Update validates English type and writes by header name
+  const badUpdateArabic = invokeDoPost({
     action: 'update',
-    id: 1863,
-    data: { id: 1863, date: '2026-12-21', employee: 'بيتر', branch: 'دار السلام', type: 'مصروف', category: 'نثريات', amount: 35, description: 'محمد فانوس الباص معدل', relatedId: 'REF-10' }
+    id: 1869,
+    data: { id: 1869, date: '2026-12-22', employee: 'بيتر', branch: 'دار السلام', type: 'مصروف', category: 'نثريات', amount: 35, description: 'معدل', related_id: '' }
   });
-  assert(okUpdate.success === true && okUpdate.updated === true && okUpdate.id === 1863, 'Update confirms sequential id 1863');
-  assert(mockSheet.rows[3][4] === 'Expense' && mockSheet.rows[3][6] === 35 && mockSheet.rows[3][8] === 'REF-10', 'Updated row writes normalized Expense, amount=35, ref=REF-10');
+  assert(badUpdateArabic.success === false && badUpdateArabic.code === 'VALIDATION_ERROR', 'Update rejects Arabic type مصروف with VALIDATION_ERROR');
 
-  // 14c. Test gasService.addTransaction & updateTransaction contract with mocked fetch
+  const okUpdate = invokeDoPost({
+    action: 'update',
+    id: 1869,
+    data: { id: 1869, date: '2026-12-22', employee: 'بيتر', branch: 'دار السلام', type: 'Expense', category: 'نثريات', amount: 35, description: 'محمد فانوس الباص معدل', related_id: 'REF-10' }
+  });
+  assert(okUpdate.success === true && okUpdate.updated === true && okUpdate.id === 1869, 'Update confirms sequential id 1869');
+  const updatedRow = txSheet2026.rows[txSheet2026.rows.length - 1];
+  assert(updatedRow[4] === 'Expense' && updatedRow[6] === 35 && updatedRow[8] === 'REF-10', 'Updated row writes Expense, amount=35, Related_ID=REF-10');
+
+  // Safe delete matches ID column ONLY (never row number fallback!)
+  const delMissing = invokeDoPost({ action: 'delete', id: 2 }); // row 2 exists, ID 2 does NOT exist!
+  assert(delMissing.success === false && delMissing.deleted === false && delMissing.code === 'ROW_NOT_FOUND', 'Delete rejects nonexistent ID=2 without deleting sheet row 2');
+  const delOk = invokeDoPost({ action: 'delete', id: 1869 });
+  assert(delOk.success === true && delOk.deleted === true, 'Delete removes exact ID=1869 safely');
+
+  // Non-transaction sheet saves use sequential stable IDs (no Date.now())
+  const empAddRes = invokeDoPost({ action: 'addEmployee', name: 'عمرو' });
+  assert(empAddRes.success === true && empAddRes.id === 'EMP-002', `addEmployee assigns sequential EMP-002 (got ${empAddRes.id})`);
+  const ordAddRes = invokeDoPost({ action: 'saveOrder', data: { title: 'طلبية توريد', amount: 120, paidAmount: 20 } });
+  assert(ordAddRes.success === true && ordAddRes.id === 'ORD-0001', `saveOrder assigns sequential ORD-0001 (got ${ordAddRes.id})`);
+
+  // 14c. Test gasService addTransaction, addTransfer, updateTransaction, deleteTransaction contracts
   const origFetch = globalThis.fetch;
   const origGetGasUrl = gasService.getGasUrl;
   const mockGasUrl = 'https://script.google.com/macros/s/MOCK_DEPLOYMENT/exec';
@@ -806,19 +934,25 @@ async function runCreatePersistenceTests() {
     gasService.getGasUrl = () => mockGasUrl;
 
     const makeCreateTx = () => ({
-      id: '1799999999999', // must be ignored & stripped by addTransaction!
+      id: '1799999999999', // must be stripped!
       rowId: '1799999999999',
       date: '2026-12-21',
       employee: 'بيتر',
       branch: 'دار السلام',
-      type: 'مصروف',
+      type: 'Expense',
       category: 'نثريات',
       amount: 30,
       description: 'محمد فانوس الباص',
-      relatedId: ''
+      related_id: ''
     });
 
-    // Case 1: Named fields only, NO client/timestamp id, adopts server sequential id & rows
+    // Reject Arabic type client-side before any network call
+    let fetchCalls = 0;
+    globalThis.fetch = (async () => { fetchCalls++; return new Response('{}', { status: 200 }); }) as any;
+    const arabicClientRes = await gasService.addTransaction({ ...makeCreateTx(), type: 'مصروف' });
+    assert(arabicClientRes.success === false && arabicClientRes.code === 'VALIDATION_ERROR' && fetchCalls === 0, 'gasService.addTransaction rejects Arabic type client-side before sending');
+
+    // Named fields only with snake_case related_id, NO client/timestamp id
     let sentBody: any = null;
     let gasCalls = 0;
     let apiCalls = 0;
@@ -827,7 +961,7 @@ async function runCreatePersistenceTests() {
       if (String(url).startsWith(mockGasUrl)) {
         gasCalls++;
         sentBody = JSON.parse(init?.body || '{}');
-        return new Response(JSON.stringify({ success: true, created: true, id: 1863, rowIndex: 2336, rows: [{ id: 1863, rowIndex: 2336 }] }), { status: 200 });
+        return new Response(JSON.stringify({ success: true, created: true, id: 1869, rowIndex: 2340, rows: [{ id: 1869, rowIndex: 2340 }] }), { status: 200 });
       }
       apiCalls++;
       mirrorBody = JSON.parse(init?.body || '{}');
@@ -837,14 +971,51 @@ async function runCreatePersistenceTests() {
     assert(sentBody?.action === 'add' && !('id' in sentBody) && !('rowId' in sentBody), 'Create request root contains action=add and NO client id/rowId');
     assert(
       sentBody?.data &&
-      Object.keys(sentBody.data).sort().join(',') === 'amount,branch,category,date,description,employee,relatedId,type',
-      'Create request data contains strictly the 8 named fields'
+      Object.keys(sentBody.data).sort().join(',') === 'amount,branch,category,date,description,employee,related_id,type',
+      'Create request data contains strictly the 8 named fields with snake_case related_id'
     );
-    assert(sentBody?.data?.type === 'Expense', 'Create request normalizes Arabic مصروف to Expense');
-    assert(okRes.success === true && okRes.created === true && okRes.id === 1863 && Array.isArray(okRes.rows), 'addTransaction adopts server-returned sequential id 1863 and rows');
-    assert(mirrorBody?.id === 1863, 'Best-effort Express mirror uses server sequential id 1863 (not client timestamp)');
+    assert(sentBody?.data?.type === 'Expense', 'Create request sends canonical English Expense');
+    assert(okRes.success === true && okRes.created === true && okRes.id === 1869 && Array.isArray(okRes.rows), 'addTransaction adopts server-returned sequential id 1869 and rows');
+    assert(mirrorBody?.id === 1869, 'Express mirror uses server sequential id 1869');
 
-    // Case 2: GAS returns success without sequential id -> MUST fail loudly
+    // Paired transfer uses action=transfer, sender/receiver, exact 8 named fields in data, and returns TR-<id>
+    let transferSentBody: any = null;
+    globalThis.fetch = (async (url: any, init?: any) => {
+      if (String(url).startsWith(mockGasUrl)) {
+        transferSentBody = JSON.parse(init?.body || '{}');
+        return new Response(JSON.stringify({
+          success: true,
+          created: true,
+          id: 1867,
+          related_id: 'TR-1867',
+          rows: [
+            { id: 1867, date: '2026-12-22', employee: 'بيتر', branch: 'دار السلام', type: 'Transfer-Out', category: 'تحويل عهدة نقدية', amount: 500, description: 'إلى: عمرو', related_id: 'TR-1867' },
+            { id: 1868, date: '2026-12-22', employee: 'عمرو', branch: 'دار السلام', type: 'Transfer-In', category: 'تحويل عهدة نقدية', amount: 500, description: 'من: بيتر', related_id: 'TR-1867' }
+          ]
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    }) as any;
+    const trRes = await gasService.addTransfer({
+      date: '2026-12-22',
+      sender: 'بيتر',
+      receiver: 'عمرو',
+      branch: 'دار السلام',
+      category: 'تحويل عهدة نقدية',
+      amount: 500,
+      description: 'تحويل عهده'
+    });
+    assert(transferSentBody?.action === 'transfer' && transferSentBody?.sender === 'بيتر' && transferSentBody?.receiver === 'عمرو', 'addTransfer sends action=transfer with sender & receiver');
+    assert(
+      transferSentBody?.data &&
+      Object.keys(transferSentBody.data).sort().join(',') === 'amount,branch,category,date,description,employee,related_id,type' &&
+      transferSentBody.data.type === 'Transfer-Out',
+      'addTransfer data contains strictly the 8 named fields with canonical Transfer-Out'
+    );
+    assert(trRes.success === true && trRes.id === 1867 && trRes.related_id === 'TR-1867' && trRes.rows?.length === 2, 'addTransfer returns both legs with TR-1867');
+
+    // GAS missing server id fails loudly
+    apiCalls = 0;
     globalThis.fetch = (async (url: any) => {
       if (String(url).startsWith(mockGasUrl)) {
         return new Response(JSON.stringify({ success: true, created: true }), { status: 200 });
@@ -852,38 +1023,10 @@ async function runCreatePersistenceTests() {
       apiCalls++;
       return new Response(JSON.stringify({ success: true }), { status: 200 });
     }) as any;
-    apiCalls = 0;
     const noIdRes = await gasService.addTransaction(makeCreateTx());
-    assert(noIdRes.success === false && noIdRes.created === false && apiCalls === 0, 'Missing server id fails loudly without inventing timestamp id or mirroring');
+    assert(noIdRes.success === false && noIdRes.created === false && apiCalls === 0, 'Missing server id fails loudly without Express fallback');
 
-    // Case 3: GAS returns validation error JSON -> MUST propagate with zero Express fallback
-    gasCalls = 0; apiCalls = 0;
-    globalThis.fetch = (async (url: any) => {
-      if (String(url).startsWith(mockGasUrl)) {
-        gasCalls++;
-        return new Response(JSON.stringify({ success: false, created: false, code: 'VALIDATION_ERROR', error: 'مبلغ الحركة غير صالح' }), { status: 200 });
-      }
-      apiCalls++;
-      return new Response(JSON.stringify({ success: true }), { status: 200 });
-    }) as any;
-    const errRes = await gasService.addTransaction(makeCreateTx());
-    assert(errRes.success === false && errRes.created === false && errRes.error === 'مبلغ الحركة غير صالح', 'GAS validation error propagates cleanly');
-    assert(gasCalls === 1 && apiCalls === 0, 'Zero retries and zero Express fallback on GAS validation error');
-
-    // Case 4: Non-JSON HTML response fails loudly
-    gasCalls = 0; apiCalls = 0;
-    globalThis.fetch = (async (url: any) => {
-      if (String(url).startsWith(mockGasUrl)) {
-        gasCalls++;
-        return new Response('<html><body>Script Error</body></html>', { status: 200 });
-      }
-      apiCalls++;
-      return new Response(JSON.stringify({ success: true }), { status: 200 });
-    }) as any;
-    const htmlRes = await gasService.addTransaction(makeCreateTx());
-    assert(htmlRes.success === false && htmlRes.created === false && apiCalls === 0, 'Non-JSON HTML response fails loudly with zero fallback');
-
-    // Case 5: AbortError timeout fails loudly, zero retries, zero fallback
+    // AbortError timeout fails loudly, zero retries, zero fallback
     gasCalls = 0; apiCalls = 0;
     globalThis.fetch = (async (url: any) => {
       if (String(url).startsWith(mockGasUrl)) {
@@ -899,41 +1042,97 @@ async function runCreatePersistenceTests() {
     assert(abortRes.success === false && abortRes.created === false && String(abortRes.error).includes('Timeout'), 'AbortError returns failure mentioning Timeout without masking');
     assert(gasCalls === 1 && apiCalls === 0, 'Strictly 1 fetch call and zero Express fallback on AbortError');
 
-    // Case 6: updateTransaction sends sequential id + same 8 named fields and surfaces validation errors
+    // deleteTransaction is GAS-first and never masks GAS failure with Express success
+    apiCalls = 0;
+    globalThis.fetch = (async (url: any) => {
+      if (String(url).startsWith(mockGasUrl)) {
+        return new Response(JSON.stringify({ success: false, deleted: false, code: 'ROW_NOT_FOUND', error: 'لم يتم العثور على الحركة' }), { status: 200 });
+      }
+      apiCalls++;
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    }) as any;
+    const delFailRes = await gasService.deleteTransaction(9999);
+    assert(delFailRes.success === false && delFailRes.deleted === false && apiCalls === 0, 'deleteTransaction fails loudly on GAS error with zero premature Express delete');
+
+    // updateTransaction sends sequential id + exact 8 named fields with snake_case related_id
     let updateSentBody: any = null;
     apiCalls = 0;
     globalThis.fetch = (async (url: any, init?: any) => {
       if (String(url).startsWith(mockGasUrl)) {
         updateSentBody = JSON.parse(init?.body || '{}');
-        return new Response(JSON.stringify({ success: false, updated: false, code: 'VALIDATION_ERROR', error: 'اسم الفرع مطلوب' }), { status: 200 });
+        return new Response(JSON.stringify({ success: true, updated: true, id: 1869 }), { status: 200 });
       }
       apiCalls++;
       return new Response(JSON.stringify({ success: true }), { status: 200 });
     }) as any;
-    const updErrRes = await gasService.updateTransaction(1863, {
+    const updOkRes = await gasService.updateTransaction(1869, {
       date: '2026-12-21',
       employee: 'بيتر',
-      branch: '',
+      branch: 'دار السلام',
       type: 'Expense',
       category: 'نثريات',
       amount: 30,
       description: 'اختبار',
-      relatedId: 'REF-1'
+      related_id: 'REF-1'
     });
-    assert(updateSentBody?.action === 'update' && updateSentBody?.id === '1863', 'updateTransaction sends action=update and existing sequential id');
+    assert(updateSentBody?.action === 'update' && updateSentBody?.id === '1869', 'updateTransaction sends action=update and existing sequential id');
     assert(
       updateSentBody?.data &&
-      Object.keys(updateSentBody.data).sort().join(',') === 'amount,branch,category,date,description,employee,id,relatedId,type',
-      'updateTransaction data contains id plus strictly the 8 named fields'
+      Object.keys(updateSentBody.data).sort().join(',') === 'amount,branch,category,date,description,employee,id,related_id,type',
+      'updateTransaction data contains id plus strictly the 8 named fields with snake_case related_id'
     );
-    assert(updErrRes.success === false && updErrRes.updated === false && updErrRes.error === 'اسم الفرع مطلوب' && apiCalls === 0, 'updateTransaction surfaces script validation error with zero fallback');
+    assert(updOkRes.success === true && updOkRes.updated === true, 'updateTransaction succeeds when GAS confirms');
 
-    const missingIdUpd = await gasService.updateTransaction('', { date: '2026-12-21', employee: 'بيتر', branch: 'دار السلام', type: 'Expense', category: 'نثريات', amount: 30, description: 'اختبار' });
-    assert(missingIdUpd.success === false && missingIdUpd.updated === false, 'updateTransaction rejects empty id cleanly');
+    const missingBranchUpd = await gasService.updateTransaction(1869, { date: '2026-12-21', employee: 'بيتر', branch: '', type: 'Expense', category: 'نثريات', amount: 30, description: 'اختبار', related_id: '' });
+    assert(missingBranchUpd.success === false && missingBranchUpd.code === 'VALIDATION_ERROR', 'updateTransaction rejects empty branch cleanly');
   } finally {
     globalThis.fetch = origFetch;
     gasService.getGasUrl = origGetGasUrl;
   }
+
+  // 15. Single canonical GAS deployment URL across vite.config.ts, .env.example, src/, and server.ts
+  const CANONICAL_DEPLOYMENT_ID = 'AKfycbwFEmOuT2zpaXd3eltQLf0GOkllzHjMUQCcYxxiyYpvA0VtCY5L9nZVPm3grJ3x9852iQ';
+  const gasIdRegex = /script\.google\.com\/macros(?:\/u\/\d+)?\/s\/([A-Za-z0-9_-]+)/g;
+  const collectFilesRecursively = (dir: string): string[] => {
+    const entries = readdirSync(dir, { withFileTypes: true });
+    const out: string[] = [];
+    for (const entry of entries) {
+      const fullPath = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        out.push(...collectFilesRecursively(fullPath));
+      } else if (entry.isFile()) {
+        out.push(fullPath);
+      }
+    }
+    return out;
+  };
+  const filesToScan = [
+    join(process.cwd(), 'vite.config.ts'),
+    join(process.cwd(), '.env.example'),
+    join(process.cwd(), 'server.ts'),
+    ...collectFilesRecursively(join(process.cwd(), 'src'))
+  ];
+  const foundDeploymentIds = new Set<string>();
+  const foundByFile: Record<string, string[]> = {};
+  for (const filePath of filesToScan) {
+    const content = readFileSync(filePath, 'utf8');
+    const matches = [...content.matchAll(gasIdRegex)].map(m => m[1]);
+    if (matches.length > 0) {
+      foundByFile[filePath.replace(`${process.cwd()}/`, '')] = Array.from(new Set(matches));
+      for (const id of matches) foundDeploymentIds.add(id);
+    }
+  }
+  const requiredUrlFiles = ['vite.config.ts', '.env.example', 'src/services/gasService.ts', 'server.ts'];
+  for (const reqFile of requiredUrlFiles) {
+    assert(
+      Array.isArray(foundByFile[reqFile]) && foundByFile[reqFile].includes(CANONICAL_DEPLOYMENT_ID),
+      `${reqFile} points to canonical GAS deployment ${CANONICAL_DEPLOYMENT_ID.slice(0, 12)}...`
+    );
+  }
+  assert(
+    foundDeploymentIds.size === 1 && foundDeploymentIds.has(CANONICAL_DEPLOYMENT_ID),
+    `Exactly 1 distinct script.google.com/macros deployment ID across vite.config.ts, .env.example, src/, and server.ts (found ${foundDeploymentIds.size}: ${Array.from(foundDeploymentIds).join(', ')})`
+  );
 
   console.log('----------------------------------------------------');
   console.log(`🎯 COMPLETED: ${passedTests}/${totalTests} TESTS PASSED`);

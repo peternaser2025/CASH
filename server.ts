@@ -1020,6 +1020,20 @@ app.get('/api/transactions', (req, res) => {
   });
 });
 
+function getNextSequentialNumericId(items: any[]): number {
+  let maxId = 0;
+  for (const it of items) {
+    const raw = String(it?.id ?? it?.rowId ?? '').trim();
+    if (/^\d+$/.test(raw)) {
+      const n = parseInt(raw, 10);
+      if (n > 0 && n < 1000000000000 && n > maxId) {
+        maxId = n;
+      }
+    }
+  }
+  return maxId + 1;
+}
+
 app.post('/api/transactions', (req, res) => {
   const parsed = transactionSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -1027,9 +1041,13 @@ app.post('/api/transactions', (req, res) => {
   }
 
   const data = parsed.data;
-  const newId = Date.now().toString();
+  const incomingIdRaw = data.id ?? data.rowId;
+  const hasServerId = incomingIdRaw !== undefined && incomingIdRaw !== null && String(incomingIdRaw).trim() !== '';
+  const nextSeqId = getNextSequentialNumericId(serverStore.transactions);
+  const newId = hasServerId ? String(incomingIdRaw).trim() : String(nextSeqId);
   const amountFils = toFils(data.amount);
   const amountKwd = toKWD(amountFils);
+  const relatedIdVal = String(data.related_id ?? data.relatedId ?? '').trim();
 
   // Strict enforcement: department ONLY allowed for branch 'سيتي'
   const isCityBranch = (data.branch || '').trim() === 'سيتي';
@@ -1039,11 +1057,14 @@ app.post('/api/transactions', (req, res) => {
   if (data.type === 'Transfer' && data.sender && data.receiver && data.sender.trim() !== data.receiver.trim()) {
     const senderName = data.sender.trim();
     const receiverName = data.receiver.trim();
+    const outId = hasServerId ? newId : String(nextSeqId);
+    const inId = /^\d+$/.test(outId) ? String(parseInt(outId, 10) + 1) : String(nextSeqId + 1);
+    const transferRef = relatedIdVal || `TR-${outId}`;
 
     // 1. Transaction for sender (Outflow / -)
     const senderTx = {
-      id: newId,
-      rowId: newId,
+      id: outId,
+      rowId: outId,
       date: normalizeExcelDate(data.date) || getKuwaitTodayISO(),
       employee: senderName,
       branch: data.branch || 'الرئيسي',
@@ -1053,6 +1074,8 @@ app.post('/api/transactions', (req, res) => {
       amount: amountKwd,
       amountFils,
       type: 'Transfer-Out',
+      related_id: transferRef,
+      relatedId: transferRef,
       sender: senderName,
       receiver: receiverName,
       targetMonth: data.targetMonth,
@@ -1060,10 +1083,9 @@ app.post('/api/transactions', (req, res) => {
     };
 
     // 2. Transaction for receiver (Inflow / +)
-    const receiverId = (Date.now() + 1).toString();
     const receiverTx = {
-      id: receiverId,
-      rowId: receiverId,
+      id: inId,
+      rowId: inId,
       date: normalizeExcelDate(data.date) || getKuwaitTodayISO(),
       employee: receiverName,
       branch: data.branch || 'الرئيسي',
@@ -1073,6 +1095,8 @@ app.post('/api/transactions', (req, res) => {
       amount: amountKwd,
       amountFils,
       type: 'Transfer-In',
+      related_id: transferRef,
+      relatedId: transferRef,
       sender: senderName,
       receiver: receiverName,
       targetMonth: data.targetMonth,
@@ -1096,13 +1120,13 @@ app.post('/api/transactions', (req, res) => {
     auditService.log({
       action: 'CREATE',
       entityType: 'TRANSACTION',
-      entityId: newId,
+      entityId: outId,
       actor: (req.body && req.body.actor) || 'المستخدم',
       description: `تحويل عهدة نقدية بمبلغ ${amountKwd.toFixed(3)} د.ك من (${senderName}) إلى (${receiverName})`,
       newValue: { senderTx, receiverTx }
     });
 
-    return res.json({ success: true, id: newId, transaction: senderTx, data: senderTx });
+    return res.json({ success: true, id: outId, related_id: transferRef, rows: [senderTx, receiverTx], transaction: senderTx, data: senderTx });
   }
 
   const tx = {
@@ -1117,6 +1141,8 @@ app.post('/api/transactions', (req, res) => {
     amount: amountKwd,
     amountFils,
     type: data.type || 'Expense',
+    related_id: relatedIdVal,
+    relatedId: relatedIdVal,
     targetMonth: data.targetMonth,
     createdAt: new Date().toISOString()
   };
@@ -1262,7 +1288,7 @@ app.put('/api/transactions/:id', (req, res) => {
     effectiveDepartment = null;
   }
 
-  const effectiveId = (previousValue && previousValue.id) || id || updateData.id || Date.now().toString();
+  const effectiveId = (previousValue && previousValue.id) || id || updateData.id || String(getNextSequentialNumericId(serverStore.transactions));
   const effectiveEmployee = (updateData.employee || (previousValue ? previousValue.employee : 'عام') || 'عام').trim();
   const effectiveDate = normalizeExcelDate(updateData.date) || (previousValue ? previousValue.date : new Date().toISOString().split('T')[0]);
   const effectiveType = updateData.type || (previousValue ? previousValue.type : (updateData.income > 0 ? 'Income' : 'Expense'));
@@ -1578,10 +1604,15 @@ app.post('/api/orders', (req, res) => {
   }
 
   const order = parsed.data;
+  const nextOrdSeq = (serverStore.orders || []).reduce((max: number, o: any) => {
+    const m = String(o?.orderNumber || o?.id || '').match(/(\d+)$/);
+    const n = m ? parseInt(m[1], 10) : 0;
+    return n > max && n < 1000000 ? n : max;
+  }, 0) + 1;
   const newOrder = {
     ...order,
-    id: req.body.id || `ord-${Date.now()}`,
-    orderNumber: req.body.orderNumber || `ORD-${new Date().getFullYear()}-${String((serverStore.orders || []).length + 1).padStart(3, '0')}`,
+    id: req.body.id || `ORD-${String(nextOrdSeq).padStart(4, '0')}`,
+    orderNumber: req.body.orderNumber || `ORD-${new Date().getFullYear()}-${String(nextOrdSeq).padStart(4, '0')}`,
     createdAt: req.body.createdAt || new Date().toISOString(),
     updatedAt: new Date().toISOString()
   };
@@ -1706,9 +1737,14 @@ app.get('/api/settlements', (_req, res) => {
 
 app.post('/api/settlements', (req, res) => {
   const settlement = req.body;
+  const nextStlSeq = (serverStore.settlements || []).reduce((max: number, s: any) => {
+    const m = String(s?.id || '').match(/(\d+)$/);
+    const n = m ? parseInt(m[1], 10) : 0;
+    return n > max && n < 1000000 ? n : max;
+  }, 0) + 1;
   const newSettlement = {
     ...settlement,
-    id: settlement.id || `stl-${Date.now()}`,
+    id: settlement.id || `STL-${String(nextStlSeq).padStart(4, '0')}`,
     createdAt: new Date().toISOString()
   };
   serverStore.settlements.unshift(newSettlement);

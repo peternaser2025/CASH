@@ -63,9 +63,13 @@ export default function EmployeeManager({ balances, onRefresh }: EmployeeManager
       statusText = `[زيادة صندوق: +${diff.toFixed(3)} د.ك]`;
       type = 'Income';
     } else {
-      statusText = `[مطابق للرصيد الفعلي 100%]`;
-      type = 'Expense';
-      amount = 0;
+      setStatus({
+        type: 'success',
+        message: `صندوق ${closingModal.employeeName} لشهر ${closingMonth} مطابق للرصيد الفعلي (${actualBal.toFixed(3)} د.ك) ولا توجد تسوية مالية مطلوبة`
+      });
+      setClosingModal({ isOpen: false, employeeName: '', bookBalance: 0 });
+      setIsSavingClosing(false);
+      return;
     }
 
     const description = `إغلاق وتصفية رصيد صندوق شهر ${closingMonth} - الرصيد الدفتري: ${bookBal.toFixed(3)} د.ك | الرصيد الفعلي المجرود: ${actualBal.toFixed(3)} د.ك ${statusText} ${closingNotes ? '- ملاحظات: ' + closingNotes : ''}`;
@@ -78,7 +82,7 @@ export default function EmployeeManager({ balances, onRefresh }: EmployeeManager
       amount,
       type,
       description,
-      relatedId: closingMonth
+      related_id: closingMonth
     });
 
     if (res.success) {

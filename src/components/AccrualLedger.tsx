@@ -442,7 +442,7 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
         category: 'سداد مشتريات آجلة ومستحقات (تسوية التزامات)',
         employee: payingEmployee,
         amount: normalizedPay,
-        relatedId: String(selectedItemForSettlement.id || ''),
+        related_id: String(selectedItemForSettlement.id || ''),
         description: `[سداد مستحقات/آجل - ACCRUAL_REF:${selectedItemForSettlement.id}] [تخص شهر ${originalMonth}] سداد ${settlementMethod} للبند: [${selectedItemForSettlement.category}] - ${selectedItemForSettlement.description}. ${settlementNotes ? 'ملاحظة: ' + settlementNotes : ''}`
       };
 
@@ -522,7 +522,7 @@ export default function AccrualLedger({ branches, categories, employees, onRefre
         employee: newItemData.employee,
         amount: toKWD(toFils(parsedAmt)),
         description: fullDescription,
-        relatedId: ''
+        related_id: ''
       });
 
       if (res && res.success) {

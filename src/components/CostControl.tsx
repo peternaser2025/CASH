@@ -246,8 +246,13 @@ export default function CostControl({ branches, categories, onRefresh }: CostCon
   const handleAddTask = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newTaskTitle.trim()) return;
+    const nextTaskSeq = optimizationTasks.reduce((max, t) => {
+      const m = String(t.id || '').match(/(\d+)$/);
+      const n = m ? parseInt(m[1], 10) : 0;
+      return n > max && n < 1000000 ? n : max;
+    }, 0) + 1;
     const newTask: OptimizationTask = {
-      id: String(Date.now()),
+      id: `task-${nextTaskSeq}`,
       title: newTaskTitle.trim(),
       category: newTaskCat.trim() || 'عام',
       estimatedSavingKWD: Math.max(0, toKWD(toFils(parseFloat(newTaskSaving) || 0))),

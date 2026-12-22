@@ -13,6 +13,10 @@ export const transactionSchema = z.object({
   category: z.string().optional().default('نثريات'),
   description: z.string().optional().default(''),
   date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'التاريخ يجب أن يكون بصيغة YYYY-MM-DD').optional(),
+  id: z.union([z.string(), z.number()]).optional(),
+  rowId: z.union([z.string(), z.number()]).optional(),
+  related_id: z.string().optional(),
+  relatedId: z.string().optional(),
   targetMonth: z.string().optional(),
   sender: z.string().optional(),
   receiver: z.string().optional()

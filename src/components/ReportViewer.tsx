@@ -360,12 +360,21 @@ export default function ReportViewer({
     const incAmt = (isInc || isTransferIn) ? amountVal : 0;
     const expAmt = (isExp || isTransferOut || sourceData.type === 'Transfer') ? amountVal : 0;
 
+    const canonicalType = isTransferIn
+      ? 'Transfer-In'
+      : isTransferOut || sourceData.type === 'Transfer'
+      ? 'Transfer-Out'
+      : isInc
+      ? 'Income'
+      : 'Expense';
+
     const updatedData = {
       ...sourceData,
       amount: amountVal,
       income: incAmt,
       expense: expAmt,
-      type: sourceData.type || (incAmt > 0 ? 'Income' : 'Expense'),
+      type: canonicalType,
+      related_id: String(sourceData.related_id ?? sourceData.relatedId ?? ''),
       targetMonth: sourceData.targetMonth || '',
       isAccrual: sourceData.isAccrual,
       vendorName: sourceData.vendorName,
@@ -842,7 +851,7 @@ export default function ReportViewer({
       description: row.description,
       amount: rowAmount,
       type: isTransfer ? (row.type === 'Transfer-In' ? 'Transfer-In' : 'Transfer-Out') : (isIncome ? 'Income' : 'Expense'),
-      relatedId: String(rawRowObj?.relatedId ?? rawRowObj?.ref ?? rawRowObj?.linkedAccrualId ?? ''),
+      related_id: String(rawRowObj?.related_id ?? rawRowObj?.Related_ID ?? rawRowObj?.relatedId ?? rawRowObj?.ref ?? rawRowObj?.linkedAccrualId ?? ''),
       targetMonth: row.targetMonth || '',
       hasTargetMonth: !!(row.targetMonth && row.targetMonth.trim() !== ''),
       employee: row.employee,
@@ -865,37 +874,29 @@ export default function ReportViewer({
     const rawIdx = (row as any).originalRowIndex !== undefined ? (row as any).originalRowIndex : rowIndex;
     const calculatedRowId = row.id || `row_${rawIdx}`;
 
-    // Immediately remove from local state
-    if (report && Array.isArray(report.rows)) {
-      const newRows = report.rows.filter((r: any, idx: number) => {
-        const p = parseReportRow(r);
-        const rId = (typeof r === 'object' && r !== null ? (r.id || r.rowId) : null) || p.id;
-        return !(rId === calculatedRowId || idx === rawIdx);
-      });
-      setReport({ ...report, rows: newRows });
-    }
-
     setDeletingItem(null);
     showToast('جاري حذف العملية وتحديث الرصيد...', 'info');
 
     try {
       const res = await gasService.deleteTransaction(calculatedRowId, {
         id: calculatedRowId,
-        rowIndex: rawIdx,
-        date: row.date,
-        employee: row.employee,
-        branch: row.branch,
-        category: row.category,
-        amount: row.income > 0 ? row.income : row.expense,
-        description: row.description
+        employee: row.employee
       });
-      if (res && res.success !== false) {
+      if (res && res.success === true && res.deleted !== false) {
+        if (report && Array.isArray(report.rows)) {
+          const newRows = report.rows.filter((r: any, idx: number) => {
+            const p = parseReportRow(r);
+            const rId = (typeof r === 'object' && r !== null ? (r.id || r.rowId) : null) || p.id;
+            return !(rId === calculatedRowId || idx === rawIdx);
+          });
+          setReport({ ...report, rows: newRows });
+        }
         invalidateCanonicalData();
         showToast('تم حذف الحركة المالية وتحديث الرصيد بنجاح', 'success');
         await refreshLiveBalances();
         handleGenerate(true);
       } else {
-        showToast('تعذر تأكيد الحذف مع المصدر، يرجى المحاولة مجدداً.', 'warning');
+        showToast(res?.error || 'تعذر تأكيد الحذف مع المصدر، لم يتم تغيير السجل.', 'error');
       }
     } catch (err: any) {
       showToast('حدث خطأ أثناء حذف العملية من المصدر.', 'error');

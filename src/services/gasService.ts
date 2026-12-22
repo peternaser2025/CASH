@@ -617,7 +617,18 @@ export interface CanonicalTransactionWriteFields {
   category: string;
   amount: number;
   description: string;
-  relatedId: string;
+  related_id: string;
+}
+
+const CANONICAL_WRITE_TYPES = new Set<CanonicalWriteType>([
+  'Expense',
+  'Income',
+  'Transfer-Out',
+  'Transfer-In'
+]);
+
+export function isCanonicalWriteType(rawType: unknown): rawType is CanonicalWriteType {
+  return typeof rawType === 'string' && CANONICAL_WRITE_TYPES.has(rawType as CanonicalWriteType);
 }
 
 export function normalizeGasTransactionType(
@@ -664,15 +675,62 @@ export function normalizeGasTransactionType(
   return 'Expense';
 }
 
+export function validateCanonicalGasWriteFields(fields: {
+  date: string;
+  employee: string;
+  branch: string;
+  type: string;
+  category: string;
+  amount: number;
+  description: string;
+  related_id: string;
+}): string {
+  const dateStr = String(fields.date || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+    return 'تاريخ الحركة غير صالح (يجب أن يكون بصيغة YYYY-MM-DD)';
+  }
+  const [y, m, d] = dateStr.split('-').map(n => parseInt(n, 10));
+  const checkDate = new Date(Date.UTC(y, m - 1, d));
+  if (
+    checkDate.getUTCFullYear() !== y ||
+    checkDate.getUTCMonth() + 1 !== m ||
+    checkDate.getUTCDate() !== d
+  ) {
+    return 'تاريخ الحركة غير موجود في التقويم';
+  }
+  if (!String(fields.employee || '').trim()) {
+    return 'اسم الموظف / الصندوق مطلوب';
+  }
+  if (!String(fields.branch || '').trim()) {
+    return 'اسم الفرع مطلوب';
+  }
+  if (!String(fields.category || '').trim()) {
+    return 'البند / التصنيف مطلوب';
+  }
+  if (!isCanonicalWriteType(fields.type)) {
+    return 'نوع الحركة يجب أن يكون بالإنجليزية فقط: Expense / Income / Transfer-Out / Transfer-In';
+  }
+  if (!Number.isFinite(fields.amount) || fields.amount <= 0) {
+    return 'مبلغ الحركة غير صالح (يجب أن يكون رقماً موجباً أكبر من الصفر)';
+  }
+  const relId = String(fields.related_id || '');
+  if (relId.length > 120 || /[\r\n\t]/.test(relId)) {
+    return 'المرجع المرتبط (related_id) غير صالح';
+  }
+  return '';
+}
+
 export function buildCanonicalGasWriteFields(transaction: any): CanonicalTransactionWriteFields {
   const rawDate = transaction?.date ?? transaction?.Date ?? '';
   const rawEmployee = transaction?.employee ?? transaction?.Employee ?? transaction?.sender ?? '';
   const rawBranch = transaction?.branch ?? transaction?.Branch ?? '';
   const rawCategory = transaction?.category ?? transaction?.Category ?? '';
   const rawDescription = transaction?.description ?? transaction?.Description ?? '';
-  const rawType = transaction?.type ?? transaction?.Type ?? 'Expense';
+  const rawType = String(transaction?.type ?? transaction?.Type ?? '').trim();
   const rawAmount = transaction?.amount ?? transaction?.Amount ?? 0;
   const rawRelatedId =
+    transaction?.related_id ??
+    transaction?.Related_ID ??
     transaction?.relatedId ??
     transaction?.RelatedId ??
     transaction?.linkedAccrualId ??
@@ -686,11 +744,11 @@ export function buildCanonicalGasWriteFields(transaction: any): CanonicalTransac
     date: String(rawDate).trim(),
     employee: String(rawEmployee).trim(),
     branch: String(rawBranch).trim(),
-    type: normalizeGasTransactionType(rawType, rawDescription),
+    type: rawType as CanonicalWriteType,
     category: String(rawCategory).trim(),
     amount: normalizedAmount,
     description: String(rawDescription).trim(),
-    relatedId: String(rawRelatedId ?? '').trim()
+    related_id: String(rawRelatedId ?? '').trim()
   };
 }
 
@@ -1104,11 +1162,21 @@ export const gasService = {
 
   // WRITE OPERATION: STRICTLY ZERO AUTOMATIC RETRIES
   // Source of truth rule: when GAS URL is configured, NEVER write locally before GAS confirms,
-  // send named fields only with NO client/timestamp ID, and adopt the server-assigned sequential ID.
+  // send named fields only with NO client/timestamp ID, canonical English type only,
+  // and adopt the server-assigned sequential ID.
   async addTransaction(
     transaction: any
-  ): Promise<{ success: boolean; created?: boolean; duplicate?: boolean; id?: number | string; rowIndex?: number; rows?: any[]; error?: string; data?: any }> {
+  ): Promise<{ success: boolean; created?: boolean; duplicate?: boolean; id?: number | string; rowIndex?: number; rows?: any[]; error?: string; code?: string; data?: any }> {
     const namedFields = buildCanonicalGasWriteFields(transaction);
+    const validationError = validateCanonicalGasWriteFields(namedFields);
+    if (validationError) {
+      return {
+        success: false,
+        created: false,
+        code: 'VALIDATION_ERROR',
+        error: validationError
+      };
+    }
 
     const activeUrl = this.getGasUrl();
     if (!activeUrl || activeUrl.includes('...')) {
@@ -1146,6 +1214,7 @@ export const gasService = {
         return {
           success: false,
           created: false,
+          code: parsed.code,
           error:
             parsed.error ||
             `فشل حفظ الحركة الجديدة في Google Sheets (HTTP ${response.status}). لم يتم اعتماد العملية.`
@@ -1184,8 +1253,171 @@ export const gasService = {
     } catch (error: any) {
       console.error('Error adding transaction to GAS:', error);
       const errMsg = error?.name === 'AbortError'
-        ? 'انتهت مهلة الاتصال بـ Google Sheets أثناء الحفظ (AbortError). لم يتم تأكيد العملية — يرجى فحص سجل الحركات قبل إعادة الإرسال لتجنب التكرار.'
+        ? 'انتهت مهلة الاتصال بـ Google Sheets أثناء الحفظ (Timeout / AbortError). لم يتم تأكيد العملية — يرجى فحص سجل الحركات قبل إعادة الإرسال لتجنب التكرار.'
         : (error?.message || 'تعذر الاتصال بـ Google Sheets لحفظ الحركة الجديدة. يرجى التأكد من نشر السكريبت بصلاحية "Anyone" والإنترنت.');
+      return {
+        success: false,
+        created: false,
+        error: errMsg
+      };
+    }
+  },
+
+  // WRITE OPERATION: ATOMIC PAIRED CUSTODY TRANSFER (ZERO AUTOMATIC RETRIES)
+  // Sends canonical named fields for the outgoing leg plus explicit sender/receiver
+  // so Apps Script creates Transfer-Out + Transfer-In atomically with sequential IDs and Related_ID = TR-<outId>.
+  async addTransfer(transfer: {
+    date: string;
+    sender: string;
+    receiver: string;
+    branch: string;
+    category?: string;
+    amount: number;
+    description?: string;
+    related_id?: string;
+  }): Promise<{
+    success: boolean;
+    created?: boolean;
+    id?: number | string;
+    related_id?: string;
+    rowIndex?: number;
+    rows?: any[];
+    code?: string;
+    error?: string;
+  }> {
+    const sender = String(transfer?.sender || '').trim();
+    const receiver = String(transfer?.receiver || '').trim();
+    if (!sender || !receiver) {
+      return {
+        success: false,
+        created: false,
+        code: 'VALIDATION_ERROR',
+        error: 'يرجى تحديد الموظف المرسل والموظف المستلم لعملية التحويل'
+      };
+    }
+    if (normalizeEntityName(sender) === normalizeEntityName(receiver)) {
+      return {
+        success: false,
+        created: false,
+        code: 'VALIDATION_ERROR',
+        error: 'لا يمكن تحويل العهدة لنفس الموظف (المرسل والمستلم متطابقان)'
+      };
+    }
+
+    const namedFields = buildCanonicalGasWriteFields({
+      date: transfer.date,
+      employee: sender,
+      branch: transfer.branch,
+      type: 'Transfer-Out',
+      category: String(transfer.category || 'تحويل عهدة نقدية').trim(),
+      amount: transfer.amount,
+      description: String(transfer.description || `تحويل عهدة نقدية من ${sender} إلى ${receiver}`).trim(),
+      related_id: String(transfer.related_id || '').trim()
+    });
+
+    const validationError = validateCanonicalGasWriteFields(namedFields);
+    if (validationError) {
+      return {
+        success: false,
+        created: false,
+        code: 'VALIDATION_ERROR',
+        error: validationError
+      };
+    }
+
+    const activeUrl = this.getGasUrl();
+    if (!activeUrl || activeUrl.includes('...')) {
+      const serverRes = await apiService.addTransaction({
+        ...namedFields,
+        type: 'Transfer',
+        sender,
+        receiver
+      });
+      this.clearCache();
+      return serverRes;
+    }
+
+    try {
+      const response = await fetchWriteWithTimeoutNoRetry(
+        activeUrl,
+        {
+          method: 'POST',
+          mode: 'cors',
+          redirect: 'follow',
+          headers: {
+            'Content-Type': 'text/plain;charset=utf-8',
+          },
+          body: JSON.stringify({
+            action: 'transfer',
+            sender,
+            receiver,
+            data: namedFields
+          }),
+        },
+        25000
+      );
+      const text = await response.text();
+      const parsed = safeParseGasResponse(text, response.ok, true);
+
+      const confirmed =
+        response.ok &&
+        parsed.success === true &&
+        parsed.created !== false;
+
+      if (!confirmed) {
+        return {
+          success: false,
+          created: false,
+          code: parsed.code,
+          error:
+            parsed.error ||
+            `فشل حفظ تحويل العهدة في Google Sheets (HTTP ${response.status}). لم يتم اعتماد العملية.`
+        };
+      }
+
+      const rowsArr = Array.isArray(parsed.rows) ? parsed.rows : [];
+      const outId = parsed.id ?? rowsArr[0]?.id;
+      const hasServerId = outId !== undefined && outId !== null && String(outId).trim() !== '';
+      if (!hasServerId || rowsArr.length < 2) {
+        return {
+          success: false,
+          created: false,
+          error: 'لم يُعد الخادم طرفي التحويل (Transfer-Out / Transfer-In) بالمعرفات التسلسلية. يرجى فحص سجل الحركات قبل إعادة الإرسال.'
+        };
+      }
+
+      this.clearCache();
+      // Mirror both confirmed legs to Express using server-assigned IDs (best effort)
+      try {
+        for (const r of rowsArr) {
+          apiService.addTransaction({
+            id: r.id,
+            rowId: r.id,
+            date: r.date,
+            employee: r.employee,
+            branch: r.branch,
+            type: r.type,
+            category: r.category,
+            amount: r.amount,
+            description: r.description,
+            related_id: r.related_id ?? r.relatedId ?? ''
+          }).catch(() => {});
+        }
+      } catch {}
+
+      return {
+        ...parsed,
+        success: true,
+        created: true,
+        id: outId,
+        related_id: parsed.related_id ?? parsed.relatedId ?? rowsArr[0]?.related_id ?? `TR-${outId}`,
+        rows: rowsArr
+      };
+    } catch (error: any) {
+      console.error('Error adding transfer to GAS:', error);
+      const errMsg = error?.name === 'AbortError'
+        ? 'انتهت مهلة الاتصال بـ Google Sheets أثناء التحويل (Timeout / AbortError). لم يتم تأكيد العملية — يرجى فحص سجل الحركات قبل إعادة الإرسال لتجنب التكرار.'
+        : (error?.message || 'تعذر الاتصال بـ Google Sheets لحفظ التحويل.');
       return {
         success: false,
         created: false,
@@ -1381,14 +1613,15 @@ export const gasService = {
   },
 
   // WRITE OPERATION: STRICTLY ZERO AUTOMATIC RETRIES
-  async addEmployee(name: string): Promise<{ success: boolean; error?: string }> {
-    try {
-      apiService.addEmployee(name).catch(() => {});
-    } catch {}
-
+  // Source of truth rule: GAS-first, never mirror before GAS confirms or mask GAS failures.
+  async addEmployee(name: string): Promise<{ success: boolean; id?: string; error?: string }> {
+    const cleanName = String(name || '').trim();
+    if (!cleanName) {
+      return { success: false, error: 'اسم الموظف أو الصندوق مطلوب' };
+    }
     const activeUrl = this.getGasUrl();
     if (!activeUrl || activeUrl.includes('...')) {
-      return await apiService.addEmployee(name);
+      return await apiService.addEmployee(cleanName);
     }
     try {
       const response = await fetchWriteWithTimeoutNoRetry(activeUrl, {
@@ -1398,26 +1631,32 @@ export const gasService = {
         headers: {
           'Content-Type': 'text/plain;charset=utf-8',
         },
-        body: JSON.stringify({ action: 'addEmployee', name }),
+        body: JSON.stringify({ action: 'addEmployee', name: cleanName }),
       }, 20000);
       const text = await response.text();
+      const parsed = safeParseGasResponse(text, response.ok, true);
+      if (!response.ok || parsed.success !== true) {
+        return { success: false, error: parsed.error || `فشل إضافة الموظف في Google Sheets (HTTP ${response.status})` };
+      }
       this.clearCache();
-      return safeParseGasResponse(text, response.ok);
-    } catch (error) {
+      try { apiService.addEmployee(cleanName).catch(() => {}); } catch {}
+      return parsed;
+    } catch (error: any) {
       console.error('Error adding employee:', error);
-      return await apiService.addEmployee(name);
+      return { success: false, error: error?.message || 'تعذر الاتصال بـ Google Sheets لإضافة الموظف' };
     }
   },
 
   // WRITE OPERATION: STRICTLY ZERO AUTOMATIC RETRIES
+  // Source of truth rule: GAS-first, never mirror before GAS confirms or mask GAS failures.
   async deleteEmployee(name: string): Promise<{ success: boolean; error?: string }> {
-    try {
-      apiService.deleteEmployee(name).catch(() => {});
-    } catch {}
-
+    const cleanName = String(name || '').trim();
+    if (!cleanName) {
+      return { success: false, error: 'اسم الموظف أو الصندوق مطلوب' };
+    }
     const activeUrl = this.getGasUrl();
     if (!activeUrl || activeUrl.includes('...')) {
-      return await apiService.deleteEmployee(name);
+      return await apiService.deleteEmployee(cleanName);
     }
     try {
       const response = await fetchWriteWithTimeoutNoRetry(activeUrl, {
@@ -1427,14 +1666,19 @@ export const gasService = {
         headers: {
           'Content-Type': 'text/plain;charset=utf-8',
         },
-        body: JSON.stringify({ action: 'deleteEmployee', name }),
+        body: JSON.stringify({ action: 'deleteEmployee', name: cleanName }),
       }, 20000);
       const text = await response.text();
+      const parsed = safeParseGasResponse(text, response.ok, true);
+      if (!response.ok || parsed.success !== true) {
+        return { success: false, error: parsed.error || `فشل تعطيل الموظف في Google Sheets (HTTP ${response.status})` };
+      }
       this.clearCache();
-      return safeParseGasResponse(text, response.ok);
-    } catch (error) {
+      try { apiService.deleteEmployee(cleanName).catch(() => {}); } catch {}
+      return parsed;
+    } catch (error: any) {
       console.error('Error deleting employee:', error);
-      return await apiService.deleteEmployee(name);
+      return { success: false, error: error?.message || 'تعذر الاتصال بـ Google Sheets لتعطيل الموظف' };
     }
   },
 
@@ -1443,7 +1687,7 @@ export const gasService = {
   async updateTransaction(
     id: number | string,
     transaction: any
-  ): Promise<{ success: boolean; updated?: boolean; updatedRow?: number; id?: number | string; error?: string; data?: any }> {
+  ): Promise<{ success: boolean; updated?: boolean; updatedRow?: number; id?: number | string; code?: string; error?: string; data?: any }> {
     const rawTargetId = transaction?.id ?? transaction?.rowId ?? id;
     const targetId = rawTargetId !== undefined && rawTargetId !== null ? String(rawTargetId).trim() : '';
     if (!targetId) {
@@ -1463,6 +1707,15 @@ export const gasService = {
         : Boolean(targetId && !/^row_\d+$/i.test(targetId));
 
     const namedFields = buildCanonicalGasWriteFields(transaction);
+    const validationError = validateCanonicalGasWriteFields(namedFields);
+    if (validationError) {
+      return {
+        success: false,
+        updated: false,
+        code: 'VALIDATION_ERROR',
+        error: validationError
+      };
+    }
     const payloadData = {
       id: targetId,
       ...namedFields
@@ -1543,13 +1796,21 @@ export const gasService = {
   },
 
   // WRITE OPERATION: STRICTLY ZERO AUTOMATIC RETRIES
-  async deleteTransaction(id: number | string, extraMeta?: any): Promise<{ success: boolean; error?: string; data?: any }> {
-    const targetId = String(extraMeta?.id || extraMeta?.rowId || extraMeta?.rowIndex || id);
-    const serverRes = await apiService.deleteTransaction(targetId);
-    this.clearCache();
+  // Source of truth rule: GAS-first delete, never delete locally or mask failure before GAS confirms.
+  async deleteTransaction(id: number | string, extraMeta?: any): Promise<{ success: boolean; deleted?: boolean; error?: string; data?: any }> {
+    const targetId = String(extraMeta?.id ?? extraMeta?.rowId ?? id ?? '').trim();
+    if (!targetId) {
+      return {
+        success: false,
+        deleted: false,
+        error: 'معرّف الحركة غير موجود — تعذر تنفيذ الحذف.'
+      };
+    }
 
     const activeUrl = this.getGasUrl();
     if (!activeUrl || activeUrl.includes('...')) {
+      const serverRes = await apiService.deleteTransaction(targetId);
+      this.clearCache();
       return serverRes;
     }
 
@@ -1564,25 +1825,28 @@ export const gasService = {
         body: JSON.stringify({
           action: 'delete',
           id: targetId,
-          rowId: targetId,
-          rowIndex: extraMeta?.rowIndex || targetId,
-          ...extraMeta
+          employee: extraMeta?.employee || ''
         }),
       }, 20000);
       const text = await response.text();
-      this.clearCache();
-      const parsed = safeParseGasResponse(text, response.ok);
-      if (parsed.success) return parsed;
-      if (serverRes && serverRes.success) {
-        return { success: true, data: serverRes };
+      const parsed = safeParseGasResponse(text, response.ok, true);
+      if (!response.ok || parsed.success !== true || parsed.deleted === false) {
+        return {
+          success: false,
+          deleted: false,
+          error: parsed.error || `فشل حذف الحركة في Google Sheets (HTTP ${response.status}). لم يتم حذف السجل.`
+        };
       }
-      return parsed;
+      this.clearCache();
+      try {
+        apiService.deleteTransaction(targetId).catch(err => {
+          console.warn('Express mirror delete warning:', err);
+        });
+      } catch {}
+      return { ...parsed, success: true, deleted: true };
     } catch (error: any) {
       console.error('Error deleting transaction in GAS:', error);
-      if (serverRes && serverRes.success) {
-        return { success: true, data: serverRes };
-      }
-      return { success: false, error: error?.message || 'تعذر حذف الحركة في Google Sheets' };
+      return { success: false, deleted: false, error: error?.message || 'تعذر حذف الحركة في Google Sheets' };
     }
   },
 
@@ -1636,20 +1900,23 @@ export const gasService = {
   },
 
   // WRITE OPERATION: STRICTLY ZERO AUTOMATIC RETRIES
+  // Source of truth rule: GAS-first settings save, mirror to Express only after confirmation.
   async updateSettings(branchesOrSettings: any, maybeCategories?: string[]): Promise<{ success: boolean; error?: string }> {
     let payload: any = {};
+    let mirrorFn: (() => void) | null = null;
     if (Array.isArray(branchesOrSettings) && Array.isArray(maybeCategories)) {
       payload = { action: 'updateSettings', branches: branchesOrSettings, categories: maybeCategories };
-      apiService.updateSettings(branchesOrSettings, maybeCategories).catch(() => {});
+      mirrorFn = () => { apiService.updateSettings(branchesOrSettings, maybeCategories).catch(() => {}); };
     } else if (typeof branchesOrSettings === 'object' && branchesOrSettings !== null) {
       payload = { action: 'updateSettings', settings: branchesOrSettings, ...branchesOrSettings };
-      apiService.updateFullSettings(branchesOrSettings).catch(() => {});
+      mirrorFn = () => { apiService.updateFullSettings(branchesOrSettings).catch(() => {}); };
     } else {
       payload = { action: 'updateSettings' };
     }
 
     const activeUrl = this.getGasUrl();
     if (!activeUrl || activeUrl.includes('...')) {
+      if (mirrorFn) mirrorFn();
       return { success: true };
     }
     try {
@@ -1663,8 +1930,15 @@ export const gasService = {
         body: JSON.stringify(payload),
       }, 20000);
       const text = await response.text();
+      const parsed = safeParseGasResponse(text, response.ok, true);
+      if (!response.ok || parsed.success !== true) {
+        return { success: false, error: parsed.error || `تعذر حفظ الإعدادات في Google Sheets (HTTP ${response.status})` };
+      }
       this.clearCache();
-      return safeParseGasResponse(text, response.ok);
+      if (mirrorFn) {
+        try { mirrorFn(); } catch {}
+      }
+      return parsed;
     } catch (error: any) {
       console.error('Error updating settings in GAS:', error);
       return { success: false, error: error?.message || 'تعذر حفظ الإعدادات في Google Sheets' };

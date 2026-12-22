@@ -1374,11 +1374,13 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
           date: dateVal,
           branch: branchVal,
           employee: empVal,
-          type: typeVal,
+          type: (typeVal === 'Income' || typeVal === 'Expense' || typeVal === 'Transfer-Out' || typeVal === 'Transfer-In')
+            ? typeVal
+            : (String(typeVal).includes('ايراد') || String(typeVal).includes('إيراد') ? 'Income' : 'Expense'),
           category: catVal,
           amount: cleanAmt,
           description: descVal,
-          relatedId: String((targetRow as any)?.Related_ID ?? (targetRow as any)?.relatedId ?? (targetRow as any)?.ref ?? ''),
+          related_id: String((targetRow as any)?.Related_ID ?? (targetRow as any)?.related_id ?? (targetRow as any)?.relatedId ?? (targetRow as any)?.ref ?? ''),
           targetMonth: periodKey,
           isExcluded: isExclVal
         };
@@ -1415,11 +1417,13 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
           date: dateVal,
           employee: empVal,
           branch: branchVal,
-          type: typeVal,
+          type: (typeVal === 'Income' || typeVal === 'Expense' || typeVal === 'Transfer-Out' || typeVal === 'Transfer-In')
+            ? typeVal
+            : (String(typeVal).includes('ايراد') || String(typeVal).includes('إيراد') ? 'Income' : 'Expense'),
           category: catVal,
           amount: cleanAmt,
           description: descVal,
-          relatedId: ''
+          related_id: ''
         });
         if (!gasRes || gasRes.success !== true || gasRes.id === undefined || gasRes.id === null || String(gasRes.id).trim() === '') {
           toast(`❌ ${gasRes?.error || 'تعذر حفظ الحركة في Google Sheets — لم يتم اعتماد العملية.'}`);
@@ -1482,8 +1486,14 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
     }
     try {
       const idToDelete = String(row.ID || row._uid);
-      await apiService.deleteTransaction(idToDelete);
-      gasService.deleteTransaction(idToDelete).catch(() => {});
+      const gasRes = await gasService.deleteTransaction(idToDelete, {
+        id: idToDelete,
+        employee: row.Employee
+      });
+      if (!gasRes || gasRes.success !== true || gasRes.deleted === false) {
+        toast(`❌ ${gasRes?.error || 'تعذر حذف المعاملة في Google Sheets — لم يتم تغيير السجل.'}`);
+        return;
+      }
       const updated = allData.filter(r => r._uid !== pendingDeleteUid);
       setAllData(updated);
       saveCurrentMonthState(false, updated);
@@ -1545,7 +1555,7 @@ export default function ProfitLoss({ branches: propBranches = [], categories = [
         category: catVal,
         amount: cleanAmt,
         description: descVal,
-        relatedId: ''
+        related_id: ''
       });
       if (!gasRes || gasRes.success !== true || gasRes.id === undefined || gasRes.id === null || String(gasRes.id).trim() === '') {
         toast(`❌ ${gasRes?.error || 'تعذر حفظ الإيراد في Google Sheets — لم يتم اعتماد العملية.'}`);
