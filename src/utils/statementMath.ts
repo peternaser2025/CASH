@@ -320,13 +320,6 @@ export interface StatementMetricsResult {
   allPeriodComputedRows: ComputedStatementRow[];
 }
 
-export interface StatementOpeningBalanceEntry {
-  employee: string;
-  openingBalance: number;
-  effectiveDate?: string;
-  isActive?: boolean;
-}
-
 /**
  * Full-history statement & reconciliation calculator (single source of truth).
  * Must always receive the FULL unfiltered transaction history so opening balance,
@@ -336,11 +329,8 @@ export const computeStatementMetrics = (params: {
   rawRows: StatementRowWithIndex[];
   filters: StatementScopeFilters;
   liveEmployeeBalance?: number | null;
-  openingBalances?: StatementOpeningBalanceEntry[];
-}): StatementMetricsResult & {
-  appliedOpeningCutoff: { employee: string; openingBalance: number; effectiveDate: string } | null;
-} => {
-  const { rawRows, filters, liveEmployeeBalance = null, openingBalances = [] } = params;
+}): StatementMetricsResult => {
+  const { rawRows, filters, liveEmployeeBalance = null } = params;
   const normStartDate = toStrictIsoDate(filters.startDate);
   const normEndDate = toStrictIsoDate(filters.endDate);
 
@@ -380,23 +370,7 @@ export const computeStatementMetrics = (params: {
     return (a.originalRowIndex ?? 0) - (b.originalRowIndex ?? 0);
   });
 
-  let appliedOpeningCutoff: { employee: string; openingBalance: number; effectiveDate: string } | null = null;
   let openingBalanceFils = 0;
-  if (hasEmployeeFilter && Array.isArray(openingBalances) && openingBalances.length > 0) {
-    const matchedOb = openingBalances.find(
-      ob => ob && ob.isActive !== false && isMatchingEntityName(ob.employee, filters.employee)
-    );
-    if (matchedOb && Number.isFinite(matchedOb.openingBalance)) {
-      const effDate = toStrictIsoDate(matchedOb.effectiveDate || '');
-      openingBalanceFils = toFils(matchedOb.openingBalance);
-      appliedOpeningCutoff = {
-        employee: matchedOb.employee,
-        openingBalance: toKWD(openingBalanceFils),
-        effectiveDate: effDate
-      };
-    }
-  }
-
   let priorRowCount = 0;
   let subsequentNetFils = 0;
   let subsequentRowCount = 0;
@@ -410,18 +384,10 @@ export const computeStatementMetrics = (params: {
   let periodUnpaidAccrualsFils = 0;
 
   const periodRows: StatementRowWithIndex[] = [];
-  const cutoffDate = appliedOpeningCutoff?.effectiveDate || '';
 
   for (const row of sortedEntityRows) {
     const iso = toStrictIsoDate(row.date);
     if (!iso) undatedRowCount += 1;
-
-    // When an active Settings opening-balance cutoff applies for this employee,
-    // ignore all rows strictly prior to effectiveDate (and undated rows) since they
-    // are already encapsulated inside OpeningBalance.
-    if (cutoffDate && (!iso || iso < cutoffDate)) {
-      continue;
-    }
 
     if (normStartDate && iso && iso < normStartDate) {
       openingBalanceFils += calculateRowCashFlow(row).netCashFils;
@@ -541,7 +507,6 @@ export const computeStatementMetrics = (params: {
     isPeriodIdentityReconciled,
     isLiveIdentityReconciled,
 
-    allPeriodComputedRows,
-    appliedOpeningCutoff
+    allPeriodComputedRows
   };
 };

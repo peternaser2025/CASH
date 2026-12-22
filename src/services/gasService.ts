@@ -85,105 +85,8 @@ export function parseBalancesPayload(data: unknown): EmployeeBalance[] {
   return Array.from(map.values());
 }
 
-export interface OpeningBalanceConfig {
-  employee: string;
-  openingBalance: number;
-  effectiveDate?: string;
-  isActive?: boolean;
-}
-
-function normalizeIsoDateForCutoff(rawDate: unknown): string {
-  const raw = String(rawDate ?? '').trim();
-  if (!raw) return '';
-  // Full ISO timestamp with timezone offset (e.g. 2026-12-21T21:00:00.000Z == 2026-12-22 in Asia/Kuwait)
-  if (/^\d{4}-\d{2}-\d{2}T.*(Z|[+-]\d{2}:?\d{2})$/i.test(raw)) {
-    const dt = new Date(raw);
-    if (!Number.isNaN(dt.getTime())) {
-      try {
-        return new Intl.DateTimeFormat('en-CA', {
-          timeZone: 'Asia/Kuwait',
-          year: 'numeric',
-          month: '2-digit',
-          day: '2-digit'
-        }).format(dt);
-      } catch {
-        return raw.slice(0, 10);
-      }
-    }
-  }
-  const s = raw.split('T')[0].split(' ')[0];
-  if (!s) return '';
-  const mIso = s.match(/^(\d{4})[/-](\d{1,2})[/-](\d{1,2})$/);
-  if (mIso) {
-    return `${mIso[1]}-${mIso[2].padStart(2, '0')}-${mIso[3].padStart(2, '0')}`;
-  }
-  const mDmy = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
-  if (mDmy) {
-    return `${mDmy[3]}-${mDmy[2].padStart(2, '0')}-${mDmy[1].padStart(2, '0')}`;
-  }
-  return '';
-}
-
-function parseOpeningActiveFlag(val: unknown): boolean {
-  if (val === true || val === 1) return true;
-  if (val === false || val === 0) return false;
-  const s = String(val ?? '').trim().toLowerCase();
-  if (!s) return true;
-  if (s === 'false' || s === '0' || s === 'no' || s === 'n' || s === 'لا' || s === 'غير مفعل') return false;
-  if (s === 'true' || s === '1' || s === 'yes' || s === 'y' || s === 'نعم' || s === 'مفعل') return true;
-  return true;
-}
-
-export function parseOpeningBalancesPayload(rawList: unknown): OpeningBalanceConfig[] {
-  if (!Array.isArray(rawList)) return [];
-  const result: OpeningBalanceConfig[] = [];
-  for (const item of rawList) {
-    if (!item || typeof item !== 'object') continue;
-    const obj = item as Record<string, unknown>;
-    const employee = String(obj.employee ?? obj.name ?? obj['الموظف'] ?? '').trim();
-    if (!employee || isIgnoredSheetName(employee)) continue;
-    const rawBal = obj.openingBalance ?? obj.balance ?? obj['الرصيد الافتتاحي'];
-    const numBal = typeof rawBal === 'number'
-      ? rawBal
-      : parseFloat(String(rawBal ?? '').replace(/[−–—]/g, '-').replace(/[,٬\s]/g, ''));
-    if (!Number.isFinite(numBal)) continue;
-    const effRaw = obj.effectiveDate ?? obj.openingDate ?? obj['تاريخ السريان'] ?? '';
-    const effectiveDate = normalizeIsoDateForCutoff(effRaw);
-    const activeRaw = obj.isActive ?? obj.OpeningActive ?? obj.active ?? obj['مفعل'];
-    const isActive = activeRaw === undefined ? true : parseOpeningActiveFlag(activeRaw);
-    result.push({
-      employee,
-      openingBalance: toKWD(toFils(numBal)),
-      effectiveDate: effectiveDate || undefined,
-      isActive
-    });
-  }
-  return result;
-}
-
-export function deriveBalancesFromReportRows(
-  rows: unknown[],
-  openingBalances?: OpeningBalanceConfig[]
-): EmployeeBalance[] {
-  const map = new Map<string, { name: string; fils: number; effectiveDate: string }>();
-
-  if (Array.isArray(openingBalances)) {
-    for (const ob of openingBalances) {
-      if (!ob || ob.isActive === false) continue;
-      const emp = String(ob.employee || '').trim();
-      if (!emp || isIgnoredSheetName(emp)) continue;
-      const key = normalizeEntityName(emp);
-      if (!key) continue;
-      const effDate = normalizeIsoDateForCutoff(ob.effectiveDate);
-      const existing = map.get(key);
-      if (existing) {
-        existing.fils += toFils(ob.openingBalance);
-        if (effDate) existing.effectiveDate = effDate;
-      } else {
-        map.set(key, { name: emp, fils: toFils(ob.openingBalance), effectiveDate: effDate });
-      }
-    }
-  }
+export function deriveBalancesFromReportRows(rows: unknown[]): EmployeeBalance[] {
+  const map = new Map<string, { name: string; fils: number }>();
 
   for (const row of rows) {
     const parsed = parseReportRow(row);
@@ -193,17 +96,12 @@ export function deriveBalancesFromReportRows(
     const key = normalizeEntityName(emp);
     if (!key) continue;
 
-    const existing = map.get(key);
-    if (existing && existing.effectiveDate) {
-      const txDate = normalizeIsoDateForCutoff(parsed.date);
-      if (!txDate || txDate < existing.effectiveDate) continue;
-    }
-
     const flow = calculateRowCashFlow(parsed);
+    const existing = map.get(key);
     if (existing) {
       existing.fils += flow.netCashFils;
     } else {
-      map.set(key, { name: emp, fils: flow.netCashFils, effectiveDate: '' });
+      map.set(key, { name: emp, fils: flow.netCashFils });
     }
   }
 
@@ -234,8 +132,7 @@ const FULL_LEDGER_FILTER: ReportFilter = {
  */
 export function reconcileBalancesWithLedger(
   directBalances: unknown,
-  reportRows: unknown[],
-  openingBalances?: OpeningBalanceConfig[]
+  reportRows: unknown[]
 ): ReconciledBalancesResult {
   const cleanDirect = parseBalancesPayload(directBalances);
   const safeRows = Array.isArray(reportRows) ? reportRows : [];
@@ -249,7 +146,7 @@ export function reconcileBalancesWithLedger(
     };
   }
 
-  const ledgerBalances = deriveBalancesFromReportRows(safeRows, openingBalances);
+  const ledgerBalances = deriveBalancesFromReportRows(safeRows);
   if (ledgerBalances.length === 0) {
     return {
       balances: cleanDirect,
@@ -394,9 +291,6 @@ let balancesCache: {
   source?: 'google_sheets' | 'express_server' | 'cache' | 'error';
 } | null = null;
 const CACHE_TTL_MS = 30000; // 30 seconds fresh cache
-let cachedOpeningBalances: OpeningBalanceConfig[] = [];
-let openingBalancesLoaded = false;
-let openingBalancesTimestamp = 0;
 
 // Deduplication registry for concurrent identical READ requests ONLY
 const inFlightReads = new Map<string, Promise<any>>();
@@ -1073,72 +967,12 @@ export const gasService = {
   clearCache() {
     reportCache.clear();
     balancesCache = null;
-    cachedOpeningBalances = [];
-    openingBalancesLoaded = false;
-    openingBalancesTimestamp = 0;
     inFlightReads.clear();
     try {
       sessionStorage.removeItem('kwd_balances_cache');
       sessionStorage.removeItem('kwd_report_cache');
       window.dispatchEvent(new CustomEvent('kwd-cache-cleared'));
     } catch {}
-  },
-
-  getCachedOpeningBalances(): OpeningBalanceConfig[] {
-    return cachedOpeningBalances;
-  },
-
-  async getOpeningBalances(forceRefresh: boolean = false): Promise<OpeningBalanceConfig[]> {
-    const activeUrl = this.getGasUrl();
-    if (!activeUrl || activeUrl.includes('...')) {
-      return cachedOpeningBalances;
-    }
-
-    const now = Date.now();
-    if (!forceRefresh && openingBalancesLoaded && now - openingBalancesTimestamp < CACHE_TTL_MS) {
-      return cachedOpeningBalances;
-    }
-
-    return dedupeRead(`read:openingBalances:${activeUrl}`, async () => {
-      try {
-        const response = await fetchReadWithTimeoutAndRetry(
-          activeUrl,
-          {
-            method: 'POST',
-            mode: 'cors',
-            redirect: 'follow',
-            headers: {
-              'Content-Type': 'text/plain;charset=utf-8',
-            },
-            body: JSON.stringify({ action: 'getOpeningBalances' }),
-          },
-          { timeoutMs: 15000, maxRetries: 1 }
-        );
-        const text = await response.text();
-        const parsed = safeParseGasResponse(text, response.ok);
-        if (parsed.success && Array.isArray(parsed.openingBalances)) {
-          const list = parseOpeningBalancesPayload(parsed.openingBalances);
-          cachedOpeningBalances = list;
-          openingBalancesLoaded = true;
-          openingBalancesTimestamp = Date.now();
-          return list;
-        }
-      } catch (err) {
-        console.warn('getOpeningBalances action unavailable or failed, falling back to getSettings:', err);
-      }
-
-      try {
-        const settingsRes = await this.getSettings();
-        if (Array.isArray(settingsRes.openingBalances)) {
-          cachedOpeningBalances = settingsRes.openingBalances;
-          openingBalancesLoaded = true;
-          openingBalancesTimestamp = Date.now();
-          return settingsRes.openingBalances;
-        }
-      } catch {}
-
-      return cachedOpeningBalances;
-    });
   },
 
   async getBalances(forceRefresh: boolean = false): Promise<EmployeeBalance[]> {
@@ -1148,7 +982,7 @@ export const gasService = {
       const report = await this.getReport(FULL_LEDGER_FILTER, forceRefresh).catch(() => null);
       const reportRows = report && Array.isArray(report.rows) ? report.rows : [];
       if (Array.isArray(serverBalances) || reportRows.length > 0) {
-        const reconciled = reconcileBalancesWithLedger(serverBalances || [], reportRows, cachedOpeningBalances);
+        const reconciled = reconcileBalancesWithLedger(serverBalances || [], reportRows);
         lastBalancesMeta = {
           source: 'express_server',
           error: null,
@@ -1189,9 +1023,9 @@ export const gasService = {
         const balancesUrl = activeUrl.includes('?')
           ? `${activeUrl}&action=balances`
           : `${activeUrl}?action=balances`;
-        // Fetch direct balances, full ledger rows, AND Settings opening-balance cutoffs in parallel
-        // so reconcileBalancesWithLedger never falls back to all-history sums when opening config exists.
-        const [response, reportResult, openingBalances] = await Promise.all([
+        // Fetch direct balances and full ledger rows in parallel; balances derive strictly
+        // from full Transactions history (no opening-balance cutoff / no per-employee sheets).
+        const [response, reportResult] = await Promise.all([
           fetchReadWithTimeoutAndRetry(
             balancesUrl,
             { method: 'GET', redirect: 'follow' },
@@ -1200,8 +1034,7 @@ export const gasService = {
           this.getReport(FULL_LEDGER_FILTER, forceRefresh).catch((reportErr) => {
             console.warn('Could not load full ledger rows for balance reconciliation:', reportErr);
             return null;
-          }),
-          this.getOpeningBalances(forceRefresh).catch(() => cachedOpeningBalances)
+          })
         ]);
         if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
 
@@ -1217,9 +1050,8 @@ export const gasService = {
 
         const directBalances = parseBalancesPayload(data);
         const reportRows: unknown[] = reportResult && Array.isArray(reportResult.rows) ? reportResult.rows : [];
-        const effectiveOpening = Array.isArray(openingBalances) ? openingBalances : cachedOpeningBalances;
 
-        let reconciled = reconcileBalancesWithLedger(directBalances, reportRows, effectiveOpening);
+        let reconciled = reconcileBalancesWithLedger(directBalances, reportRows);
         let parsedBalances = reconciled.balances;
         let resolvedSource: 'google_sheets' | 'express_server' | 'cache' = 'google_sheets';
 
@@ -1233,7 +1065,7 @@ export const gasService = {
         if (parsedBalances.length === 0) {
           const serverBalances = await apiService.getBalances();
           if (Array.isArray(serverBalances)) {
-            const serverReconciled = reconcileBalancesWithLedger(serverBalances, reportRows, effectiveOpening);
+            const serverReconciled = reconcileBalancesWithLedger(serverBalances, reportRows);
             if (serverReconciled.balances.length > 0) {
               parsedBalances = serverReconciled.balances;
               reconciled = serverReconciled;
@@ -1284,8 +1116,7 @@ export const gasService = {
         const serverBalances = await apiService.getBalances();
         const serverReconciled = reconcileBalancesWithLedger(
           Array.isArray(serverBalances) ? serverBalances : [],
-          fallbackReportRows,
-          cachedOpeningBalances
+          fallbackReportRows
         );
         if (serverReconciled.balances.length > 0) {
           const rSource = lastReportMeta.source;
@@ -1303,7 +1134,7 @@ export const gasService = {
           return serverReconciled.balances;
         }
         if (balancesCache) {
-          const cacheReconciled = reconcileBalancesWithLedger(balancesCache.data, fallbackReportRows, cachedOpeningBalances);
+          const cacheReconciled = reconcileBalancesWithLedger(balancesCache.data, fallbackReportRows);
           if (cacheReconciled.balances.length > 0) {
             lastBalancesMeta = {
               source: 'cache',
@@ -2099,12 +1930,12 @@ export const gasService = {
     }
   },
 
-  async getSettings(): Promise<{ branches: string[]; categories: string[]; vendors?: string[]; employees?: string[]; openingBalances?: OpeningBalanceConfig[]; settings?: any }> {
+  async getSettings(): Promise<{ branches: string[]; categories: string[]; vendors?: string[]; employees?: string[]; settings?: any }> {
     const activeUrl = this.getGasUrl();
     if (!activeUrl || activeUrl.includes('...')) {
       const serverSettings = await apiService.getSettings();
       if (serverSettings && serverSettings.branches && serverSettings.branches.length > 0) return serverSettings;
-      return { branches: [], categories: [], vendors: [], employees: [], openingBalances: [] };
+      return { branches: [], categories: [], vendors: [], employees: [] };
     }
 
     return dedupeRead(`read:settings:${activeUrl}`, async () => {
@@ -2132,19 +1963,13 @@ export const gasService = {
         const settings = parsed.settings || undefined;
         const vendors = Array.isArray(parsed.vendors) ? parsed.vendors : (settings?.vendors?.map((v: any) => v.name) || []);
         const employees = Array.isArray(parsed.employees) ? parsed.employees : (settings?.employees?.map((e: any) => e.name) || []);
-        const openingBalances = parseOpeningBalancesPayload(
-          parsed.openingBalances ?? settings?.openingBalances
-        );
-        cachedOpeningBalances = openingBalances;
-        openingBalancesLoaded = true;
-        openingBalancesTimestamp = Date.now();
 
         if (settings) {
           apiService.updateFullSettings(settings).catch(() => {});
         } else if (branches.length > 0 || categories.length > 0) {
           apiService.updateSettings(branches, categories).catch(() => {});
         }
-        return { branches, categories, vendors, employees, openingBalances, settings };
+        return { branches, categories, vendors, employees, settings };
       } catch (error) {
         console.error('Error fetching settings from GAS:', error);
         const serverSettings = await apiService.getSettings();

@@ -247,105 +247,20 @@ function isIgnoredCustodyName(rawName) {
 }
 
 /**
- * Optional header-mapped opening balances table in Settings (NEVER shifts columns A-R).
- * Recognised headers (checks row 2 first, falls back to row 1):
- *   OpeningEmployee | OpeningBalance | OpeningEffectiveDate | OpeningActive
- * Returns [] if those optional headers are not present in Settings.
- */
-function parseOpeningActiveFlag(val) {
-  if (val === true || val === 1) return true;
-  if (val === false || val === 0) return false;
-  var s = String(val === null || val === undefined ? '' : val).trim().toLowerCase();
-  if (!s) return true;
-  if (s === 'false' || s === '0' || s === 'no' || s === 'n' || s === 'لا' || s === 'غير مفعل') return false;
-  if (s === 'true' || s === '1' || s === 'yes' || s === 'y' || s === 'نعم' || s === 'مفعل') return true;
-  return true;
-}
-
-function getOpeningBalancesConfig(ss) {
-  var settingsSheet = ss.getSheetByName('Settings');
-  if (!settingsSheet || settingsSheet.getLastRow() < 2) return [];
-  var lastRow = settingsSheet.getLastRow();
-  var lastCol = Math.max(1, settingsSheet.getLastColumn());
-
-  function scanHeaderRow(rowNum) {
-    var rowVals = settingsSheet.getRange(rowNum, 1, 1, lastCol).getValues()[0];
-    function findOptCol(aliases) {
-      for (var c = 0; c < rowVals.length; c++) {
-        var h = normTextForMatch(rowVals[c]);
-        if (!h) continue;
-        for (var a = 0; a < aliases.length; a++) {
-          if (h === normTextForMatch(aliases[a])) return c + 1;
-        }
-      }
-      return -1;
-    }
-    var empCol = findOptCol(['OpeningEmployee', 'Opening_Employee', 'موظف الرصيد الافتتاحي', 'صاحب الرصيد الافتتاحي']);
-    var balCol = findOptCol(['OpeningBalance', 'Opening_Balance', 'الرصيد الافتتاحي', 'رصيد بداية المدة']);
-    if (empCol === -1 || balCol === -1) return null;
-    return {
-      headerRow: rowNum,
-      empCol: empCol,
-      balCol: balCol,
-      dateCol: findOptCol(['OpeningEffectiveDate', 'Opening_Effective_Date', 'OpeningDate', 'تاريخ سريان الرصيد', 'تاريخ الرصيد الافتتاحي', 'تاريخ القطع']),
-      actCol: findOptCol(['OpeningActive', 'Opening_Active', 'تفعيل الرصيد', 'مفعل'])
-    };
-  }
-
-  var cols = scanHeaderRow(2);
-  if (!cols) cols = scanHeaderRow(1);
-  if (!cols) return [];
-
-  var startDataRow = cols.headerRow + 1;
-  if (lastRow < startDataRow) return [];
-  var numRows = lastRow - startDataRow + 1;
-  var rows = settingsSheet.getRange(startDataRow, 1, numRows, lastCol).getValues();
-  var result = [];
-
-  for (var i = 0; i < rows.length; i++) {
-    var row = rows[i];
-    var empName = String(row[cols.empCol - 1] === null || row[cols.empCol - 1] === undefined ? '' : row[cols.empCol - 1]).trim();
-    if (!empName || isIgnoredCustodyName(empName)) continue;
-    var parsedBal = parseAmountForMatch(row[cols.balCol - 1]);
-    if (isNaN(parsedBal)) continue;
-    var effDate = cols.dateCol !== -1 ? normalizeDateForMatch(row[cols.dateCol - 1]) : '';
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(effDate)) effDate = '';
-    var isActive = cols.actCol === -1 ? true : parseOpeningActiveFlag(row[cols.actCol - 1]);
-    result.push({
-      employee: empName,
-      openingBalance: Math.round(parsedBal * 1000) / 1000,
-      effectiveDate: effDate,
-      isActive: isActive
-    });
-  }
-  return result;
-}
-
-/**
- * Derives custody balances strictly from the central Transactions sheet
- * plus optional Settings opening-balance cutoffs (inclusive: tx.date >= effectiveDate).
- * Never reads per-employee custody subledger sheets.
+ * Derives custody balances strictly from the FULL central Transactions history.
+ * Never reads per-employee custody subledger sheets and never applies Settings opening-balance cutoffs.
  */
 function computeBalancesFromTransactions(ss) {
-  var openingList = getOpeningBalancesConfig(ss);
   var map = {};
   var order = [];
 
   function ensureEntry(displayName) {
     var key = normTextForMatch(displayName);
     if (!map[key]) {
-      map[key] = { name: displayName, fils: 0, effectiveDate: '' };
+      map[key] = { name: displayName, fils: 0 };
       order.push(key);
     }
     return map[key];
-  }
-
-  for (var o = 0; o < openingList.length; o++) {
-    var ob = openingList[o];
-    if (!ob.isActive) continue;
-    var entry = ensureEntry(ob.employee);
-    entry.fils += Math.round(ob.openingBalance * 1000);
-    if (ob.effectiveDate) entry.effectiveDate = ob.effectiveDate;
   }
 
   var mainSheet = getMainTransactionsSheet(ss);
@@ -357,7 +272,6 @@ function computeBalancesFromTransactions(ss) {
 
     var empCol = findHeaderCol(hMap, TX_EMP_ALIASES);
     var typeCol = findHeaderCol(hMap, TX_TYPE_ALIASES);
-    var dateCol = findHeaderCol(hMap, TX_DATE_ALIASES);
     var amtCol = findHeaderCol(hMap, TX_AMT_ALIASES);
     var incCol = findHeaderCol(hMap, TX_INC_ALIASES);
     var expCol = findHeaderCol(hMap, TX_EXP_ALIASES);
@@ -368,12 +282,6 @@ function computeBalancesFromTransactions(ss) {
       if (!emp || isIgnoredCustodyName(emp)) continue;
 
       var key = normTextForMatch(emp);
-      var cutoff = map[key] ? map[key].effectiveDate : '';
-      if (cutoff) {
-        var txDate = dateCol !== -1 && dateCol <= row.length ? normalizeDateForMatch(row[dateCol - 1]) : '';
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(txDate) || txDate < cutoff) continue;
-      }
-
       var type = typeCol !== -1 && typeCol <= row.length ? String(row[typeCol - 1] === null || row[typeCol - 1] === undefined ? '' : row[typeCol - 1]).trim() : '';
       var deltaFils = 0;
 
@@ -416,7 +324,7 @@ function doGet(e) {
     return respondJSON(buildReadOnlyHealthPayload(ss));
   }
 
-  // Strictly derived from central Transactions sheet (+ optional Settings opening balances)
+  // Strictly derived from FULL central Transactions sheet history
   return respondJSON(computeBalancesFromTransactions(ss));
 }
 
@@ -495,10 +403,6 @@ function doPost(e) {
 
     if (action === 'balances' || action === 'getBalances') {
       return respondJSON(computeBalancesFromTransactions(ss));
-    }
-
-    if (action === 'getOpeningBalances') {
-      return respondJSON({ success: true, openingBalances: getOpeningBalancesConfig(ss) });
     }
 
     if (action === 'getSettings') {
@@ -807,8 +711,7 @@ function handleGetSettings(ss) {
       categories: [],
       vendors: [],
       employees: [],
-      openingBalances: [],
-      settings: { branches: [], categories: [], vendors: [], employees: [], openingBalances: [] }
+      settings: { branches: [], categories: [], vendors: [], employees: [] }
     };
   }
 
@@ -853,20 +756,17 @@ function handleGetSettings(ss) {
     }
   }
 
-  var openingBalances = getOpeningBalancesConfig(ss);
   return {
     success: true,
     branches: branchesList.filter(function(x) { return x.isActive; }).map(function(x) { return x.name; }),
     categories: categoriesList.filter(function(x) { return x.isActive; }).map(function(x) { return x.name; }),
     vendors: vendorsList.filter(function(x) { return x.isActive; }).map(function(x) { return x.name; }),
     employees: employeesList.filter(function(x) { return x.isActive; }).map(function(x) { return x.name; }),
-    openingBalances: openingBalances,
     settings: {
       branches: branchesList,
       categories: categoriesList,
       vendors: vendorsList,
-      employees: employeesList,
-      openingBalances: openingBalances
+      employees: employeesList
     }
   };
 }

@@ -25,7 +25,7 @@ import PrintHeader from './print/PrintHeader';
 import PrintWatermark from './print/PrintWatermark';
 import PrintToolbar from './print/PrintToolbar';
 import PrintSettingsModal from './PrintSettingsModal';
-import { gasService, isIgnoredSheetName, OpeningBalanceConfig } from '../services/gasService';
+import { gasService, isIgnoredSheetName } from '../services/gasService';
 import {
   fetchCanonicalLedger,
   fetchCanonicalBalances,
@@ -131,7 +131,6 @@ export default function ReportViewer({
   };
 
   const [report, setReport] = useState<ReportData | null>(null);
-  const [openingBalances, setOpeningBalances] = useState<OpeningBalanceConfig[]>(() => gasService.getCachedOpeningBalances());
   const [dataMeta, setDataMeta] = useState<CanonicalDataMeta | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -190,13 +189,7 @@ export default function ReportViewer({
     setLoading(true);
     setError(null);
     try {
-      const [result, freshOpenings] = await Promise.all([
-        fetchCanonicalLedger({}, forceRefresh),
-        gasService.getOpeningBalances(forceRefresh).catch(() => gasService.getCachedOpeningBalances())
-      ]);
-      if (Array.isArray(freshOpenings)) {
-        setOpeningBalances(freshOpenings);
-      }
+      const result = await fetchCanonicalLedger({}, forceRefresh);
       setDataMeta(result.meta);
       if (result.meta.source === 'unavailable' || result.meta.error) {
         setError(result.meta.error || 'تعذر جلب سجل الحركات الكامل من المصدر.');
@@ -538,7 +531,7 @@ export default function ReportViewer({
     return Array.from(monthsSet).sort((a, b) => b.localeCompare(a));
   }, [rawRows]);
 
-  // Single-source-of-truth statement metrics computed strictly from FULL history + optional Settings opening cutoff
+  // Single-source-of-truth statement metrics computed strictly from FULL history
   const statementMetrics = useMemo(() => {
     return computeStatementMetrics({
       rawRows,
@@ -549,10 +542,9 @@ export default function ReportViewer({
         startDate: filters.startDate,
         endDate: filters.endDate
       },
-      liveEmployeeBalance,
-      openingBalances
+      liveEmployeeBalance
     });
-  }, [rawRows, filters.employee, filters.branch, filters.department, filters.startDate, filters.endDate, liveEmployeeBalance, openingBalances]);
+  }, [rawRows, filters.employee, filters.branch, filters.department, filters.startDate, filters.endDate, liveEmployeeBalance]);
 
   const allPeriodComputedRows = statementMetrics.allPeriodComputedRows;
 
@@ -1316,9 +1308,7 @@ export default function ReportViewer({
                   </div>
                   <div className="grid grid-cols-5 divide-x divide-x-reverse divide-slate-300 text-center bg-slate-50 text-slate-900 p-2 text-[8pt]">
                     <div className="p-1">
-                      <span className="text-[7.5pt] font-bold text-slate-500 block">
-                        الرصيد الافتتاحي ({statementMetrics.appliedOpeningCutoff?.effectiveDate ? `قطع ${statementMetrics.appliedOpeningCutoff.effectiveDate}` : `${statementMetrics.priorRowCount} حركة`}):
-                      </span>
+                      <span className="text-[7.5pt] font-bold text-slate-500 block">الرصيد الافتتاحي ({statementMetrics.priorRowCount} حركة):</span>
                       <span className="font-black font-mono text-[9pt] text-slate-800"><span className="bidi-ltr">{formatKWD(initialOpeningBalance)}</span> د.ك</span>
                     </div>
                     <div className="p-1">
