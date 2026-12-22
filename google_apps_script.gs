@@ -248,49 +248,69 @@ function isIgnoredCustodyName(rawName) {
 
 /**
  * Optional header-mapped opening balances table in Settings (NEVER shifts columns A-R).
- * Recognised row-2 headers:
+ * Recognised headers (checks row 2 first, falls back to row 1):
  *   OpeningEmployee | OpeningBalance | OpeningEffectiveDate | OpeningActive
  * Returns [] if those optional headers are not present in Settings.
  */
+function parseOpeningActiveFlag(val) {
+  if (val === true || val === 1) return true;
+  if (val === false || val === 0) return false;
+  var s = String(val === null || val === undefined ? '' : val).trim().toLowerCase();
+  if (!s) return true;
+  if (s === 'false' || s === '0' || s === 'no' || s === 'n' || s === 'لا' || s === 'غير مفعل') return false;
+  if (s === 'true' || s === '1' || s === 'yes' || s === 'y' || s === 'نعم' || s === 'مفعل') return true;
+  return true;
+}
+
 function getOpeningBalancesConfig(ss) {
   var settingsSheet = ss.getSheetByName('Settings');
-  if (!settingsSheet || settingsSheet.getLastRow() < 3) return [];
+  if (!settingsSheet || settingsSheet.getLastRow() < 2) return [];
+  var lastRow = settingsSheet.getLastRow();
   var lastCol = Math.max(1, settingsSheet.getLastColumn());
-  var headerRow = settingsSheet.getRange(2, 1, 1, lastCol).getValues()[0];
 
-  function findOptCol(aliases) {
-    for (var c = 0; c < headerRow.length; c++) {
-      var h = normTextForMatch(headerRow[c]);
-      if (!h) continue;
-      for (var a = 0; a < aliases.length; a++) {
-        if (h === normTextForMatch(aliases[a])) return c + 1;
+  function scanHeaderRow(rowNum) {
+    var rowVals = settingsSheet.getRange(rowNum, 1, 1, lastCol).getValues()[0];
+    function findOptCol(aliases) {
+      for (var c = 0; c < rowVals.length; c++) {
+        var h = normTextForMatch(rowVals[c]);
+        if (!h) continue;
+        for (var a = 0; a < aliases.length; a++) {
+          if (h === normTextForMatch(aliases[a])) return c + 1;
+        }
       }
+      return -1;
     }
-    return -1;
+    var empCol = findOptCol(['OpeningEmployee', 'Opening_Employee', 'موظف الرصيد الافتتاحي', 'صاحب الرصيد الافتتاحي']);
+    var balCol = findOptCol(['OpeningBalance', 'Opening_Balance', 'الرصيد الافتتاحي', 'رصيد بداية المدة']);
+    if (empCol === -1 || balCol === -1) return null;
+    return {
+      headerRow: rowNum,
+      empCol: empCol,
+      balCol: balCol,
+      dateCol: findOptCol(['OpeningEffectiveDate', 'Opening_Effective_Date', 'OpeningDate', 'تاريخ سريان الرصيد', 'تاريخ الرصيد الافتتاحي', 'تاريخ القطع']),
+      actCol: findOptCol(['OpeningActive', 'Opening_Active', 'تفعيل الرصيد', 'مفعل'])
+    };
   }
 
-  var empCol = findOptCol(['OpeningEmployee', 'Opening_Employee', 'موظف الرصيد الافتتاحي', 'صاحب الرصيد الافتتاحي']);
-  var balCol = findOptCol(['OpeningBalance', 'Opening_Balance', 'الرصيد الافتتاحي', 'رصيد بداية المدة']);
-  if (empCol === -1 || balCol === -1) return [];
+  var cols = scanHeaderRow(2);
+  if (!cols) cols = scanHeaderRow(1);
+  if (!cols) return [];
 
-  var dateCol = findOptCol(['OpeningEffectiveDate', 'Opening_Effective_Date', 'OpeningDate', 'تاريخ سريان الرصيد', 'تاريخ الرصيد الافتتاحي', 'تاريخ القطع']);
-  var actCol = findOptCol(['OpeningActive', 'Opening_Active', 'تفعيل الرصيد', 'مفعل']);
-
-  var numRows = settingsSheet.getLastRow() - 2;
-  var rows = settingsSheet.getRange(3, 1, numRows, lastCol).getValues();
+  var startDataRow = cols.headerRow + 1;
+  if (lastRow < startDataRow) return [];
+  var numRows = lastRow - startDataRow + 1;
+  var rows = settingsSheet.getRange(startDataRow, 1, numRows, lastCol).getValues();
   var result = [];
 
   for (var i = 0; i < rows.length; i++) {
     var row = rows[i];
-    var empName = String(row[empCol - 1] === null || row[empCol - 1] === undefined ? '' : row[empCol - 1]).trim();
+    var empName = String(row[cols.empCol - 1] === null || row[cols.empCol - 1] === undefined ? '' : row[cols.empCol - 1]).trim();
     if (!empName || isIgnoredCustodyName(empName)) continue;
-    var parsedBal = parseAmountForMatch(row[balCol - 1]);
+    var parsedBal = parseAmountForMatch(row[cols.balCol - 1]);
     if (isNaN(parsedBal)) continue;
-    var effDate = dateCol !== -1 ? normalizeDateForMatch(row[dateCol - 1]) : '';
+    var effDate = cols.dateCol !== -1 ? normalizeDateForMatch(row[cols.dateCol - 1]) : '';
     if (!/^\d{4}-\d{2}-\d{2}$/.test(effDate)) effDate = '';
-    var isActive = actCol === -1
-      ? true
-      : (row[actCol - 1] !== false && String(row[actCol - 1]).trim().toLowerCase() !== 'false' && String(row[actCol - 1]).trim() !== '0');
+    var isActive = cols.actCol === -1 ? true : parseOpeningActiveFlag(row[cols.actCol - 1]);
     result.push({
       employee: empName,
       openingBalance: Math.round(parsedBal * 1000) / 1000,
@@ -1277,6 +1297,7 @@ function normTextForMatch(val) {
 function parseAmountForMatch(val) {
   if (typeof val === 'number') return isNaN(val) ? NaN : val;
   var s = String(val === null || val === undefined ? '' : val)
+    .replace(/[−–—]/g, '-')
     .replace(/[,٬\s]/g, '')
     .replace(/د\.?ك/g, '')
     .replace(/kwd/gi, '')

@@ -93,7 +93,25 @@ export interface OpeningBalanceConfig {
 }
 
 function normalizeIsoDateForCutoff(rawDate: unknown): string {
-  const s = String(rawDate ?? '').trim().split('T')[0].split(' ')[0];
+  const raw = String(rawDate ?? '').trim();
+  if (!raw) return '';
+  // Full ISO timestamp with timezone offset (e.g. 2026-12-21T21:00:00.000Z == 2026-12-22 in Asia/Kuwait)
+  if (/^\d{4}-\d{2}-\d{2}T.*(Z|[+-]\d{2}:?\d{2})$/i.test(raw)) {
+    const dt = new Date(raw);
+    if (!Number.isNaN(dt.getTime())) {
+      try {
+        return new Intl.DateTimeFormat('en-CA', {
+          timeZone: 'Asia/Kuwait',
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit'
+        }).format(dt);
+      } catch {
+        return raw.slice(0, 10);
+      }
+    }
+  }
+  const s = raw.split('T')[0].split(' ')[0];
   if (!s) return '';
   const mIso = s.match(/^(\d{4})[/-](\d{1,2})[/-](\d{1,2})$/);
   if (mIso) {
@@ -104,6 +122,16 @@ function normalizeIsoDateForCutoff(rawDate: unknown): string {
     return `${mDmy[3]}-${mDmy[2].padStart(2, '0')}-${mDmy[1].padStart(2, '0')}`;
   }
   return '';
+}
+
+function parseOpeningActiveFlag(val: unknown): boolean {
+  if (val === true || val === 1) return true;
+  if (val === false || val === 0) return false;
+  const s = String(val ?? '').trim().toLowerCase();
+  if (!s) return true;
+  if (s === 'false' || s === '0' || s === 'no' || s === 'n' || s === 'لا' || s === 'غير مفعل') return false;
+  if (s === 'true' || s === '1' || s === 'yes' || s === 'y' || s === 'نعم' || s === 'مفعل') return true;
+  return true;
 }
 
 export function parseOpeningBalancesPayload(rawList: unknown): OpeningBalanceConfig[] {
@@ -117,11 +145,12 @@ export function parseOpeningBalancesPayload(rawList: unknown): OpeningBalanceCon
     const rawBal = obj.openingBalance ?? obj.balance ?? obj['الرصيد الافتتاحي'];
     const numBal = typeof rawBal === 'number'
       ? rawBal
-      : parseFloat(String(rawBal ?? '').replace(/[,٬\s]/g, ''));
+      : parseFloat(String(rawBal ?? '').replace(/[−–—]/g, '-').replace(/[,٬\s]/g, ''));
     if (!Number.isFinite(numBal)) continue;
     const effRaw = obj.effectiveDate ?? obj.openingDate ?? obj['تاريخ السريان'] ?? '';
     const effectiveDate = normalizeIsoDateForCutoff(effRaw);
-    const isActive = obj.isActive !== false && String(obj.isActive ?? 'true').toLowerCase() !== 'false';
+    const activeRaw = obj.isActive ?? obj.OpeningActive ?? obj.active ?? obj['مفعل'];
+    const isActive = activeRaw === undefined ? true : parseOpeningActiveFlag(activeRaw);
     result.push({
       employee,
       openingBalance: toKWD(toFils(numBal)),
@@ -366,6 +395,8 @@ let balancesCache: {
 } | null = null;
 const CACHE_TTL_MS = 30000; // 30 seconds fresh cache
 let cachedOpeningBalances: OpeningBalanceConfig[] = [];
+let openingBalancesLoaded = false;
+let openingBalancesTimestamp = 0;
 
 // Deduplication registry for concurrent identical READ requests ONLY
 const inFlightReads = new Map<string, Promise<any>>();
@@ -1043,12 +1074,71 @@ export const gasService = {
     reportCache.clear();
     balancesCache = null;
     cachedOpeningBalances = [];
+    openingBalancesLoaded = false;
+    openingBalancesTimestamp = 0;
     inFlightReads.clear();
     try {
       sessionStorage.removeItem('kwd_balances_cache');
       sessionStorage.removeItem('kwd_report_cache');
       window.dispatchEvent(new CustomEvent('kwd-cache-cleared'));
     } catch {}
+  },
+
+  getCachedOpeningBalances(): OpeningBalanceConfig[] {
+    return cachedOpeningBalances;
+  },
+
+  async getOpeningBalances(forceRefresh: boolean = false): Promise<OpeningBalanceConfig[]> {
+    const activeUrl = this.getGasUrl();
+    if (!activeUrl || activeUrl.includes('...')) {
+      return cachedOpeningBalances;
+    }
+
+    const now = Date.now();
+    if (!forceRefresh && openingBalancesLoaded && now - openingBalancesTimestamp < CACHE_TTL_MS) {
+      return cachedOpeningBalances;
+    }
+
+    return dedupeRead(`read:openingBalances:${activeUrl}`, async () => {
+      try {
+        const response = await fetchReadWithTimeoutAndRetry(
+          activeUrl,
+          {
+            method: 'POST',
+            mode: 'cors',
+            redirect: 'follow',
+            headers: {
+              'Content-Type': 'text/plain;charset=utf-8',
+            },
+            body: JSON.stringify({ action: 'getOpeningBalances' }),
+          },
+          { timeoutMs: 15000, maxRetries: 1 }
+        );
+        const text = await response.text();
+        const parsed = safeParseGasResponse(text, response.ok);
+        if (parsed.success && Array.isArray(parsed.openingBalances)) {
+          const list = parseOpeningBalancesPayload(parsed.openingBalances);
+          cachedOpeningBalances = list;
+          openingBalancesLoaded = true;
+          openingBalancesTimestamp = Date.now();
+          return list;
+        }
+      } catch (err) {
+        console.warn('getOpeningBalances action unavailable or failed, falling back to getSettings:', err);
+      }
+
+      try {
+        const settingsRes = await this.getSettings();
+        if (Array.isArray(settingsRes.openingBalances)) {
+          cachedOpeningBalances = settingsRes.openingBalances;
+          openingBalancesLoaded = true;
+          openingBalancesTimestamp = Date.now();
+          return settingsRes.openingBalances;
+        }
+      } catch {}
+
+      return cachedOpeningBalances;
+    });
   },
 
   async getBalances(forceRefresh: boolean = false): Promise<EmployeeBalance[]> {
@@ -1096,11 +1186,23 @@ export const gasService = {
 
     return dedupeRead(`read:balances:${activeUrl}`, async () => {
       try {
-        const response = await fetchReadWithTimeoutAndRetry(
-          activeUrl,
-          { method: 'GET', redirect: 'follow' },
-          { timeoutMs: 15000, maxRetries: 1 }
-        );
+        const balancesUrl = activeUrl.includes('?')
+          ? `${activeUrl}&action=balances`
+          : `${activeUrl}?action=balances`;
+        // Fetch direct balances, full ledger rows, AND Settings opening-balance cutoffs in parallel
+        // so reconcileBalancesWithLedger never falls back to all-history sums when opening config exists.
+        const [response, reportResult, openingBalances] = await Promise.all([
+          fetchReadWithTimeoutAndRetry(
+            balancesUrl,
+            { method: 'GET', redirect: 'follow' },
+            { timeoutMs: 15000, maxRetries: 1 }
+          ),
+          this.getReport(FULL_LEDGER_FILTER, forceRefresh).catch((reportErr) => {
+            console.warn('Could not load full ledger rows for balance reconciliation:', reportErr);
+            return null;
+          }),
+          this.getOpeningBalances(forceRefresh).catch(() => cachedOpeningBalances)
+        ]);
         if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
 
         const rawText = (await response.text()).trim().replace(/^\uFEFF/, '');
@@ -1114,21 +1216,10 @@ export const gasService = {
         }
 
         const directBalances = parseBalancesPayload(data);
+        const reportRows: unknown[] = reportResult && Array.isArray(reportResult.rows) ? reportResult.rows : [];
+        const effectiveOpening = Array.isArray(openingBalances) ? openingBalances : cachedOpeningBalances;
 
-        // Always cross-check against the full transactions ledger (shared cache key with
-        // fetchCanonicalLedger) so a 0-row, 1-row, or stale/inconsistent balances sheet
-        // can never hide real custodians (e.g. 2,319 transactions vs 1 direct row).
-        let reportRows: unknown[] = [];
-        try {
-          const report = await this.getReport(FULL_LEDGER_FILTER, forceRefresh);
-          if (report && Array.isArray(report.rows)) {
-            reportRows = report.rows;
-          }
-        } catch (reportErr) {
-          console.warn('Could not load full ledger rows for balance reconciliation:', reportErr);
-        }
-
-        let reconciled = reconcileBalancesWithLedger(directBalances, reportRows, cachedOpeningBalances);
+        let reconciled = reconcileBalancesWithLedger(directBalances, reportRows, effectiveOpening);
         let parsedBalances = reconciled.balances;
         let resolvedSource: 'google_sheets' | 'express_server' | 'cache' = 'google_sheets';
 
@@ -1142,7 +1233,7 @@ export const gasService = {
         if (parsedBalances.length === 0) {
           const serverBalances = await apiService.getBalances();
           if (Array.isArray(serverBalances)) {
-            const serverReconciled = reconcileBalancesWithLedger(serverBalances, reportRows, cachedOpeningBalances);
+            const serverReconciled = reconcileBalancesWithLedger(serverBalances, reportRows, effectiveOpening);
             if (serverReconciled.balances.length > 0) {
               parsedBalances = serverReconciled.balances;
               reconciled = serverReconciled;
@@ -2045,6 +2136,8 @@ export const gasService = {
           parsed.openingBalances ?? settings?.openingBalances
         );
         cachedOpeningBalances = openingBalances;
+        openingBalancesLoaded = true;
+        openingBalancesTimestamp = Date.now();
 
         if (settings) {
           apiService.updateFullSettings(settings).catch(() => {});

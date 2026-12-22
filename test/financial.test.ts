@@ -6,7 +6,8 @@ import { transactionSchema, orderSchema } from '../server/validation';
 import { normalizeMonthKey, extractTargetMonth, getEffectiveDueMonth, parseReportRow, safeParseReportRow, isArabicSearchMatch, isAccrualType, normalizeExcelDate, resolveTransferDirection, isIncomingTransactionRow, calculateRowCashFlow } from '../src/utils/format';
 import { getKuwaitTodayISO } from '../src/utils/kuwaitTime';
 import { fetchCanonicalLedger } from '../src/services/canonicalDataService';
-import { gasService, isIgnoredSheetName, parseBalancesPayload, deriveBalancesFromReportRows, reconcileBalancesWithLedger } from '../src/services/gasService';
+import { computeStatementMetrics } from '../src/utils/statementMath';
+import { gasService, isIgnoredSheetName, parseBalancesPayload, parseOpeningBalancesPayload, deriveBalancesFromReportRows, reconcileBalancesWithLedger } from '../src/services/gasService';
 import { GOOGLE_APPS_SCRIPT_FULL_CODE } from '../src/utils/googleAppsScriptCode';
 
 console.log('----------------------------------------------------');
@@ -1606,6 +1607,203 @@ async function runCreatePersistenceTests() {
   assert(
     feCutoffRec.derivedFromLedger === true && feCutoffMap['بيتر'] === -575 && feCutoffMap['محمد راضي'] === 440 && addMoney(feCutoffMap['بيتر'], feCutoffMap['محمد راضي']) === -135,
     `Frontend reconcileBalancesWithLedger (cutoff mode) overrides bogus decoy balances -> بيتر=-575, محمد راضي=+440, net=-135 (got ${JSON.stringify(feCutoffMap)})`
+  );
+
+  // 18. Live v39 Regression Fixture: Settings S:V Opening Balances on Dashboard & Statements
+  console.log('\n[18] Testing Live v39 Settings S:V Opening Balances (Dashboard & Statements)...');
+
+  // Exact Settings S:V layout (cols 19-22, zero shift to A:R) with string 'TRUE' and boolean true
+  const liveSettingsRow2Headers: any[][] = [
+    ['الفروع', '', '', '', 'التصنيفات', '', '', '', '', 'الموردين', '', '', '', '', 'الموظفين', '', '', '', 'الأرصدة الافتتاحية', '', '', ''],
+    ['BranchID', 'BranchName', 'Location', 'Active', 'CategoryID', 'CategoryName', 'ParentCategory', 'Active', '', 'VendorID', 'VendorName', 'ContactInfo', 'Active', '', 'EmployeeID', 'EmployeeName', 'Role', 'Active', 'OpeningEmployee', 'OpeningBalance', 'OpeningEffectiveDate', 'OpeningActive'],
+    ['BR-001', 'دار السلام', 'الكويت', true, 'CAT-001', 'نثريات', 'عام', true, '', 'VEN-001', 'مورد', '', true, '', 'EMP-001', 'بيتر', 'أمين عهدة', true, 'بيتر', -75, '2026-12-22', 'TRUE'],
+    ['', '', '', '', '', '', '', '', '', '', '', '', '', '', 'EMP-002', 'محمد راضي', 'أمين عهدة', true, 'محمد راضي', -60, '2026-12-22', true],
+    ['', '', '', '', '', '', '', '', '', '', '', '', '', '', 'EMP-003', 'عمرو', 'أمين عهدة', true, 'ملغي', 999, '2026-12-22', 'FALSE']
+  ];
+  // Exact all-history reproduction: بيتر all-history = 1194.430 - 500 = 694.430; محمد راضي = -262.840 + 500 = 237.160
+  const liveTxRows: any[][] = [
+    ['ID', 'Date', 'Employee', 'Branch', 'Type', 'Category', 'Amount', 'Description', 'Related_ID'],
+    [101, '2026-12-01', 'بيتر', 'دار السلام', 'Income', 'تغذية عهدة', 1194.43, 'حركة تاريخية قبل القطع', ''],
+    [102, '2026-12-01', 'محمد راضي', 'دار السلام', 'Expense', 'مصروف قديم', 262.84, 'حركة تاريخية قبل القطع', ''],
+    [103, '2026-12-10', 'عمرو', 'دار السلام', 'Income', 'تغذية عهدة', 120, 'وارد عمرو', ''],
+    [104, '2026-12-15', 'عمرو', 'دار السلام', 'Expense', 'نثريات', 20, 'مصروف عمرو', ''],
+    [1867, '2026-12-22', 'بيتر', 'دار السلام', 'Transfer-Out', 'تحويل عهدة نقدية', 500, 'تحويل عهده', 'TR-1867'],
+    [1868, '2026-12-22', 'محمد راضي', 'دار السلام', 'Transfer-In', 'تحويل عهدة نقدية', 500, 'تحويل عهده', 'TR-1867']
+  ];
+  const lock18 = { count: 0 };
+  const tracked18 = buildTrackedSpreadsheet(liveTxRows, liveSettingsRow2Headers, decoySheets);
+  const rt18 = makeGasRuntime(tracked18.ss, lock18);
+  const gasOb18 = rt18.getOpeningBalancesConfig(tracked18.ss);
+  assert(
+    gasOb18.length === 3 &&
+      gasOb18[0].employee === 'بيتر' && gasOb18[0].openingBalance === -75 && gasOb18[0].effectiveDate === '2026-12-22' && gasOb18[0].isActive === true &&
+      gasOb18[1].employee === 'محمد راضي' && gasOb18[1].openingBalance === -60 && gasOb18[1].effectiveDate === '2026-12-22' && gasOb18[1].isActive === true &&
+      gasOb18[2].employee === 'ملغي' && gasOb18[2].isActive === false,
+    `GAS getOpeningBalancesConfig parses S:V with string 'TRUE', boolean true, and string 'FALSE' (got ${JSON.stringify(gasOb18)})`
+  );
+  const gasBal18 = toMap(rt18.computeBalancesFromTransactions(tracked18.ss));
+  assert(
+    gasBal18['بيتر'] === -575 && gasBal18['محمد راضي'] === 440 && gasBal18['عمرو'] === 100,
+    `GAS computeBalancesFromTransactions applies S:V cutoff (بيتر=-575, محمد راضي=+440) and keeps all-history for عمرو=+100 (got ${JSON.stringify(gasBal18)})`
+  );
+
+  // Row 1 header fallback & unicode minus '−75'
+  const settingsRow1Headers: any[][] = [
+    ['OpeningEmployee', 'OpeningBalance', 'OpeningEffectiveDate', 'OpeningActive'],
+    ['بيتر', '−75.000', '2026-12-22', 'TRUE'],
+    ['محمد راضي', '-60', '22/12/2026', 'نعم']
+  ];
+  const tracked18Row1 = buildTrackedSpreadsheet(liveTxRows, settingsRow1Headers, {});
+  const rt18Row1 = makeGasRuntime(tracked18Row1.ss, { count: 0 });
+  const obRow1 = rt18Row1.getOpeningBalancesConfig(tracked18Row1.ss);
+  assert(
+    obRow1.length === 2 && obRow1[0].openingBalance === -75 && obRow1[0].effectiveDate === '2026-12-22' && obRow1[0].isActive === true && obRow1[1].openingBalance === -60 && obRow1[1].effectiveDate === '2026-12-22' && obRow1[1].isActive === true,
+    `GAS getOpeningBalancesConfig supports row-1 headers, unicode minus '−75', DD/MM/YYYY, and Arabic 'نعم' (got ${JSON.stringify(obRow1)})`
+  );
+
+  // Frontend parseOpeningBalancesPayload handles Kuwait UTC timestamp, string TRUE/FALSE, unicode minus
+  const parsedObFe = parseOpeningBalancesPayload([
+    { employee: 'بيتر', openingBalance: '−75', effectiveDate: '2026-12-21T21:00:00.000Z', isActive: 'TRUE' },
+    { employee: 'محمد راضي', openingBalance: -60, effectiveDate: '2026-12-22', isActive: true },
+    { employee: 'غير مفعل', openingBalance: 500, effectiveDate: '2026-12-22', isActive: 'FALSE' }
+  ]);
+  assert(
+    parsedObFe[0].effectiveDate === '2026-12-22' && parsedObFe[0].openingBalance === -75 && parsedObFe[0].isActive === true &&
+      parsedObFe[1].openingBalance === -60 && parsedObFe[1].isActive === true &&
+      parsedObFe[2].isActive === false,
+    `parseOpeningBalancesPayload converts UTC 2026-12-21T21:00Z -> Kuwait 2026-12-22 and parses TRUE/FALSE strings (got ${JSON.stringify(parsedObFe)})`
+  );
+
+  // gasService.getBalances cold-start (NO prior getSettings call!) fetches ?action=balances + getOpeningBalances + report
+  const origFetch18 = globalThis.fetch;
+  const origGetGasUrl18 = gasService.getGasUrl;
+  const liveReportRows = liveTxRows.slice(1).map(r => ({
+    id: r[0], date: r[1], employee: r[2], branch: r[3], type: r[4], category: r[5], amount: r[6], description: r[7], related_id: r[8]
+  }));
+  const seenUrls18: string[] = [];
+  try {
+    gasService.getGasUrl = () => mockGasUrl;
+    globalThis.fetch = (async (url: any, init?: any) => {
+      const u = String(url);
+      seenUrls18.push(u);
+      const bodyStr = init?.body ? String(init.body) : '';
+      if (u.includes('action=balances')) {
+        // Simulate even a health payload returned from doGet — ledger+opening must STILL produce -575/+440/+100
+        return new Response(JSON.stringify({ ok: true, sheets: ['Transactions'] }), { status: 200 });
+      }
+      if (bodyStr.includes('"getOpeningBalances"')) {
+        return new Response(JSON.stringify({ success: true, openingBalances: gasOb18 }), { status: 200 });
+      }
+      if (bodyStr.includes('"report"')) {
+        return new Response(JSON.stringify({ success: true, rows: liveReportRows }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ success: false, error: 'unexpected mock route' }), { status: 404 });
+    }) as any;
+
+    gasService.clearCache();
+    const coldBals = await gasService.getBalances(true);
+    const coldMap = Object.fromEntries(coldBals.map(b => [b.name, b.balance]));
+    assert(seenUrls18.some(u => u.includes('action=balances')), 'gasService.getBalances appends ?action=balances on doGet request');
+    assert(
+      coldMap['بيتر'] === -575 && coldMap['محمد راضي'] === 440 && coldMap['عمرو'] === 100,
+      `Cold-start gasService.getBalances applies Settings opening cutoff (بيتر=-575, محمد راضي=+440, عمرو=+100; got ${JSON.stringify(coldMap)})`
+    );
+
+    // Fallback test: getOpeningBalances fails -> falls back to getSettings openingBalances cleanly
+    globalThis.fetch = (async (url: any, init?: any) => {
+      const u = String(url);
+      const bodyStr = init?.body ? String(init.body) : '';
+      if (u.includes('action=balances')) {
+        return new Response(JSON.stringify(Object.entries(gasBal18)), { status: 200 });
+      }
+      if (bodyStr.includes('"getOpeningBalances"')) {
+        return new Response(JSON.stringify({ success: false, code: 'UNKNOWN_ACTION', error: 'missing' }), { status: 200 });
+      }
+      if (bodyStr.includes('"getSettings"')) {
+        return new Response(JSON.stringify({ success: true, branches: ['دار السلام'], categories: ['نثريات'], openingBalances: gasOb18 }), { status: 200 });
+      }
+      if (bodyStr.includes('"report"')) {
+        return new Response(JSON.stringify({ success: true, rows: liveReportRows }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ success: false, error: 'unexpected mock route' }), { status: 404 });
+    }) as any;
+
+    gasService.clearCache();
+    const fbBals = await gasService.getBalances(true);
+    const fbMap = Object.fromEntries(fbBals.map(b => [b.name, b.balance]));
+    assert(
+      fbMap['بيتر'] === -575 && fbMap['محمد راضي'] === 440 && fbMap['عمرو'] === 100,
+      `gasService.getBalances falls back to getSettings openingBalances (بيتر=-575, محمد راضي=+440, عمرو=+100; got ${JSON.stringify(fbMap)})`
+    );
+  } finally {
+    globalThis.fetch = origFetch18;
+    gasService.getGasUrl = origGetGasUrl18;
+    gasService.clearCache();
+  }
+
+  // Statement math exact live fixtures:
+  const stmtRows = liveReportRows.map((r, idx) => ({ ...parseReportRow(r), originalRowIndex: idx }));
+  const peterStmtUnfiltered = computeStatementMetrics({
+    rawRows: stmtRows,
+    filters: { employee: 'بيتر', branch: '', department: '', startDate: '', endDate: '' },
+    liveEmployeeBalance: -575,
+    openingBalances: gasOb18
+  });
+  assert(
+    peterStmtUnfiltered.openingBalance === -75 &&
+      peterStmtUnfiltered.periodClosingBalance === -575 &&
+      peterStmtUnfiltered.periodRowCount === 1 &&
+      peterStmtUnfiltered.appliedOpeningCutoff?.effectiveDate === '2026-12-22' &&
+      peterStmtUnfiltered.sheetVsHistoryDiff === 0,
+    `Statement بيتر (unfiltered): opening=-75, closing=-575, diff=0 (got open=${peterStmtUnfiltered.openingBalance}, close=${peterStmtUnfiltered.periodClosingBalance}, rows=${peterStmtUnfiltered.periodRowCount})`
+  );
+
+  const peterStmtWide = computeStatementMetrics({
+    rawRows: stmtRows,
+    filters: { employee: 'بيتر', branch: '', department: '', startDate: '2026-12-01', endDate: '2026-12-31' },
+    liveEmployeeBalance: -575,
+    openingBalances: gasOb18
+  });
+  assert(
+    peterStmtWide.openingBalance === -75 && peterStmtWide.periodClosingBalance === -575,
+    `Statement بيتر (2026-12-01..2026-12-31): opening=-75, closing=-575 (got open=${peterStmtWide.openingBalance}, close=${peterStmtWide.periodClosingBalance})`
+  );
+
+  const peterStmtAfterCutoff = computeStatementMetrics({
+    rawRows: stmtRows,
+    filters: { employee: 'بيتر', branch: '', department: '', startDate: '2026-12-23', endDate: '2026-12-31' },
+    liveEmployeeBalance: -575,
+    openingBalances: gasOb18
+  });
+  assert(
+    peterStmtAfterCutoff.openingBalance === -575 && peterStmtAfterCutoff.periodClosingBalance === -575,
+    `Statement بيتر (post-cutoff 2026-12-23): opening=-575, closing=-575 (got open=${peterStmtAfterCutoff.openingBalance}, close=${peterStmtAfterCutoff.periodClosingBalance})`
+  );
+
+  const radiStmt = computeStatementMetrics({
+    rawRows: stmtRows,
+    filters: { employee: 'محمد راضي', branch: '', department: '', startDate: '', endDate: '' },
+    liveEmployeeBalance: 440,
+    openingBalances: gasOb18
+  });
+  assert(
+    radiStmt.openingBalance === -60 &&
+      radiStmt.periodClosingBalance === 440 &&
+      radiStmt.periodRowCount === 1 &&
+      radiStmt.appliedOpeningCutoff?.effectiveDate === '2026-12-22' &&
+      radiStmt.sheetVsHistoryDiff === 0,
+    `Statement محمد راضي: opening=-60, closing=+440, diff=0 (got open=${radiStmt.openingBalance}, close=${radiStmt.periodClosingBalance}, rows=${radiStmt.periodRowCount})`
+  );
+
+  const amrStmt = computeStatementMetrics({
+    rawRows: stmtRows,
+    filters: { employee: 'عمرو', branch: '', department: '', startDate: '', endDate: '' },
+    liveEmployeeBalance: 100,
+    openingBalances: gasOb18
+  });
+  assert(
+    amrStmt.openingBalance === 0 && amrStmt.periodClosingBalance === 100 && amrStmt.appliedOpeningCutoff === null,
+    `Statement عمرو (no opening config): keeps all-history opening=0, closing=+100 (got open=${amrStmt.openingBalance}, close=${amrStmt.periodClosingBalance})`
   );
 
   console.log('----------------------------------------------------');
