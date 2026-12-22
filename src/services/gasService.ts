@@ -85,8 +85,76 @@ export function parseBalancesPayload(data: unknown): EmployeeBalance[] {
   return Array.from(map.values());
 }
 
-export function deriveBalancesFromReportRows(rows: unknown[]): EmployeeBalance[] {
-  const map = new Map<string, { name: string; fils: number }>();
+export interface OpeningBalanceConfig {
+  employee: string;
+  openingBalance: number;
+  effectiveDate?: string;
+  isActive?: boolean;
+}
+
+function normalizeIsoDateForCutoff(rawDate: unknown): string {
+  const s = String(rawDate ?? '').trim().split('T')[0].split(' ')[0];
+  if (!s) return '';
+  const mIso = s.match(/^(\d{4})[/-](\d{1,2})[/-](\d{1,2})$/);
+  if (mIso) {
+    return `${mIso[1]}-${mIso[2].padStart(2, '0')}-${mIso[3].padStart(2, '0')}`;
+  }
+  const mDmy = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
+  if (mDmy) {
+    return `${mDmy[3]}-${mDmy[2].padStart(2, '0')}-${mDmy[1].padStart(2, '0')}`;
+  }
+  return '';
+}
+
+export function parseOpeningBalancesPayload(rawList: unknown): OpeningBalanceConfig[] {
+  if (!Array.isArray(rawList)) return [];
+  const result: OpeningBalanceConfig[] = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const employee = String(obj.employee ?? obj.name ?? obj['الموظف'] ?? '').trim();
+    if (!employee || isIgnoredSheetName(employee)) continue;
+    const rawBal = obj.openingBalance ?? obj.balance ?? obj['الرصيد الافتتاحي'];
+    const numBal = typeof rawBal === 'number'
+      ? rawBal
+      : parseFloat(String(rawBal ?? '').replace(/[,٬\s]/g, ''));
+    if (!Number.isFinite(numBal)) continue;
+    const effRaw = obj.effectiveDate ?? obj.openingDate ?? obj['تاريخ السريان'] ?? '';
+    const effectiveDate = normalizeIsoDateForCutoff(effRaw);
+    const isActive = obj.isActive !== false && String(obj.isActive ?? 'true').toLowerCase() !== 'false';
+    result.push({
+      employee,
+      openingBalance: toKWD(toFils(numBal)),
+      effectiveDate: effectiveDate || undefined,
+      isActive
+    });
+  }
+  return result;
+}
+
+export function deriveBalancesFromReportRows(
+  rows: unknown[],
+  openingBalances?: OpeningBalanceConfig[]
+): EmployeeBalance[] {
+  const map = new Map<string, { name: string; fils: number; effectiveDate: string }>();
+
+  if (Array.isArray(openingBalances)) {
+    for (const ob of openingBalances) {
+      if (!ob || ob.isActive === false) continue;
+      const emp = String(ob.employee || '').trim();
+      if (!emp || isIgnoredSheetName(emp)) continue;
+      const key = normalizeEntityName(emp);
+      if (!key) continue;
+      const effDate = normalizeIsoDateForCutoff(ob.effectiveDate);
+      const existing = map.get(key);
+      if (existing) {
+        existing.fils += toFils(ob.openingBalance);
+        if (effDate) existing.effectiveDate = effDate;
+      } else {
+        map.set(key, { name: emp, fils: toFils(ob.openingBalance), effectiveDate: effDate });
+      }
+    }
+  }
 
   for (const row of rows) {
     const parsed = parseReportRow(row);
@@ -96,12 +164,17 @@ export function deriveBalancesFromReportRows(rows: unknown[]): EmployeeBalance[]
     const key = normalizeEntityName(emp);
     if (!key) continue;
 
-    const flow = calculateRowCashFlow(parsed);
     const existing = map.get(key);
+    if (existing && existing.effectiveDate) {
+      const txDate = normalizeIsoDateForCutoff(parsed.date);
+      if (!txDate || txDate < existing.effectiveDate) continue;
+    }
+
+    const flow = calculateRowCashFlow(parsed);
     if (existing) {
       existing.fils += flow.netCashFils;
     } else {
-      map.set(key, { name: emp, fils: flow.netCashFils });
+      map.set(key, { name: emp, fils: flow.netCashFils, effectiveDate: '' });
     }
   }
 
@@ -132,7 +205,8 @@ const FULL_LEDGER_FILTER: ReportFilter = {
  */
 export function reconcileBalancesWithLedger(
   directBalances: unknown,
-  reportRows: unknown[]
+  reportRows: unknown[],
+  openingBalances?: OpeningBalanceConfig[]
 ): ReconciledBalancesResult {
   const cleanDirect = parseBalancesPayload(directBalances);
   const safeRows = Array.isArray(reportRows) ? reportRows : [];
@@ -146,7 +220,7 @@ export function reconcileBalancesWithLedger(
     };
   }
 
-  const ledgerBalances = deriveBalancesFromReportRows(safeRows);
+  const ledgerBalances = deriveBalancesFromReportRows(safeRows, openingBalances);
   if (ledgerBalances.length === 0) {
     return {
       balances: cleanDirect,
@@ -291,6 +365,7 @@ let balancesCache: {
   source?: 'google_sheets' | 'express_server' | 'cache' | 'error';
 } | null = null;
 const CACHE_TTL_MS = 30000; // 30 seconds fresh cache
+let cachedOpeningBalances: OpeningBalanceConfig[] = [];
 
 // Deduplication registry for concurrent identical READ requests ONLY
 const inFlightReads = new Map<string, Promise<any>>();
@@ -967,6 +1042,7 @@ export const gasService = {
   clearCache() {
     reportCache.clear();
     balancesCache = null;
+    cachedOpeningBalances = [];
     inFlightReads.clear();
     try {
       sessionStorage.removeItem('kwd_balances_cache');
@@ -982,7 +1058,7 @@ export const gasService = {
       const report = await this.getReport(FULL_LEDGER_FILTER, forceRefresh).catch(() => null);
       const reportRows = report && Array.isArray(report.rows) ? report.rows : [];
       if (Array.isArray(serverBalances) || reportRows.length > 0) {
-        const reconciled = reconcileBalancesWithLedger(serverBalances || [], reportRows);
+        const reconciled = reconcileBalancesWithLedger(serverBalances || [], reportRows, cachedOpeningBalances);
         lastBalancesMeta = {
           source: 'express_server',
           error: null,
@@ -1052,7 +1128,7 @@ export const gasService = {
           console.warn('Could not load full ledger rows for balance reconciliation:', reportErr);
         }
 
-        let reconciled = reconcileBalancesWithLedger(directBalances, reportRows);
+        let reconciled = reconcileBalancesWithLedger(directBalances, reportRows, cachedOpeningBalances);
         let parsedBalances = reconciled.balances;
         let resolvedSource: 'google_sheets' | 'express_server' | 'cache' = 'google_sheets';
 
@@ -1066,7 +1142,7 @@ export const gasService = {
         if (parsedBalances.length === 0) {
           const serverBalances = await apiService.getBalances();
           if (Array.isArray(serverBalances)) {
-            const serverReconciled = reconcileBalancesWithLedger(serverBalances, reportRows);
+            const serverReconciled = reconcileBalancesWithLedger(serverBalances, reportRows, cachedOpeningBalances);
             if (serverReconciled.balances.length > 0) {
               parsedBalances = serverReconciled.balances;
               reconciled = serverReconciled;
@@ -1117,7 +1193,8 @@ export const gasService = {
         const serverBalances = await apiService.getBalances();
         const serverReconciled = reconcileBalancesWithLedger(
           Array.isArray(serverBalances) ? serverBalances : [],
-          fallbackReportRows
+          fallbackReportRows,
+          cachedOpeningBalances
         );
         if (serverReconciled.balances.length > 0) {
           const rSource = lastReportMeta.source;
@@ -1135,7 +1212,7 @@ export const gasService = {
           return serverReconciled.balances;
         }
         if (balancesCache) {
-          const cacheReconciled = reconcileBalancesWithLedger(balancesCache.data, fallbackReportRows);
+          const cacheReconciled = reconcileBalancesWithLedger(balancesCache.data, fallbackReportRows, cachedOpeningBalances);
           if (cacheReconciled.balances.length > 0) {
             lastBalancesMeta = {
               source: 'cache',
@@ -1931,12 +2008,12 @@ export const gasService = {
     }
   },
 
-  async getSettings(): Promise<{ branches: string[]; categories: string[]; vendors?: string[]; employees?: string[]; settings?: any }> {
+  async getSettings(): Promise<{ branches: string[]; categories: string[]; vendors?: string[]; employees?: string[]; openingBalances?: OpeningBalanceConfig[]; settings?: any }> {
     const activeUrl = this.getGasUrl();
     if (!activeUrl || activeUrl.includes('...')) {
       const serverSettings = await apiService.getSettings();
       if (serverSettings && serverSettings.branches && serverSettings.branches.length > 0) return serverSettings;
-      return { branches: [], categories: [], vendors: [], employees: [] };
+      return { branches: [], categories: [], vendors: [], employees: [], openingBalances: [] };
     }
 
     return dedupeRead(`read:settings:${activeUrl}`, async () => {
@@ -1964,13 +2041,17 @@ export const gasService = {
         const settings = parsed.settings || undefined;
         const vendors = Array.isArray(parsed.vendors) ? parsed.vendors : (settings?.vendors?.map((v: any) => v.name) || []);
         const employees = Array.isArray(parsed.employees) ? parsed.employees : (settings?.employees?.map((e: any) => e.name) || []);
+        const openingBalances = parseOpeningBalancesPayload(
+          parsed.openingBalances ?? settings?.openingBalances
+        );
+        cachedOpeningBalances = openingBalances;
 
         if (settings) {
           apiService.updateFullSettings(settings).catch(() => {});
         } else if (branches.length > 0 || categories.length > 0) {
           apiService.updateSettings(branches, categories).catch(() => {});
         }
-        return { branches, categories, vendors, employees, settings };
+        return { branches, categories, vendors, employees, openingBalances, settings };
       } catch (error) {
         console.error('Error fetching settings from GAS:', error);
         const serverSettings = await apiService.getSettings();

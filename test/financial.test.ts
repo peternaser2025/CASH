@@ -6,7 +6,7 @@ import { transactionSchema, orderSchema } from '../server/validation';
 import { normalizeMonthKey, extractTargetMonth, getEffectiveDueMonth, parseReportRow, safeParseReportRow, isArabicSearchMatch, isAccrualType, normalizeExcelDate, resolveTransferDirection, isIncomingTransactionRow, calculateRowCashFlow } from '../src/utils/format';
 import { getKuwaitTodayISO } from '../src/utils/kuwaitTime';
 import { fetchCanonicalLedger } from '../src/services/canonicalDataService';
-import { gasService, isIgnoredSheetName, parseBalancesPayload, reconcileBalancesWithLedger } from '../src/services/gasService';
+import { gasService, isIgnoredSheetName, parseBalancesPayload, deriveBalancesFromReportRows, reconcileBalancesWithLedger } from '../src/services/gasService';
 import { GOOGLE_APPS_SCRIPT_FULL_CODE } from '../src/utils/googleAppsScriptCode';
 
 console.log('----------------------------------------------------');
@@ -1287,6 +1287,326 @@ async function runCreatePersistenceTests() {
     gasService.getGasUrl = origGetGasUrl2;
     gasService.clearCache();
   }
+
+  // 17. Central Transactions-Only Architecture (NO per-employee sheets, read-only report/balances, opening-balance cutoff)
+  console.log('\n[17] Testing Central Transactions-Only Architecture...');
+
+  function buildTrackedSpreadsheet(
+    txRowsInit: any[][],
+    settingsRowsInit: any[][],
+    decoyEmployeeSheets: Record<string, any[][]>
+  ) {
+    const sheetsByName: Record<string, any> = {};
+    const getSheetCalls: string[] = [];
+    const insertSheetCalls: string[] = [];
+    const deletedFromSheet: Record<string, number[]> = {};
+    let getSheetsCallCount = 0;
+
+    function wrapSheet(name: string, backing: any[][]) {
+      return {
+        getName: () => name,
+        getLastRow: () => backing.length,
+        getLastColumn: () => backing.reduce((m, r) => Math.max(m, r.length), 1),
+        getRange: (row: number, col: number, numRows = 1, numCols = 1) => ({
+          getValues: () => {
+            const out: any[][] = [];
+            for (let r = 0; r < numRows; r++) {
+              const src = backing[row - 1 + r] || [];
+              const rowOut: any[] = [];
+              for (let c = 0; c < numCols; c++) {
+                rowOut.push(src[col - 1 + c] === undefined ? '' : src[col - 1 + c]);
+              }
+              out.push(rowOut);
+            }
+            return out;
+          },
+          getValue: () => {
+            const src = backing[row - 1] || [];
+            return src[col - 1] === undefined ? '' : src[col - 1];
+          },
+          setValues: (vals: any[][]) => {
+            for (let r = 0; r < vals.length; r++) {
+              while (backing.length < row + r) backing.push([]);
+              const dest = backing[row - 1 + r];
+              for (let c = 0; c < vals[r].length; c++) {
+                dest[col - 1 + c] = vals[r][c];
+              }
+            }
+          },
+          setValue: (v: any) => {
+            while (backing.length < row) backing.push([]);
+            backing[row - 1][col - 1] = v;
+          },
+          setBackground() { return this; },
+          setFontColor() { return this; },
+          setFontWeight() { return this; },
+          setNumberFormat() { return this; },
+          clearContent() { return this; }
+        }),
+        deleteRow: (rowIdx: number) => {
+          if (!deletedFromSheet[name]) deletedFromSheet[name] = [];
+          deletedFromSheet[name].push(rowIdx);
+          backing.splice(rowIdx - 1, 1);
+        },
+        setRightToLeft() {},
+        setFrozenRows() {}
+      };
+    }
+
+    sheetsByName['Transactions'] = wrapSheet('Transactions', txRowsInit);
+    sheetsByName['Settings'] = wrapSheet('Settings', settingsRowsInit);
+    sheetsByName['SetupLog'] = wrapSheet('SetupLog', [['Timestamp', 'Action', 'Details', 'Status']]);
+    for (const [empSheetName, rows] of Object.entries(decoyEmployeeSheets)) {
+      sheetsByName[empSheetName] = wrapSheet(empSheetName, rows);
+    }
+
+    const ss = {
+      getSheetByName: (name: string) => {
+        getSheetCalls.push(name);
+        return sheetsByName[name] || null;
+      },
+      getSheets: () => {
+        getSheetsCallCount++;
+        return Object.values(sheetsByName);
+      },
+      insertSheet: (name: string) => {
+        insertSheetCalls.push(name);
+        const rows: any[][] = [];
+        sheetsByName[name] = wrapSheet(name, rows);
+        return sheetsByName[name];
+      }
+    };
+
+    return {
+      ss,
+      getSheetCalls,
+      insertSheetCalls,
+      deletedFromSheet,
+      getSheetsCallCount: () => getSheetsCallCount,
+      sheetsByName
+    };
+  }
+
+  function makeGasRuntime(ss: any, lockCounter: { count: number }) {
+    return new Function('SpreadsheetApp', 'LockService', 'ContentService', 'Session', 'Utilities', `
+      ${gsSource}
+      return { doGet, doPost, computeBalancesFromTransactions, getOpeningBalancesConfig };
+    `)(
+      { getActiveSpreadsheet: () => ss, flush: () => {} },
+      {
+        getScriptLock: () => {
+          lockCounter.count++;
+          return { waitLock: () => {}, releaseLock: () => {} };
+        }
+      },
+      {
+        MimeType: { JSON: 'application/json' },
+        createTextOutput: (txt: string) => ({
+          _txt: txt,
+          setMimeType() { return this; },
+          getContent() { return this._txt; }
+        })
+      },
+      { getScriptTimeZone: () => 'Asia/Kuwait' },
+      { formatDate: (d: Date) => d.toISOString().slice(0, 10) }
+    );
+  }
+
+  // Scenario A: Pure Transactions-only (NO Settings opening columns) with opening rows + transfer pair #1867/#1868
+  // Decoy employee sheets contain BOGUS balance 99999 and row #1869 to prove they are completely ignored!
+  const txRowsPure: any[][] = [
+    ['ID', 'Date', 'Employee', 'Branch', 'Type', 'Category', 'Amount', 'Description', 'Related_ID'],
+    [1001, '2026-12-01', 'بيتر', 'دار السلام', 'Expense', 'مصروفات سابقة', 75, 'رصيد مرحل قبل التحويل', ''],
+    [1002, '2026-12-01', 'محمد راضي', 'دار السلام', 'Expense', 'مصروفات سابقة', 60, 'رصيد مرحل قبل التحويل', ''],
+    [1867, '2026-12-22', 'بيتر', 'دار السلام', 'Transfer-Out', 'تحويل عهدة نقدية', 500, 'تحويل عهده', 'TR-1867'],
+    [1868, '2026-12-22', 'محمد راضي', 'دار السلام', 'Transfer-In', 'تحويل عهدة نقدية', 500, 'تحويل عهده', 'TR-1867']
+  ];
+  const settingsBase: any[][] = [
+    ['الفروع', '', '', '', 'التصنيفات', '', '', '', '', 'الموردين', '', '', '', '', 'الموظفين', '', '', ''],
+    ['BranchID', 'BranchName', 'Location', 'Active', 'CategoryID', 'CategoryName', 'ParentCategory', 'Active', '', 'VendorID', 'VendorName', 'ContactInfo', 'Active', '', 'EmployeeID', 'EmployeeName', 'Role', 'Active'],
+    ['BR-001', 'دار السلام', 'الكويت', true, 'CAT-001', 'نثريات', 'عام', true, '', 'VEN-001', 'مورد', '', true, '', 'EMP-001', 'بيتر', 'أمين عهدة', true],
+    ['', '', '', '', 'CAT-002', 'تحويل عهدة نقدية', 'تحويل', true, '', '', '', '', '', '', 'EMP-002', 'محمد راضي', 'أمين عهدة', true]
+  ];
+  const decoySheets: Record<string, any[][]> = {
+    'بيتر': [
+      ['ID', 'Date', 'Employee', 'Branch', 'Type', 'Category', 'Amount', 'Description', 'Related_ID'],
+      [1869, '2026-12-22', 'بيتر', 'دار السلام', 'Income', 'تغذية عهدة', 99999, 'DECOY SHEET DO NOT READ', '']
+    ],
+    'محمد راضي': [
+      ['ID', 'Date', 'Employee', 'Branch', 'Type', 'Category', 'Amount', 'Description', 'Related_ID'],
+      [1870, '2026-12-22', 'محمد راضي', 'دار السلام', 'Income', 'تغذية عهدة', 88888, 'DECOY SHEET DO NOT READ', '']
+    ]
+  };
+
+  const lockA = { count: 0 };
+  const trackedA = buildTrackedSpreadsheet(txRowsPure, settingsBase, decoySheets);
+  const rtA = makeGasRuntime(trackedA.ss, lockA);
+
+  // Read-only doPost actions bypass lock & never get rejected as unknown/unsafe write actions
+  const rpA = JSON.parse(rtA.doPost({ postData: { contents: JSON.stringify({ action: 'report', filters: { startDate: '2000-01-01', endDate: '2099-12-31' } }) } }).getContent());
+  const balPostA = JSON.parse(rtA.doPost({ postData: { contents: JSON.stringify({ action: 'balances' }) } }).getContent());
+  const getBalPostA = JSON.parse(rtA.doPost({ postData: { contents: JSON.stringify({ action: 'getBalances' }) } }).getContent());
+  const getObPostA = JSON.parse(rtA.doPost({ postData: { contents: JSON.stringify({ action: 'getOpeningBalances' }) } }).getContent());
+  const balGetA = JSON.parse(rtA.doGet({ parameter: { action: 'balances' } }).getContent());
+
+  assert(lockA.count === 0, 'All read-only actions (report, balances, getBalances, getOpeningBalances, doGet) bypass LockService');
+  assert(rpA.success === true && rpA.rows.length === 4, 'doPost action=report succeeds read-only without Rejected unknown or unsafe write action');
+  assert(Array.isArray(getObPostA.openingBalances) && getObPostA.openingBalances.length === 0, 'getOpeningBalances returns [] when optional Settings opening columns are absent');
+
+  const toMap = (arr: any[]) => Object.fromEntries(arr.map((x: any) => [x[0], x[1]]));
+  const mapGetA = toMap(balGetA);
+  const mapPostA = toMap(balPostA);
+  const mapGetBalPostA = toMap(getBalPostA);
+  const netPureA = addMoney(mapGetA['بيتر'] ?? 0, mapGetA['محمد راضي'] ?? 0);
+  assert(
+    trackedA.getSheetsCallCount() === 0 && !trackedA.getSheetCalls.includes('بيتر') && !trackedA.getSheetCalls.includes('محمد راضي'),
+    'doGet/doPost balances NEVER read per-employee custody sheets'
+  );
+  assert(
+    mapGetA['بيتر'] === -575 && mapGetA['محمد راضي'] === 440 && netPureA === -135,
+    `Pure Transactions-only balances match بيتر=-575, محمد راضي=+440, net=-135 (got ${JSON.stringify(mapGetA)}, net=${netPureA})`
+  );
+  assert(
+    mapPostA['بيتر'] === -575 && mapPostA['محمد راضي'] === 440 && mapGetBalPostA['بيتر'] === -575 && mapGetBalPostA['محمد راضي'] === 440,
+    'doPost action=balances and getBalances match doGet balances identically'
+  );
+
+  // Writes: add, transfer, update, delete, addEmployee touch Transactions (or Settings) ONLY — NEVER per-employee sheets!
+  trackedA.getSheetCalls.length = 0;
+  trackedA.insertSheetCalls.length = 0;
+
+  const addOut = JSON.parse(rtA.doPost({
+    postData: {
+      contents: JSON.stringify({
+        action: 'add',
+        date: '2026-12-22',
+        employee: 'بيتر',
+        branch: 'دار السلام',
+        type: 'Expense',
+        category: 'نثريات',
+        amount: 10,
+        description: 'اختبار كتابة مركزية',
+        related_id: ''
+      })
+    }
+  }).getContent());
+  assert(addOut.success === true && addOut.id === 1869, `Central add writes sequential ID 1869 to Transactions (got ${addOut.id})`);
+
+  const trOut = JSON.parse(rtA.doPost({
+    postData: {
+      contents: JSON.stringify({
+        action: 'transfer',
+        date: '2026-12-22',
+        sender: 'بيتر',
+        receiver: 'محمد راضي',
+        branch: 'دار السلام',
+        category: 'تحويل عهدة نقدية',
+        amount: 25,
+        description: 'تحويل عهده اختبار'
+      })
+    }
+  }).getContent());
+  assert(trOut.success === true && trOut.id === 1870 && trOut.related_id === 'TR-1870' && trOut.rows?.[1]?.id === 1871, `Central transfer writes paired IDs 1870/1871 (TR-1870) to Transactions only (got ${JSON.stringify(trOut)})`);
+
+  const updOut = JSON.parse(rtA.doPost({
+    postData: {
+      contents: JSON.stringify({
+        action: 'update',
+        id: 1869,
+        date: '2026-12-22',
+        employee: 'بيتر',
+        branch: 'دار السلام',
+        type: 'Expense',
+        category: 'نثريات',
+        amount: 15,
+        description: 'اختبار تعديل مركزي',
+        related_id: ''
+      })
+    }
+  }).getContent());
+  assert(updOut.success === true && updOut.updated === true, 'Central update modifies Transactions row 1869 only');
+
+  const delOut = JSON.parse(rtA.doPost({
+    postData: {
+      contents: JSON.stringify({
+        action: 'delete',
+        id: 1869,
+        employee: 'بيتر'
+      })
+    }
+  }).getContent());
+  assert(delOut.success === true && delOut.deleted === true && !trackedA.deletedFromSheet['بيتر'], 'Central delete removes row from Transactions ONLY and never deletes from بيتر sheet');
+
+  const addEmpOut = JSON.parse(rtA.doPost({
+    postData: {
+      contents: JSON.stringify({
+        action: 'addEmployee',
+        name: 'خالد جديد'
+      })
+    }
+  }).getContent());
+  assert(addEmpOut.success === true && addEmpOut.id === 'EMP-003', `addEmployee registers EMP-003 in Settings (got ${addEmpOut.id})`);
+  assert(
+    trackedA.insertSheetCalls.length === 0 &&
+    !trackedA.getSheetCalls.includes('بيتر') &&
+    !trackedA.getSheetCalls.includes('محمد راضي') &&
+    !trackedA.getSheetCalls.includes('خالد جديد'),
+    `add/transfer/update/delete/addEmployee NEVER call getSheetByName(employee) or insertSheet (calls=${JSON.stringify(trackedA.getSheetCalls)}, inserts=${JSON.stringify(trackedA.insertSheetCalls)})`
+  );
+
+  // Scenario B: Settings-stored OpeningBalance cutoff mode (effectiveDate = 2026-12-22)
+  // Older pre-cutoff noise rows MUST be ignored; opening balances (-75, -60) + #1867/-500 + #1868/+500 = -575, +440, net -135
+  const txRowsWithNoise: any[][] = [
+    ['ID', 'Date', 'Employee', 'Branch', 'Type', 'Category', 'Amount', 'Description', 'Related_ID'],
+    [100, '2026-01-10', 'بيتر', 'دار السلام', 'Income', 'وارد قديم', 12345, 'PRE-CUTOFF NOISE', ''],
+    [101, '2026-12-21', 'محمد راضي', 'دار السلام', 'Expense', 'مصروف قديم', 6789, 'PRE-CUTOFF NOISE', ''],
+    [1867, '2026-12-22', 'بيتر', 'دار السلام', 'Transfer-Out', 'تحويل عهدة نقدية', 500, 'تحويل عهده', 'TR-1867'],
+    [1868, '2026-12-22', 'محمد راضي', 'دار السلام', 'Transfer-In', 'تحويل عهدة نقدية', 500, 'تحويل عهده', 'TR-1867']
+  ];
+  const settingsWithOpening: any[][] = [
+    ['الفروع', '', '', '', 'التصنيفات', '', '', '', '', 'الموردين', '', '', '', '', 'الموظفين', '', '', '', '', 'الأرصدة الافتتاحية', '', '', ''],
+    ['BranchID', 'BranchName', 'Location', 'Active', 'CategoryID', 'CategoryName', 'ParentCategory', 'Active', '', 'VendorID', 'VendorName', 'ContactInfo', 'Active', '', 'EmployeeID', 'EmployeeName', 'Role', 'Active', '', 'OpeningEmployee', 'OpeningBalance', 'OpeningEffectiveDate', 'OpeningActive'],
+    ['BR-001', 'دار السلام', 'الكويت', true, 'CAT-001', 'نثريات', 'عام', true, '', 'VEN-001', 'مورد', '', true, '', 'EMP-001', 'بيتر', 'أمين عهدة', true, '', 'بيتر', -75, '2026-12-22', true],
+    ['', '', '', '', '', '', '', '', '', '', '', '', '', '', 'EMP-002', 'محمد راضي', 'أمين عهدة', true, '', 'محمد راضي', -60, '2026-12-22', true]
+  ];
+  const lockB = { count: 0 };
+  const trackedB = buildTrackedSpreadsheet(txRowsWithNoise, settingsWithOpening, decoySheets);
+  const rtB = makeGasRuntime(trackedB.ss, lockB);
+  const settingsOutB = JSON.parse(rtB.doPost({ postData: { contents: JSON.stringify({ action: 'getSettings' }) } }).getContent());
+  const balGetB = JSON.parse(rtB.doGet({ parameter: { action: 'balances' } }).getContent());
+  const mapGetB = toMap(balGetB);
+  assert(
+    settingsOutB.success === true && Array.isArray(settingsOutB.openingBalances) && settingsOutB.openingBalances.length === 2,
+    'getSettings returns optional Settings openingBalances right of column R without shifting A-R'
+  );
+  assert(
+    mapGetB['بيتر'] === -575 && mapGetB['محمد راضي'] === 440 && addMoney(mapGetB['بيتر'], mapGetB['محمد راضي']) === -135,
+    `Settings cutoff mode gives بيتر=-575, محمد راضي=+440, net=-135 while ignoring pre-cutoff noise (got ${JSON.stringify(mapGetB)})`
+  );
+
+  // Frontend parity check: deriveBalancesFromReportRows & reconcileBalancesWithLedger in both pure and cutoff modes
+  const fePureBals = deriveBalancesFromReportRows(rpA.rows);
+  const fePureMap = Object.fromEntries(fePureBals.map(b => [b.name, b.balance]));
+  assert(
+    fePureMap['بيتر'] === -575 && fePureMap['محمد راضي'] === 440 && addMoney(fePureMap['بيتر'], fePureMap['محمد راضي']) === -135,
+    `Frontend deriveBalancesFromReportRows (pure Transactions) gives بيتر=-575, محمد راضي=+440, net=-135 (got ${JSON.stringify(fePureMap)})`
+  );
+  const feNoiseRows = [
+    { id: 100, date: '2026-01-10', employee: 'بيتر', branch: 'دار السلام', type: 'Income', category: 'وارد قديم', amount: 12345 },
+    { id: 101, date: '2026-12-21', employee: 'محمد راضي', branch: 'دار السلام', type: 'Expense', category: 'مصروف قديم', amount: 6789 },
+    { id: 1867, date: '2026-12-22', employee: 'بيتر', branch: 'دار السلام', type: 'Transfer-Out', category: 'تحويل عهدة نقدية', amount: 500, related_id: 'TR-1867' },
+    { id: 1868, date: '2026-12-22', employee: 'محمد راضي', branch: 'دار السلام', type: 'Transfer-In', category: 'تحويل عهدة نقدية', amount: 500, related_id: 'TR-1867' }
+  ];
+  const feCutoffRec = reconcileBalancesWithLedger(
+    [['بيتر', 99999], ['محمد راضي', 88888]],
+    feNoiseRows,
+    settingsOutB.openingBalances
+  );
+  const feCutoffMap = Object.fromEntries(feCutoffRec.balances.map(b => [b.name, b.balance]));
+  assert(
+    feCutoffRec.derivedFromLedger === true && feCutoffMap['بيتر'] === -575 && feCutoffMap['محمد راضي'] === 440 && addMoney(feCutoffMap['بيتر'], feCutoffMap['محمد راضي']) === -135,
+    `Frontend reconcileBalancesWithLedger (cutoff mode) overrides bogus decoy balances -> بيتر=-575, محمد راضي=+440, net=-135 (got ${JSON.stringify(feCutoffMap)})`
+  );
 
   console.log('----------------------------------------------------');
   console.log(`🎯 COMPLETED: ${passedTests}/${totalTests} TESTS PASSED`);

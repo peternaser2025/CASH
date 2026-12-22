@@ -1,10 +1,3 @@
-/**
- * ============================================================================
- * KWD FINANCE PRO - CENTRALIZED SETTINGS & SAFE SCHEMA GOOGLE APPS SCRIPT
- * ============================================================================
- * Generated verbatim from google_apps_script.gs for 100% single-source parity.
- */
-
 export const GOOGLE_APPS_SCRIPT_FULL_CODE = `/**
  * ============================================================================
  * KWD FINANCE PRO - GOOGLE APPS SCRIPT (ENTERPRISE EDITION 2026)
@@ -224,6 +217,176 @@ function buildReadOnlyHealthPayload(ss) {
 }
 
 // ----------------------------------------------------
+// CENTRAL TRANSACTIONS-ONLY BALANCE ENGINE
+// (Never reads per-employee custody subledger sheets!)
+// ----------------------------------------------------
+var IGNORED_CUSTODY_NAMES = [
+  'balances', 'settings', 'setuplog', 'sheet1', 'sheet2', 'sheet3', 'sheet4', 'sheet5',
+  'الرئيسيه', 'الرئيسية', 'عمليات', 'العمليات', 'employee', 'employees',
+  'الموظفون', 'الموظفين', 'العهد', 'البيانات', 'transactions', 'الحركات',
+  'dashboard', 'users', 'المستخدمين', 'المستخدمون',
+  'profitloss_reports', 'profitloss', 'pnl', 'الارباح_والخسائر', 'الأرباح_والخسائر',
+  'orders', 'الطلبيات', 'budgets', 'الموازنات',
+  'name', 'الاسم', 'اسم الموظف', 'الموظف', 'العهده', 'العهدة', 'الصندوق',
+  'الموظف / الصندوق', 'الموظف/الصندوق',
+  'expense', 'income', 'transfer', 'مصروف', 'مصروفات', 'ايراد', 'إيراد', 'تحويل'
+];
+
+function isIgnoredCustodyName(rawName) {
+  var cleaned = String(rawName === null || rawName === undefined ? '' : rawName).trim();
+  if (!cleaned) return true;
+  if (/^\\d+$/.test(cleaned)) return true;
+  var lower = cleaned.toLowerCase();
+  if (lower.indexOf('أرشيف_') === 0 || lower.indexOf('ارشيف_') === 0 || lower.indexOf('archive_') === 0) return true;
+  var norm = normTextForMatch(cleaned);
+  for (var i = 0; i < IGNORED_CUSTODY_NAMES.length; i++) {
+    var ign = IGNORED_CUSTODY_NAMES[i];
+    if (lower === ign || norm === normTextForMatch(ign)) return true;
+  }
+  return false;
+}
+
+/**
+ * Optional header-mapped opening balances table in Settings (NEVER shifts columns A-R).
+ * Recognised row-2 headers:
+ *   OpeningEmployee | OpeningBalance | OpeningEffectiveDate | OpeningActive
+ * Returns [] if those optional headers are not present in Settings.
+ */
+function getOpeningBalancesConfig(ss) {
+  var settingsSheet = ss.getSheetByName('Settings');
+  if (!settingsSheet || settingsSheet.getLastRow() < 3) return [];
+  var lastCol = Math.max(1, settingsSheet.getLastColumn());
+  var headerRow = settingsSheet.getRange(2, 1, 1, lastCol).getValues()[0];
+
+  function findOptCol(aliases) {
+    for (var c = 0; c < headerRow.length; c++) {
+      var h = normTextForMatch(headerRow[c]);
+      if (!h) continue;
+      for (var a = 0; a < aliases.length; a++) {
+        if (h === normTextForMatch(aliases[a])) return c + 1;
+      }
+    }
+    return -1;
+  }
+
+  var empCol = findOptCol(['OpeningEmployee', 'Opening_Employee', 'موظف الرصيد الافتتاحي', 'صاحب الرصيد الافتتاحي']);
+  var balCol = findOptCol(['OpeningBalance', 'Opening_Balance', 'الرصيد الافتتاحي', 'رصيد بداية المدة']);
+  if (empCol === -1 || balCol === -1) return [];
+
+  var dateCol = findOptCol(['OpeningEffectiveDate', 'Opening_Effective_Date', 'OpeningDate', 'تاريخ سريان الرصيد', 'تاريخ الرصيد الافتتاحي', 'تاريخ القطع']);
+  var actCol = findOptCol(['OpeningActive', 'Opening_Active', 'تفعيل الرصيد', 'مفعل']);
+
+  var numRows = settingsSheet.getLastRow() - 2;
+  var rows = settingsSheet.getRange(3, 1, numRows, lastCol).getValues();
+  var result = [];
+
+  for (var i = 0; i < rows.length; i++) {
+    var row = rows[i];
+    var empName = String(row[empCol - 1] === null || row[empCol - 1] === undefined ? '' : row[empCol - 1]).trim();
+    if (!empName || isIgnoredCustodyName(empName)) continue;
+    var parsedBal = parseAmountForMatch(row[balCol - 1]);
+    if (isNaN(parsedBal)) continue;
+    var effDate = dateCol !== -1 ? normalizeDateForMatch(row[dateCol - 1]) : '';
+    if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(effDate)) effDate = '';
+    var isActive = actCol === -1
+      ? true
+      : (row[actCol - 1] !== false && String(row[actCol - 1]).trim().toLowerCase() !== 'false' && String(row[actCol - 1]).trim() !== '0');
+    result.push({
+      employee: empName,
+      openingBalance: Math.round(parsedBal * 1000) / 1000,
+      effectiveDate: effDate,
+      isActive: isActive
+    });
+  }
+  return result;
+}
+
+/**
+ * Derives custody balances strictly from the central Transactions sheet
+ * plus optional Settings opening-balance cutoffs (inclusive: tx.date >= effectiveDate).
+ * Never reads per-employee custody subledger sheets.
+ */
+function computeBalancesFromTransactions(ss) {
+  var openingList = getOpeningBalancesConfig(ss);
+  var map = {};
+  var order = [];
+
+  function ensureEntry(displayName) {
+    var key = normTextForMatch(displayName);
+    if (!map[key]) {
+      map[key] = { name: displayName, fils: 0, effectiveDate: '' };
+      order.push(key);
+    }
+    return map[key];
+  }
+
+  for (var o = 0; o < openingList.length; o++) {
+    var ob = openingList[o];
+    if (!ob.isActive) continue;
+    var entry = ensureEntry(ob.employee);
+    entry.fils += Math.round(ob.openingBalance * 1000);
+    if (ob.effectiveDate) entry.effectiveDate = ob.effectiveDate;
+  }
+
+  var mainSheet = getMainTransactionsSheet(ss);
+  if (mainSheet && mainSheet.getLastRow() > 1) {
+    var hMap = buildHeaderMap(mainSheet);
+    var lastRow = mainSheet.getLastRow();
+    var lastCol = Math.max(1, mainSheet.getLastColumn());
+    var data = mainSheet.getRange(2, 1, lastRow - 1, lastCol).getValues();
+
+    var empCol = findHeaderCol(hMap, TX_EMP_ALIASES);
+    var typeCol = findHeaderCol(hMap, TX_TYPE_ALIASES);
+    var dateCol = findHeaderCol(hMap, TX_DATE_ALIASES);
+    var amtCol = findHeaderCol(hMap, TX_AMT_ALIASES);
+    var incCol = findHeaderCol(hMap, TX_INC_ALIASES);
+    var expCol = findHeaderCol(hMap, TX_EXP_ALIASES);
+
+    for (var r = 0; r < data.length; r++) {
+      var row = data[r];
+      var emp = empCol !== -1 && empCol <= row.length ? String(row[empCol - 1] === null || row[empCol - 1] === undefined ? '' : row[empCol - 1]).trim() : '';
+      if (!emp || isIgnoredCustodyName(emp)) continue;
+
+      var key = normTextForMatch(emp);
+      var cutoff = map[key] ? map[key].effectiveDate : '';
+      if (cutoff) {
+        var txDate = dateCol !== -1 && dateCol <= row.length ? normalizeDateForMatch(row[dateCol - 1]) : '';
+        if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(txDate) || txDate < cutoff) continue;
+      }
+
+      var type = typeCol !== -1 && typeCol <= row.length ? String(row[typeCol - 1] === null || row[typeCol - 1] === undefined ? '' : row[typeCol - 1]).trim() : '';
+      var deltaFils = 0;
+
+      var directAmt = (amtCol !== -1 && amtCol <= row.length) ? parseAmountForMatch(row[amtCol - 1]) : NaN;
+      if (!isNaN(directAmt) && directAmt !== 0) {
+        var amtFils = Math.round(Math.abs(directAmt) * 1000);
+        if (isEmployeeIncomeType(type)) {
+          deltaFils = amtFils;
+        } else if (isEmployeeExpenseType(type)) {
+          deltaFils = -amtFils;
+        }
+      } else if (incCol !== -1 || expCol !== -1) {
+        var incVal = (incCol !== -1 && incCol <= row.length) ? parseAmountForMatch(row[incCol - 1]) : 0;
+        var expVal = (expCol !== -1 && expCol <= row.length) ? parseAmountForMatch(row[expCol - 1]) : 0;
+        if (!isNaN(incVal) && incVal !== 0) deltaFils += Math.round(Math.abs(incVal) * 1000);
+        if (!isNaN(expVal) && expVal !== 0) deltaFils -= Math.round(Math.abs(expVal) * 1000);
+      }
+
+      if (deltaFils !== 0 || !map[key]) {
+        ensureEntry(emp).fils += deltaFils;
+      }
+    }
+  }
+
+  var balances = [];
+  for (var k = 0; k < order.length; k++) {
+    var item = map[order[k]];
+    balances.push([item.name, Math.round(item.fils) / 1000]);
+  }
+  return balances;
+}
+
+// ----------------------------------------------------
 // doGet: Read-Only Health Check & Custody Balances
 // ----------------------------------------------------
 function doGet(e) {
@@ -233,43 +396,8 @@ function doGet(e) {
     return respondJSON(buildReadOnlyHealthPayload(ss));
   }
 
-  var sheets = ss.getSheets();
-  var ignoreSheets = [
-    'balances', 'settings', 'setuplog', 'sheet1', 'الرئيسية', 'عمليات',
-    'employee', 'employees', 'الموظفين', 'العهد', 'البيانات', 'transactions', 'الحركات',
-    'dashboard', 'sheet2', 'sheet3', 'users', 'profitloss_reports',
-    'الارباح_والخسائر', 'الأرباح_والخسائر', 'orders', 'الطلبيات', 'budgets', 'الموازنات'
-  ];
-
-  var balances = [];
-  for (var i = 0; i < sheets.length; i++) {
-    var sheetName = sheets[i].getName().trim();
-    if (sheetName.indexOf('أرشيف_') === 0) continue;
-    if (ignoreSheets.indexOf(sheetName.toLowerCase()) === -1) {
-      var lastRow = sheets[i].getLastRow();
-      var balance = 0;
-      if (lastRow > 1) {
-        var hMap = buildHeaderMap(sheets[i]);
-        var lastCol = Math.max(1, sheets[i].getLastColumn());
-        var data = sheets[i].getRange(2, 1, lastRow - 1, lastCol).getValues();
-        var incomeSum = 0;
-        var expenseSum = 0;
-        for (var r = 0; r < data.length; r++) {
-          var type = String(getColValue(data[r], hMap, TX_TYPE_ALIASES, '')).trim();
-          var amt = parseFloat(getColValue(data[r], hMap, TX_AMT_ALIASES, 0)) || 0;
-          if (isEmployeeIncomeType(type)) {
-            incomeSum += amt;
-          } else if (isEmployeeExpenseType(type)) {
-            expenseSum += amt;
-          }
-        }
-        balance = incomeSum - expenseSum;
-      }
-      balances.push([sheetName, balance]);
-    }
-  }
-
-  return respondJSON(balances);
+  // Strictly derived from central Transactions sheet (+ optional Settings opening balances)
+  return respondJSON(computeBalancesFromTransactions(ss));
 }
 
 // ----------------------------------------------------
@@ -334,6 +462,7 @@ function doPost(e) {
 
     var ss = SpreadsheetApp.getActiveSpreadsheet();
 
+    // === BEGIN READ-ONLY PRE-LOCK ALLOWLIST (NO LOCK, NO WRITE VALIDATION) ===
     // 0. Read-Only Routes (Lock-Free so concurrent dashboard/search/journal reads never block or timeout)
     if (action === 'ping' || action === 'health') {
       return respondJSON(buildReadOnlyHealthPayload(ss));
@@ -342,6 +471,14 @@ function doPost(e) {
     if (action === 'report' || action === 'getReport') {
       var reportSheet = getMainTransactionsSheet(ss);
       return respondJSON(handleGetReport(reportSheet, requestData.filters || {}));
+    }
+
+    if (action === 'balances' || action === 'getBalances') {
+      return respondJSON(computeBalancesFromTransactions(ss));
+    }
+
+    if (action === 'getOpeningBalances') {
+      return respondJSON({ success: true, openingBalances: getOpeningBalancesConfig(ss) });
     }
 
     if (action === 'getSettings') {
@@ -359,6 +496,7 @@ function doPost(e) {
     if (action === 'getBudgets') {
       return respondJSON(handleGetBudgets(ss));
     }
+    // === END READ-ONLY PRE-LOCK ALLOWLIST ===
 
     // Acquire Script Lock strictly for WRITE / schema / archive actions
     lock = LockService.getScriptLock();
@@ -649,7 +787,8 @@ function handleGetSettings(ss) {
       categories: [],
       vendors: [],
       employees: [],
-      settings: { branches: [], categories: [], vendors: [], employees: [] }
+      openingBalances: [],
+      settings: { branches: [], categories: [], vendors: [], employees: [], openingBalances: [] }
     };
   }
 
@@ -694,17 +833,20 @@ function handleGetSettings(ss) {
     }
   }
 
+  var openingBalances = getOpeningBalancesConfig(ss);
   return {
     success: true,
     branches: branchesList.filter(function(x) { return x.isActive; }).map(function(x) { return x.name; }),
     categories: categoriesList.filter(function(x) { return x.isActive; }).map(function(x) { return x.name; }),
     vendors: vendorsList.filter(function(x) { return x.isActive; }).map(function(x) { return x.name; }),
     employees: employeesList.filter(function(x) { return x.isActive; }).map(function(x) { return x.name; }),
+    openingBalances: openingBalances,
     settings: {
       branches: branchesList,
       categories: categoriesList,
       vendors: vendorsList,
-      employees: employeesList
+      employees: employeesList,
+      openingBalances: openingBalances
     }
   };
 }
@@ -1084,7 +1226,6 @@ function performSafeTransactionDelete(ss, mainSheet, requestData) {
     return { success: false, deleted: false, code: 'HEADER_MISMATCH', error: 'تعذر العثور على عمود المعرّف (ID) في شيت الحركات' };
   }
 
-  var empToDelete = String(requestData.employee || (requestData.data && requestData.data.employee) || '').trim();
   var idValues = mainSheet.getRange(2, idCol, lastRow - 1, 1).getValues();
   var deletedFromMain = false;
 
@@ -1105,22 +1246,7 @@ function performSafeTransactionDelete(ss, mainSheet, requestData) {
     };
   }
 
-  if (empToDelete && empToDelete !== 'إدارة' && empToDelete !== 'عام') {
-    var empSheet = ss.getSheetByName(empToDelete);
-    if (empSheet && empSheet.getLastRow() > 1) {
-      var empMap = buildHeaderMap(empSheet);
-      var empIdCol = findHeaderCol(empMap, TX_ID_ALIASES);
-      if (empIdCol !== -1) {
-        var empIds = empSheet.getRange(2, empIdCol, empSheet.getLastRow() - 1, 1).getValues();
-        for (var er = empIds.length - 1; er >= 0; er--) {
-          if (String(empIds[er][0] || '').trim() === targetId) {
-            empSheet.deleteRow(er + 2);
-            break;
-          }
-        }
-      }
-    }
-  }
+  // Central Transactions-only ledger: never touch or delete rows from per-employee sheets.
 
   try {
     var logSheet = getOrCreateSetupLogSheet(ss);
@@ -1544,14 +1670,7 @@ function handleAddEmployee(ss, requestData) {
   if (!empName) {
     return { success: false, code: 'VALIDATION_ERROR', error: 'اسم الموظف أو الصندوق غير محدد' };
   }
-  var existingEmpSheet = ss.getSheetByName(empName);
-  if (!existingEmpSheet) {
-    var newEmpSheet = ss.insertSheet(empName);
-    newEmpSheet.getRange(1, 1, 1, 9).setValues([['ID', 'Date', 'Employee', 'Branch', 'Type', 'Category', 'Amount', 'Description', 'Related_ID']]);
-    newEmpSheet.getRange('A1:I1').setBackground('#0f766e').setFontColor('#ffffff').setFontWeight('bold');
-    try { newEmpSheet.setRightToLeft(true); } catch (e) {}
-    newEmpSheet.setFrozenRows(1);
-  }
+  // Central Transactions-only ledger: never create per-employee custody sheets.
 
   var settingsSheet = ss.getSheetByName('Settings');
   var assignedEmpId = '';
@@ -1578,8 +1697,8 @@ function handleAddEmployee(ss, requestData) {
   }
 
   var logSheet = getOrCreateSetupLogSheet(ss);
-  logAction(logSheet, 'ADD_EMPLOYEE', 'إضافة وتأمين شيت الموظف / الصندوق: ' + empName + (assignedEmpId ? ' (' + assignedEmpId + ')' : ''), 'نجاح');
-  return { success: true, id: assignedEmpId || undefined, message: 'تم إنشاء وربط شيت الموظف بنجاح: ' + empName };
+  logAction(logSheet, 'ADD_EMPLOYEE', 'تسجيل الموظف / الصندوق في دفتر العمليات المركزي (Settings فقط): ' + empName + (assignedEmpId ? ' (' + assignedEmpId + ')' : ''), 'نجاح');
+  return { success: true, id: assignedEmpId || undefined, message: 'تم تسجيل الموظف في الإعدادات المركزية (التسجيل كليا في Transactions): ' + empName };
 }
 
 function handleDeleteEmployee(ss, requestData) {
