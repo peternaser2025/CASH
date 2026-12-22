@@ -20,6 +20,7 @@ import { fetchCanonicalLedger, subscribeDataVersion, CanonicalDataMeta } from '.
 import { EmployeeBalance } from '../types';
 import {
   parseReportRow,
+  safeParseReportRow,
   matchBranch,
   normalizeArabic,
   formatKWD,
@@ -123,7 +124,8 @@ export default function JournalEntries({
     const entries: JournalLine[] = [];
 
     reportRows.forEach((r, idx) => {
-      const pRow = parseReportRow(r);
+      const pRow = safeParseReportRow(r, idx);
+      if (!pRow) return;
       const date = pRow.date || '';
       const type = pRow.type || '';
       const cat = pRow.category || 'مصروفات متنوعة';

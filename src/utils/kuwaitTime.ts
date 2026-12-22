@@ -9,6 +9,7 @@ export const KUWAIT_TIMEZONE = 'Asia/Kuwait';
  * Returns today's date in YYYY-MM-DD anchored strictly to Asia/Kuwait (GMT+3).
  */
 export function getKuwaitTodayISO(date: Date = new Date()): string {
+  if (!(date instanceof Date) || isNaN(date.getTime())) return '';
   try {
     return new Intl.DateTimeFormat('en-CA', {
       timeZone: KUWAIT_TIMEZONE,
@@ -17,8 +18,13 @@ export function getKuwaitTodayISO(date: Date = new Date()): string {
       day: '2-digit'
     }).format(date);
   } catch {
-    const kwt = new Date(date.getTime() + 3 * 60 * 60 * 1000);
-    return kwt.toISOString().slice(0, 10);
+    try {
+      const kwt = new Date(date.getTime() + 3 * 60 * 60 * 1000);
+      if (isNaN(kwt.getTime())) return '';
+      return kwt.toISOString().slice(0, 10);
+    } catch {
+      return '';
+    }
   }
 }
 

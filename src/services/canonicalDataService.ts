@@ -1,7 +1,7 @@
 import { gasService } from './gasService';
 import { apiService } from './apiService';
 import { EmployeeBalance, ReportFilter } from '../types';
-import { NormalizedReportRow, parseReportRow, calculateRowCashFlow, isTransferType, isSettlementTransactionType } from '../utils/format';
+import { NormalizedReportRow, parseReportRow, safeParseReportRow, calculateRowCashFlow, isTransferType, isSettlementTransactionType } from '../utils/format';
 import { toFils, toKWD } from '../utils/money';
 import { formatKuwaitDateTime, isSuspenseAccountName, splitCustodiesAndSuspense } from '../utils/kuwaitTime';
 
@@ -91,9 +91,14 @@ export async function fetchCanonicalLedger(
     endDate: filters.endDate || '2099-12-31'
   };
 
+  let gasError: string | null = null;
+  let serverError: string | null = null;
+
   try {
     const report = await gasService.getReport(normalizedFilters, forceRefresh);
     const rMeta = gasService.getLastReportMeta();
+    gasError = rMeta.error || null;
+
     const resolvedSource: DataSourceType =
       rMeta.source === 'google_sheets'
         ? 'google_sheets'
@@ -109,10 +114,24 @@ export async function fetchCanonicalLedger(
     const asOf = formatKuwaitDateTime(stampDate);
 
     if (report && Array.isArray(report.rows) && resolvedSource !== 'unavailable') {
-      const normalized = report.rows.map(parseReportRow);
+      const normalized: NormalizedReportRow[] = [];
+      const cleanRawRows: any[] = [];
+      let skippedCount = 0;
+      for (let i = 0; i < report.rows.length; i++) {
+        const parsed = safeParseReportRow(report.rows[i], i);
+        if (parsed) {
+          normalized.push(parsed);
+          cleanRawRows.push(report.rows[i]);
+        } else {
+          skippedCount++;
+        }
+      }
+      if (skippedCount > 0) {
+        console.warn(`[canonicalDataService] Normalized ${normalized.length} rows (skipped ${skippedCount} malformed legacy rows).`);
+      }
       return {
         rows: normalized,
-        rawRows: report.rows,
+        rawRows: cleanRawRows,
         meta: {
           source: resolvedSource,
           sourceLabelAr: getSourceLabelAr(resolvedSource),
@@ -120,12 +139,17 @@ export async function fetchCanonicalLedger(
           asOf,
           asOfIso,
           version: currentVersion,
-          error: rMeta.error
+          error: resolvedSource === 'google_sheets' ? null : rMeta.error
         }
       };
     }
+
+    if (gasError) {
+      console.error('[canonicalDataService] GAS report read failed:', gasError);
+    }
   } catch (err: any) {
-    console.warn('[canonicalDataService] Google Sheets report load failed, checking Express fallback:', err);
+    gasError = err?.message || String(err || 'خطأ غير معروف أثناء قراءة Google Sheets');
+    console.error('[canonicalDataService] Google Sheets report load threw error, checking Express fallback:', err);
   }
 
   const fallbackIso = now.toISOString();
@@ -135,10 +159,18 @@ export async function fetchCanonicalLedger(
   try {
     const serverReport = await apiService.getTransactions(normalizedFilters);
     if (serverReport && Array.isArray(serverReport.rows)) {
-      const normalized = serverReport.rows.map(parseReportRow);
+      const normalized: NormalizedReportRow[] = [];
+      const cleanRawRows: any[] = [];
+      for (let i = 0; i < serverReport.rows.length; i++) {
+        const parsed = safeParseReportRow(serverReport.rows[i], i);
+        if (parsed) {
+          normalized.push(parsed);
+          cleanRawRows.push(serverReport.rows[i]);
+        }
+      }
       return {
         rows: normalized,
-        rawRows: serverReport.rows,
+        rawRows: cleanRawRows,
         meta: {
           source: 'express_server',
           sourceLabelAr: getSourceLabelAr('express_server'),
@@ -146,13 +178,24 @@ export async function fetchCanonicalLedger(
           asOf: fallbackAsOf,
           asOfIso: fallbackIso,
           version: currentVersion,
-          error: 'تعذر الوصول إلى Google Sheets مباشرة؛ يتم العرض من الخادم الاحتياطي.'
+          error: gasError
+            ? `تعذر الوصول إلى Google Sheets (${gasError})؛ يتم العرض من الخادم الاحتياطي.`
+            : 'تعذر الوصول إلى Google Sheets مباشرة؛ يتم العرض من الخادم الاحتياطي.'
         }
       };
     }
+    serverError = 'الخادم الاحتياطي لم يُعد قائمة حركات صالحة';
   } catch (err: any) {
+    serverError = err?.message || 'فشل الاتصال بالخادم الاحتياطي';
     console.warn('[canonicalDataService] Server fallback failed:', err);
   }
+
+  const detailParts: string[] = [];
+  if (gasError) detailParts.push(`Google Sheets: ${gasError}`);
+  if (serverError) detailParts.push(`Server: ${serverError}`);
+  const detailedError = detailParts.length > 0
+    ? `تعذر جلب الحركات المالية — ${detailParts.join(' | ')}`
+    : 'تعذر جلب الحركات المالية من Google Sheets أو الخادم. يرجى فحص الاتصال وإعادة المحاولة.';
 
   return {
     rows: [],
@@ -164,7 +207,7 @@ export async function fetchCanonicalLedger(
       asOf: fallbackAsOf,
       asOfIso: fallbackIso,
       version: currentVersion,
-      error: 'تعذر جلب الحركات المالية من Google Sheets أو الخادم. يرجى فحص الاتصال وإعادة المحاولة.'
+      error: detailedError
     }
   };
 }

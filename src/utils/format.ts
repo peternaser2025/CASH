@@ -577,6 +577,8 @@ export interface NormalizedReportRow {
   expense: number;
   amount: number;
   description: string;
+  related_id?: string;
+  relatedId?: string;
   targetMonth: string;
   rawBalance: number;
   raw: any;
@@ -904,16 +906,44 @@ export const parseReportRow = (row: any): NormalizedReportRow => {
     };
   }
 
-  // 1. If it's a JavaScript Object (returned by modern GAS script or Firebase)
+  const safeText = (val: any, fallback: string = ''): string => {
+    if (val === undefined || val === null) return fallback;
+    try {
+      return String(val);
+    } catch {
+      return fallback;
+    }
+  };
+  const safeNum = (val: any): number => {
+    if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
+    if (val === undefined || val === null || val === '') return 0;
+    try {
+      const cleaned = String(val)
+        .replace(/[,٬\s]/g, '')
+        .replace(/د\.?ك/g, '')
+        .replace(/kwd/gi, '')
+        .trim();
+      const n = parseFloat(cleaned);
+      return Number.isFinite(n) ? n : 0;
+    } catch {
+      return 0;
+    }
+  };
+
+  // 1. If it's a JavaScript Object (returned by modern GAS script, raw sheet map, or Firebase)
   if (typeof row === 'object' && row !== null && !Array.isArray(row)) {
-    const rawAmt = parseFloat(row.amount) || 0;
-    let inc = parseFloat(row.income !== undefined ? row.income : (row.in || 0)) || 0;
-    let exp = parseFloat(row.expense !== undefined ? row.expense : (row.out || 0)) || 0;
-    const typeStr = String(row.type || '');
-    const catStr = String(row.category || row.cat || 'عام');
-    const descStr = String(row.description || row.desc || row.notes || row.details || '-');
-    const empStr = String(row.employee || row.emp || row.user || 'عام').trim();
-    const branchStr = String(row.branch || row.location || 'المركز الرئيسي').trim();
+    const rawAmt = safeNum(row.amount ?? row.Amount ?? row['المبلغ (د.ك)'] ?? row['المبلغ']);
+    let inc = safeNum(row.income ?? row.Income ?? row.in ?? row['الوارد'] ?? row['المقبوضات']);
+    let exp = safeNum(row.expense ?? row.Expense ?? row.out ?? row['المنصرف'] ?? row['المدفوعات']);
+    const typeStr = safeText(row.type ?? row.Type ?? row['النوع']).trim();
+    const catStr = safeText(row.category ?? row.Category ?? row.cat ?? row['البند والتصنيف'] ?? row['التصنيف'] ?? row['البند'], 'عام').trim() || 'عام';
+    const descStr = safeText(row.description ?? row.Description ?? row.desc ?? row.notes ?? row.details ?? row['الملاحظات والبيان'] ?? row['البيان'] ?? row['الملاحظات'], '-');
+    const empStr = safeText(row.employee ?? row.Employee ?? row.emp ?? row.user ?? row['الموظف / الصندوق'] ?? row['الموظف'] ?? row['الصندوق'], 'عام').trim();
+    const branchStr = safeText(row.branch ?? row.Branch ?? row.location ?? row['الفرع'], 'المركز الرئيسي').trim();
+    const relatedIdStr = safeText(
+      row.related_id ?? row.Related_ID ?? row.relatedId ?? row.RelatedId ?? row.ref ?? row.reference ?? row['المرجع'],
+      ''
+    ).trim();
 
     const transferDir = resolveTransferDirection(typeStr, catStr, descStr, branchStr);
     const normalizedTypeStr = transferDir === 'in'
@@ -932,27 +962,29 @@ export const parseReportRow = (row: any): NormalizedReportRow => {
     }
 
     const finalAmount = rawAmt > 0 ? rawAmt : (inc > 0 ? inc : exp);
-    const unifiedDate = normalizeExcelDate(row.date ?? row.Date ?? row['التاريخ'] ?? row['تاريخ'] ?? row.time ?? row.timestamp);
+    const unifiedDate = normalizeExcelDate(row.date ?? row.Date ?? row['التاريخ'] ?? row['تاريخ'] ?? row.time ?? row.timestamp ?? row.Timestamp);
     const targetMonthVal = extractTargetMonth(
-      row.targetMonth ?? row.month ?? row.target_month ?? row.dueMonth,
+      row.targetMonth ?? row.BudgetMonth ?? row.budgetMonth ?? row.budget_month ?? row.month ?? row.target_month ?? row.dueMonth,
       descStr,
       catStr
     );
 
     return {
-      id: row.id ?? row.rowId ?? row.rowIndex ?? null,
+      id: row.id ?? row.ID ?? row.rowId ?? row.rowIndex ?? null,
       date: unifiedDate,
       employee: empStr || 'عام',
       branch: branchStr || 'المركز الرئيسي',
-      department: row.department ? String(row.department).trim() : null,
+      department: (row.department ?? row.Department) ? safeText(row.department ?? row.Department).trim() : null,
       type: normalizedTypeStr,
       category: catStr,
       income: inc,
       expense: exp,
       amount: finalAmount,
       description: descStr,
+      related_id: relatedIdStr,
+      relatedId: relatedIdStr,
       targetMonth: targetMonthVal,
-      rawBalance: typeof row.balance === 'number' ? row.balance : (parseFloat(row.balance) || 0),
+      rawBalance: safeNum(row.balance ?? row.Balance),
       raw: row
     };
   }
@@ -1130,10 +1162,26 @@ export const parseReportRow = (row: any): NormalizedReportRow => {
     expense: 0,
     amount: 0,
     description: '-',
+    related_id: '',
+    relatedId: '',
     targetMonth: '',
     rawBalance: 0,
     raw: row
   };
+};
+
+/**
+ * Safe per-row wrapper around parseReportRow so a single corrupt legacy row
+ * can never abort parsing of an entire multi-thousand-row ledger response.
+ */
+export const safeParseReportRow = (row: any, rowIndex?: number): NormalizedReportRow | null => {
+  if (row === null || row === undefined) return null;
+  try {
+    return parseReportRow(row);
+  } catch (err) {
+    console.warn(`[safeParseReportRow] Skipped malformed row${rowIndex !== undefined ? ` #${rowIndex}` : ''}:`, err);
+    return null;
+  }
 };
 
 

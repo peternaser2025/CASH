@@ -1479,21 +1479,28 @@ export const gasService = {
             },
             body: JSON.stringify({ action: 'report', filters }),
           },
-          { timeoutMs: 18000, maxRetries: 1 }
+          { timeoutMs: 35000, maxRetries: 2 }
         );
 
+        const text = await response.text();
         if (!response.ok) {
-          throw new Error(`HTTP error! status: ${response.status}`);
+          const snippet = text.trim().replace(/\s+/g, ' ').slice(0, 180);
+          throw new Error(`HTTP ${response.status}${snippet ? `: ${snippet}` : ''}`);
         }
 
-        const text = await response.text();
-        if (text.trim().startsWith('<!DOCTYPE') || text.trim().startsWith('<html')) {
-          console.error('Received HTML instead of JSON from GAS');
+        const cleanedText = text.trim().replace(/^\uFEFF/, '');
+        if (!cleanedText) {
+          throw new Error('استجاب Google Apps Script برد فارغ عند طلب الحركات (action=report)');
+        }
+        if (cleanedText.startsWith('<!DOCTYPE') || cleanedText.startsWith('<html') || cleanedText.includes('ServiceLogin')) {
+          const titleMatch = cleanedText.match(/Exception:\s*([^<]+)/i) || cleanedText.match(/<title>([^<]+)<\/title>/i);
+          const detail = titleMatch ? titleMatch[1].trim() : 'أعاد السكريبت صفحة HTML بدلاً من JSON (تحقق من صلاحية Anyone)';
+          console.error('Received HTML instead of JSON from GAS report:', detail);
           const serverTxs = await apiService.getTransactions(filters);
           if (serverTxs) {
             lastReportMeta = {
               source: 'express_server',
-              error: 'استجاب Google Apps Script بصفحة HTML بدلاً من JSON؛ تم العرض من النسخة المحلية.',
+              error: `استجاب Google Apps Script بصفحة HTML (${detail})؛ تم العرض من النسخة المحلية.`,
               lastReadAt: new Date().toISOString(),
             };
             return serverTxs;
@@ -1502,42 +1509,114 @@ export const gasService = {
             const cached = reportCache.get(cacheKey)!;
             lastReportMeta = {
               source: 'cache',
-              error: 'استجاب Google Apps Script بصفحة HTML؛ تم العرض من الذاكرة المؤقتة.',
+              error: `استجاب Google Apps Script بصفحة HTML (${detail})؛ تم العرض من الذاكرة المؤقتة.`,
               lastReadAt: new Date(cached.timestamp).toISOString(),
             };
             return cached.data;
           }
           lastReportMeta = {
             source: 'error',
-            error: 'استجاب رابط Google Apps Script بصفحة HTML بدلاً من بيانات JSON.',
+            error: `استجاب رابط Google Apps Script بصفحة HTML بدلاً من JSON (${detail}).`,
             lastReadAt: new Date().toISOString(),
           };
           return null;
         }
 
         try {
-          const data = JSON.parse(text);
-          if (data && data.error) {
-            console.error('GAS Error:', data.error);
+          let parsed: any;
+          try {
+            parsed = JSON.parse(cleanedText);
+          } catch {
+            const jsonMatch = cleanedText.match(/\{[\s\S]*\}|\[[\s\S]*\]/);
+            if (!jsonMatch) throw new SyntaxError(`تعذر العثور على JSON صالح (${cleanedText.slice(0, 120)})`);
+            parsed = JSON.parse(jsonMatch[0]);
+          }
+          // Handle double-encoded JSON string response from legacy scripts
+          if (typeof parsed === 'string') {
+            parsed = JSON.parse(parsed);
+          }
+
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            if (parsed.error || parsed.success === false) {
+              const codeTag = parsed.code ? `[${parsed.code}] ` : '';
+              const realErr = `${codeTag}${String(parsed.error || parsed.message || 'رفض Google Apps Script طلب الحركات (success=false)')}`;
+              console.error('GAS Report Error:', realErr);
+              const serverTxs = await apiService.getTransactions(filters);
+              if (serverTxs) {
+                lastReportMeta = {
+                  source: 'express_server',
+                  error: realErr,
+                  lastReadAt: new Date().toISOString(),
+                };
+                return serverTxs;
+              }
+              lastReportMeta = {
+                source: 'error',
+                error: realErr,
+                lastReadAt: new Date().toISOString(),
+              };
+              return null;
+            }
+          }
+
+          // Accept standard { rows } AND legacy Apps Script response shapes without failing or silently wiping rows
+          let extractedRows: any[] | null = null;
+          let summary: any = undefined;
+          if (Array.isArray(parsed)) {
+            extractedRows = parsed;
+          } else if (parsed && typeof parsed === 'object') {
+            summary = parsed.summary;
+            if (Array.isArray(parsed.rows)) {
+              extractedRows = parsed.rows;
+            } else if (Array.isArray(parsed.data)) {
+              extractedRows = parsed.data;
+            } else if (Array.isArray(parsed.transactions)) {
+              extractedRows = parsed.transactions;
+            } else if (Array.isArray(parsed.items)) {
+              extractedRows = parsed.items;
+            } else if (Array.isArray(parsed.records)) {
+              extractedRows = parsed.records;
+            } else if (Array.isArray(parsed.report)) {
+              extractedRows = parsed.report;
+            } else if (parsed.data && typeof parsed.data === 'object' && Array.isArray(parsed.data.rows)) {
+              extractedRows = parsed.data.rows;
+              summary = summary ?? parsed.data.summary;
+            } else if (parsed.report && typeof parsed.report === 'object' && Array.isArray(parsed.report.rows)) {
+              extractedRows = parsed.report.rows;
+              summary = summary ?? parsed.report.summary;
+            } else if (parsed.result && typeof parsed.result === 'object' && Array.isArray(parsed.result.rows)) {
+              extractedRows = parsed.result.rows;
+              summary = summary ?? parsed.result.summary;
+            }
+          }
+
+          if (extractedRows === null) {
+            const keys = parsed && typeof parsed === 'object' ? Object.keys(parsed).slice(0, 8).join(', ') : typeof parsed;
+            const shapeErr = `صيغة استجابة الحركات غير متوقعة من Google Apps Script (keys: ${keys || 'none'})`;
+            console.error('GAS Report Shape Mismatch:', shapeErr, cleanedText.slice(0, 240));
             const serverTxs = await apiService.getTransactions(filters);
             if (serverTxs) {
               lastReportMeta = {
                 source: 'express_server',
-                error: String(data.error),
+                error: shapeErr,
                 lastReadAt: new Date().toISOString(),
               };
               return serverTxs;
             }
             lastReportMeta = {
               source: 'error',
-              error: String(data.error),
+              error: shapeErr,
               lastReadAt: new Date().toISOString(),
             };
             return null;
           }
-          if (data && !data.rows) {
-            data.rows = [];
-          }
+
+          const data: ReportData = {
+            ...(parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}),
+            rows: extractedRows.filter((item: any) => item !== null && item !== undefined),
+            ...(summary ? { summary } : {}),
+            total: extractedRows.length
+          };
 
           if (Array.isArray(data.rows) && data.rows.length > 0) {
             try {
@@ -1553,13 +1632,14 @@ export const gasService = {
             lastReadAt: new Date(readTs).toISOString(),
           };
           return data;
-        } catch (e) {
-          console.error('Failed to parse report JSON:', e);
+        } catch (e: any) {
+          const parseDetail = e?.message || 'JSON غير صالح';
+          console.error('Failed to parse report JSON:', parseDetail, cleanedText.slice(0, 240));
           const serverTxs = await apiService.getTransactions(filters);
           if (serverTxs) {
             lastReportMeta = {
               source: 'express_server',
-              error: 'تعذر تحليل استجابة JSON من Google Sheets؛ تم العرض من النسخة المحلية.',
+              error: `تعذر تحليل استجابة JSON من Google Sheets (${parseDetail})؛ تم العرض من النسخة المحلية.`,
               lastReadAt: new Date().toISOString(),
             };
             return serverTxs;
@@ -1568,25 +1648,28 @@ export const gasService = {
             const cached = reportCache.get(cacheKey)!;
             lastReportMeta = {
               source: 'cache',
-              error: 'تعذر تحليل استجابة Google Sheets؛ تم العرض من الذاكرة المؤقتة.',
+              error: `تعذر تحليل استجابة Google Sheets (${parseDetail})؛ تم العرض من الذاكرة المؤقتة.`,
               lastReadAt: new Date(cached.timestamp).toISOString(),
             };
             return cached.data;
           }
           lastReportMeta = {
             source: 'error',
-            error: 'تعذر قراءة بيانات التقرير (JSON غير صالح من Google Apps Script).',
+            error: `تعذر قراءة بيانات التقرير (JSON غير صالح: ${parseDetail}).`,
             lastReadAt: new Date().toISOString(),
           };
           return null;
         }
       } catch (error: any) {
-        console.error('Error fetching report from GAS:', error);
+        const errDetail = error?.name === 'AbortError'
+          ? 'انتهت مهلة الاتصال بخدمة Google Sheets أثناء جلب الحركات (35s Timeout).'
+          : (error?.message || 'تعذر الاتصال بـ Google Sheets لجلب سجل الحركات.');
+        console.error('Error fetching report from GAS:', errDetail, error);
         const serverTxs = await apiService.getTransactions(filters);
         if (serverTxs) {
           lastReportMeta = {
             source: 'express_server',
-            error: error?.message || 'تعذر الاتصال بـ Google Sheets؛ تم العرض من النسخة المحلية.',
+            error: `${errDetail} — تم العرض من النسخة المحلية.`,
             lastReadAt: new Date().toISOString(),
           };
           return serverTxs;
@@ -1595,16 +1678,14 @@ export const gasService = {
           const cached = reportCache.get(cacheKey)!;
           lastReportMeta = {
             source: 'cache',
-            error: error?.message || 'تعذر الاتصال بـ Google Sheets؛ تم العرض من الذاكرة المؤقتة.',
+            error: `${errDetail} — تم العرض من الذاكرة المؤقتة.`,
             lastReadAt: new Date(cached.timestamp).toISOString(),
           };
           return cached.data;
         }
         lastReportMeta = {
           source: 'error',
-          error: error?.name === 'AbortError'
-            ? 'انتهت مهلة الاتصال بخدمة Google Sheets أثناء جلب الحركات.'
-            : (error?.message || 'تعذر الاتصال بـ Google Sheets لجلب سجل الحركات.'),
+          error: errDetail,
           lastReadAt: new Date().toISOString(),
         };
         return null;

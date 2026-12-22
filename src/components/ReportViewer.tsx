@@ -204,9 +204,9 @@ export default function ReportViewer({
         totalIncome: 0,
         totalExpense: 0
       });
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to load statement:', err);
-      setError('حدث خطأ غير متوقع أثناء جلب كشف الحساب. يرجى إعادة المحاولة.');
+      setError(err?.message ? `حدث خطأ أثناء جلب كشف الحساب: ${err.message}` : 'حدث خطأ غير متوقع أثناء جلب كشف الحساب. يرجى إعادة المحاولة.');
       setReport(null);
     } finally {
       setLoading(false);

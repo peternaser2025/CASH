@@ -29,7 +29,7 @@ import {
   CanonicalDataMeta
 } from '../services/canonicalDataService';
 import { EmployeeBalance } from '../types';
-import { parseReportRow, formatKWD, matchBranch, isTransferType, isAccrualType, isSettlementTransactionType, isExcludedFromOperatingExpense, isArabicSearchMatch, normalizeExcelDate } from '../utils/format';
+import { parseReportRow, safeParseReportRow, formatKWD, matchBranch, isTransferType, isAccrualType, isSettlementTransactionType, isExcludedFromOperatingExpense, isArabicSearchMatch, normalizeExcelDate } from '../utils/format';
 import { toFils, toKWD } from '../utils/money';
 import {
   FundDayRecord,
@@ -131,9 +131,9 @@ export default function DailyJournal({
       } else {
         setAllRows(result.rawRows || []);
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error('Error fetching transactions for Daily Journal:', err);
-      setError('تعذر جلب سجل الحركات من السيرفر. يرجى المحاولة مرة أخرى.');
+      setError(err?.message ? `تعذر جلب سجل الحركات: ${err.message}` : 'تعذر جلب سجل الحركات من السيرفر. يرجى المحاولة مرة أخرى.');
     } finally {
       setLoading(false);
     }
@@ -149,7 +149,9 @@ export default function DailyJournal({
 
   // Parse all rows
   const parsedRows = useMemo(() => {
-    return allRows.map(parseReportRow);
+    return allRows
+      .map((r, i) => safeParseReportRow(r, i))
+      .filter((r): r is NonNullable<typeof r> => r !== null);
   }, [allRows]);
 
   // Build the complete list of ALL cash funds / custodies in the organization

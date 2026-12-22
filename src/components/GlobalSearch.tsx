@@ -28,6 +28,7 @@ import {
   isSettlementTransactionType,
   isExcludedFromOperatingExpense,
   parseReportRow,
+  safeParseReportRow,
   isArabicSearchMatch,
   matchBranch
 } from '../utils/format';
@@ -88,12 +89,14 @@ export default function GlobalSearch({ branches, categories, employees }: Global
         return;
       }
 
-      const parsed: SearchResultRow[] = (res.rawRows || []).map((rawItem: any, idx: number) => {
-        const norm = parseReportRow(rawItem);
-        return {
-          index: idx + 1,
+      const parsed: SearchResultRow[] = [];
+      (res.rawRows || []).forEach((rawItem: any, idx: number) => {
+        const norm = safeParseReportRow(rawItem, idx);
+        if (!norm) return;
+        parsed.push({
+          index: parsed.length + 1,
           date: norm.date,
-          time: rawItem.time || '',
+          time: rawItem?.time || rawItem?.timestamp || '',
           branch: norm.branch,
           type: norm.type,
           category: norm.category,
@@ -102,7 +105,7 @@ export default function GlobalSearch({ branches, categories, employees }: Global
           employee: norm.employee,
           description: norm.description,
           rawRow: rawItem
-        };
+        });
       });
 
       setAllRows(parsed);

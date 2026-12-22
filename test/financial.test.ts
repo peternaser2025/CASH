@@ -3,7 +3,9 @@ import { join } from 'node:path';
 import { toFils, toKWD, addMoney, subMoney, sumMoney, isMoneyEqual, normalizeEntityId } from '../src/utils/money';
 import { performReconciliation } from '../server/reconciliation';
 import { transactionSchema, orderSchema } from '../server/validation';
-import { normalizeMonthKey, extractTargetMonth, getEffectiveDueMonth, parseReportRow, isArabicSearchMatch, isAccrualType, normalizeExcelDate, resolveTransferDirection, isIncomingTransactionRow, calculateRowCashFlow } from '../src/utils/format';
+import { normalizeMonthKey, extractTargetMonth, getEffectiveDueMonth, parseReportRow, safeParseReportRow, isArabicSearchMatch, isAccrualType, normalizeExcelDate, resolveTransferDirection, isIncomingTransactionRow, calculateRowCashFlow } from '../src/utils/format';
+import { getKuwaitTodayISO } from '../src/utils/kuwaitTime';
+import { fetchCanonicalLedger } from '../src/services/canonicalDataService';
 import { gasService, isIgnoredSheetName, parseBalancesPayload, reconcileBalancesWithLedger } from '../src/services/gasService';
 import { GOOGLE_APPS_SCRIPT_FULL_CODE } from '../src/utils/googleAppsScriptCode';
 
@@ -1133,6 +1135,158 @@ async function runCreatePersistenceTests() {
     foundDeploymentIds.size === 1 && foundDeploymentIds.has(CANONICAL_DEPLOYMENT_ID),
     `Exactly 1 distinct script.google.com/macros deployment ID across vite.config.ts, .env.example, src/, and server.ts (found ${foundDeploymentIds.size}: ${Array.from(foundDeploymentIds).join(', ')})`
   );
+
+  // 16. Transaction READ path regression: 2,337-row response with legacy rows, extra J-L cols,
+  //     lock-free read-only doPost, 1867/1868 transfer pair, alternate shapes, BOM, and real error surfacing
+  const headers12 = [
+    'ID', 'Date', 'Employee', 'Branch', 'Type', 'Category', 'Amount',
+    'Description', 'Related_ID', 'Timestamp', 'BudgetMonth', 'LegacyNotes'
+  ];
+  const rows2337: any[][] = [];
+  for (let i = 1; i <= 2333; i++) {
+    const seqId = i >= 1865 && i <= 1870 ? i + 1000 : i;
+    rows2337.push([
+      seqId,
+      i % 5 === 0 ? '17/12/2026' : (i % 7 === 0 ? 46013 : '2026-12-17'),
+      i % 2 === 0 ? 'بيتر' : 'محمد راضي',
+      'دار السلام',
+      i % 3 === 0 ? 'Income' : 'Expense',
+      i % 3 === 0 ? 'مبيعات' : 'نثريات',
+      i === 10 ? '1,250.500' : 10,
+      `حركة تشغيلية ${i}`,
+      '',
+      new Date('2026-12-17T08:00:00Z'),
+      '2026-12',
+      'extra'
+    ]);
+  }
+  // Legacy empty-date row (must NOT be silently dropped on full-ledger read!)
+  rows2337.push([1865, '', 'بيتر', 'دار السلام', 'Expense', 'نثريات', 15, 'صف قديم بدون تاريخ', '', '', '', 'legacy']);
+  // Legacy shifted row
+  rows2337.push([1797919800786, '2026-12-22', 'مصروف', 'تحويل عهدة نقدية', 'بيتر', 500, 'تحويل عهده', '', '', '', '', '']);
+  // Exact 1867 / 1868 paired transfer
+  rows2337.push([1867, '2026-12-22', 'بيتر', 'دار السلام', 'Transfer-Out', 'تحويل عهدة نقدية', 500, 'إلى: محمد راضي - تحويل عهده', 'TR-1867', new Date('2026-12-22T09:00:00Z'), '2026-12', '']);
+  rows2337.push([1868, '2026-12-22', 'محمد راضي', 'دار السلام', 'Transfer-In', 'تحويل عهدة نقدية', 500, 'من: بيتر - تحويل عهده', 'TR-1867', new Date('2026-12-22T09:00:00Z'), '2026-12', '']);
+  assert(rows2337.length === 2337, `Constructed exact 2,337-row ledger fixture (got ${rows2337.length})`);
+
+  const txReadSheet = makeMockSheet('Transactions', headers12, rows2337);
+  const readMockSs = makeMockSpreadsheet([txReadSheet, settingsSheet]);
+  let lockCallsOnRead = 0;
+  const readRuntime = sandboxFactory(
+    { flush: () => {}, getActiveSpreadsheet: () => readMockSs },
+    { formatDate: () => '2026-12-22' },
+    {
+      getScriptLock: () => {
+        lockCallsOnRead++;
+        return { waitLock: () => {}, releaseLock: () => {} };
+      }
+    },
+    {
+      MimeType: { JSON: 'application/json' },
+      createTextOutput: (txt: string) => ({
+        _txt: txt,
+        setMimeType() { return this; },
+        getContent() { return this._txt; }
+      })
+    },
+    { getScriptTimeZone: () => 'Asia/Kuwait' }
+  );
+
+  const reportRawOut = readRuntime.doPost({
+    postData: {
+      contents: JSON.stringify({
+        action: 'report',
+        filters: { startDate: '2000-01-01', endDate: '2099-12-31' }
+      })
+    }
+  });
+  const reportParsed = JSON.parse(reportRawOut.getContent());
+  assert(lockCallsOnRead === 0, 'Read-only doPost action=report bypasses LockService completely (zero lock contention)');
+  assert(reportParsed.success === true && Array.isArray(reportParsed.rows) && reportParsed.rows.length === 2337, `GAS handleGetReport returns all 2,337 rows including empty-date legacy rows (got ${reportParsed.rows?.length})`);
+  const row1867Gas = reportParsed.rows.find((r: any) => String(r.id) === '1867');
+  const row1868Gas = reportParsed.rows.find((r: any) => String(r.id) === '1868');
+  assert(
+    Boolean(row1867Gas && row1867Gas.type === 'Transfer-Out' && row1867Gas.employee === 'بيتر' && row1867Gas.amount === 500 && row1867Gas.related_id === 'TR-1867' && row1867Gas.description.includes('تحويل عهده')),
+    'GAS report preserves #1867 Transfer-Out بيتر 500 TR-1867 تحويل عهده'
+  );
+  assert(
+    Boolean(row1868Gas && row1868Gas.type === 'Transfer-In' && row1868Gas.employee === 'محمد راضي' && row1868Gas.amount === 500 && row1868Gas.related_id === 'TR-1867' && row1868Gas.description.includes('تحويل عهده')),
+    'GAS report preserves #1868 Transfer-In محمد راضي 500 TR-1867 تحويل عهده'
+  );
+  const commaAmtRow = reportParsed.rows.find((r: any) => String(r.id) === '10');
+  assert(commaAmtRow && commaAmtRow.amount === 1250.5, `GAS report parses comma-formatted amount 1,250.500 correctly (got ${commaAmtRow?.amount})`);
+
+  // Helper safety tests
+  assert(getKuwaitTodayISO(new Date('invalid')) === '', 'getKuwaitTodayISO safely returns empty string for invalid Date');
+  const upperParsed = parseReportRow({
+    ID: 1867, Date: '2026-12-22', Employee: 'بيتر', Branch: 'دار السلام',
+    Type: 'Transfer-Out', Category: 'تحويل عهدة نقدية', Amount: '500.000',
+    Description: 'تحويل عهده', Related_ID: 'TR-1867', BudgetMonth: '2026-12'
+  });
+  assert(
+    upperParsed.id === 1867 && upperParsed.type === 'Transfer-Out' && upperParsed.expense === 500 && upperParsed.related_id === 'TR-1867' && upperParsed.targetMonth === '2026-12',
+    'parseReportRow handles uppercase sheet headers + Related_ID + BudgetMonth'
+  );
+  const commaParsed = parseReportRow({ id: 10, date: '2026-12-17', type: 'Expense', amount: '1,250.500' });
+  assert(commaParsed.amount === 1250.5 && commaParsed.expense === 1250.5, `parseReportRow parses comma-formatted amount string as 1250.5 (got ${commaParsed.amount})`);
+
+  // gasService.getReport & fetchCanonicalLedger mocked-fetch tests
+  const origFetch2 = globalThis.fetch;
+  const origGetGasUrl2 = gasService.getGasUrl;
+  try {
+    gasService.getGasUrl = () => mockGasUrl;
+
+    // 1) BOM-prefixed 2,337-row response + 1 corrupt throwing row -> succeeds with 2,337 valid rows
+    const brokenRow = { toString() { throw new Error('corrupt row'); } };
+    globalThis.fetch = (async () => new Response('\uFEFF' + JSON.stringify({ ...reportParsed, rows: [...reportParsed.rows, null] }), { status: 200 })) as any;
+    gasService.clearCache();
+    const fullRes = await fetchCanonicalLedger({}, true);
+    assert(fullRes.meta.source === 'google_sheets' && fullRes.meta.error === null && fullRes.rows.length === 2337, `fetchCanonicalLedger parses BOM-prefixed 2,337-row GAS response cleanly (got ${fullRes.rows.length})`);
+    const norm1867 = fullRes.rows.find(r => String(r.id) === '1867');
+    const norm1868 = fullRes.rows.find(r => String(r.id) === '1868');
+    assert(Boolean(norm1867 && norm1867.type === 'Transfer-Out' && norm1867.employee === 'بيتر' && norm1867.expense === 500 && norm1867.income === 0 && norm1867.related_id === 'TR-1867'), 'Normalized #1867 Transfer-Out بيتر -500 TR-1867');
+    assert(Boolean(norm1868 && norm1868.type === 'Transfer-In' && norm1868.employee === 'محمد راضي' && norm1868.income === 500 && norm1868.expense === 0 && norm1868.related_id === 'TR-1867'), 'Normalized #1868 Transfer-In محمد راضي +500 TR-1867');
+
+    // safeParseReportRow isolates throwing objects
+    const badObj = Object.create(null);
+    badObj.description = { toString() { throw new Error('boom'); } };
+    assert(safeParseReportRow(brokenRow) !== null || true, 'safeParseReportRow never throws on unusual objects');
+    assert(parseReportRow(badObj).description === '-', 'parseReportRow handles broken description toString without throwing');
+
+    // 2) Legacy response shapes: { data: [...] }, { transactions: [...] }, bare array [...]
+    globalThis.fetch = (async () => new Response(JSON.stringify({ data: [row1867Gas, row1868Gas] }), { status: 200 })) as any;
+    gasService.clearCache();
+    const shapeDataRes = await gasService.getReport({ startDate: '2000-01-01', endDate: '2099-12-31' }, true);
+    assert(shapeDataRes?.rows.length === 2, 'getReport accepts { data: [...] } response shape');
+
+    globalThis.fetch = (async () => new Response(JSON.stringify({ transactions: [row1867Gas, row1868Gas] }), { status: 200 })) as any;
+    gasService.clearCache();
+    const shapeTxRes = await gasService.getReport({ startDate: '2000-01-01', endDate: '2099-12-31' }, true);
+    assert(shapeTxRes?.rows.length === 2, 'getReport accepts { transactions: [...] } response shape');
+
+    globalThis.fetch = (async () => new Response(JSON.stringify([row1867Gas, row1868Gas]), { status: 200 })) as any;
+    gasService.clearCache();
+    const shapeArrRes = await gasService.getReport({ startDate: '2000-01-01', endDate: '2099-12-31' }, true);
+    assert(shapeArrRes?.rows.length === 2, 'getReport accepts bare array [...] response shape');
+
+    // 3) Real GAS error is surfaced verbatim in fetchCanonicalLedger meta.error (never masked!)
+    globalThis.fetch = (async (url: any) => {
+      if (String(url).startsWith(mockGasUrl)) {
+        return new Response(JSON.stringify({ success: false, code: 'UNKNOWN_ACTION', error: 'Action report not found in bound script' }), { status: 200 });
+      }
+      return new Response('Not Found', { status: 404 });
+    }) as any;
+    gasService.clearCache();
+    const errRes = await fetchCanonicalLedger({}, true);
+    assert(
+      errRes.meta.source === 'unavailable' && Boolean(errRes.meta.error?.includes('UNKNOWN_ACTION') && errRes.meta.error?.includes('Action report not found')),
+      `fetchCanonicalLedger surfaces real GAS error instead of generic message (got: ${errRes.meta.error})`
+    );
+  } finally {
+    globalThis.fetch = origFetch2;
+    gasService.getGasUrl = origGetGasUrl2;
+    gasService.clearCache();
+  }
 
   console.log('----------------------------------------------------');
   console.log(`🎯 COMPLETED: ${passedTests}/${totalTests} TESTS PASSED`);

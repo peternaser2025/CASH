@@ -148,7 +148,7 @@ var TX_EXP_ALIASES = ['المنصرف', 'المدفوعات', 'صرف', 'دائ�
 var TX_DESC_ALIASES = ['الملاحظات والبيان', 'البيان', 'الملاحظات', 'الوصف', 'التفاصيل', 'description', 'notes', 'memo', 'ملاحظات'];
 var TX_BRANCH_ALIASES = ['الفرع', 'branch', 'فرع', 'القسم'];
 var TX_DEPT_ALIASES = ['department', 'القسم الفرعي', 'قسم'];
-var TX_TARGET_MONTH_ALIASES = ['targetMonth', 'شهر الاستحقاق', 'شهرالاستحقاق'];
+var TX_TARGET_MONTH_ALIASES = ['targetMonth', 'budgetmonth', 'budget_month', 'شهر الاستحقاق', 'شهرالاستحقاق'];
 var TX_REF_ALIASES = ['related_id', 'Related_ID', 'relatedId', 'ref', 'reference', 'المرجع', 'سند مرتبط'];
 var TX_VENDOR_ALIASES = ['vendorName', 'اسم المورد', 'المورد'];
 var TX_LINKED_ACCRUAL_ALIASES = ['linkedAccrualId', 'معرف الالتزام المرتبط'];
@@ -310,12 +310,8 @@ function hasTransactionPayloadFields(requestData) {
 // doPost: Strict Top-Level Router (ZERO Legacy Fall-Through)
 // ----------------------------------------------------
 function doPost(e) {
-  var lock = LockService.getScriptLock();
-  try {
-    lock.waitLock(15000);
-  } catch (err) {
-    return respondJSON({ success: false, code: 'LOCK_TIMEOUT', error: 'السيرفر مشغول، يرجى إعادة المحاولة' });
-  }
+  var lock = null;
+  var lockAcquired = false;
 
   try {
     var rawBody = (e && e.postData && e.postData.contents) ? String(e.postData.contents) : '';
@@ -338,35 +334,39 @@ function doPost(e) {
 
     var ss = SpreadsheetApp.getActiveSpreadsheet();
 
-    // 0. Read-Only Health Check (ZERO sheet creation or writes)
+    // 0. Read-Only Routes (Lock-Free so concurrent dashboard/search/journal reads never block or timeout)
     if (action === 'ping' || action === 'health') {
       return respondJSON(buildReadOnlyHealthPayload(ss));
     }
 
-    // 1. Read-Only Report Query (header-mapped)
     if (action === 'report' || action === 'getReport') {
       var reportSheet = getMainTransactionsSheet(ss);
       return respondJSON(handleGetReport(reportSheet, requestData.filters || {}));
     }
 
-    // 2. Read-Only Settings Query
     if (action === 'getSettings') {
       return respondJSON(handleGetSettings(ss));
     }
 
-    // 3. Read-Only Profit & Loss Query
     if (action === 'getProfitLoss' || action === 'getProfitLossReports') {
       return respondJSON(handleGetProfitLoss(ss));
     }
 
-    // 4. Read-Only Orders Query
     if (action === 'getOrders') {
       return respondJSON(handleGetOrders(ss));
     }
 
-    // 5. Read-Only Budgets Query
     if (action === 'getBudgets') {
       return respondJSON(handleGetBudgets(ss));
+    }
+
+    // Acquire Script Lock strictly for WRITE / schema / archive actions
+    lock = LockService.getScriptLock();
+    try {
+      lock.waitLock(15000);
+      lockAcquired = true;
+    } catch (err) {
+      return respondJSON({ success: false, code: 'LOCK_TIMEOUT', error: 'السيرفر مشغول، يرجى إعادة المحاولة' });
     }
 
     // 6. Transaction Write Routes (Strict, Header-Mapped, Validated)
@@ -467,7 +467,9 @@ function doPost(e) {
   } catch (error) {
     return respondJSON({ success: false, code: 'INTERNAL_ERROR', error: error.toString() });
   } finally {
-    lock.releaseLock();
+    if (lock && lockAcquired) {
+      try { lock.releaseLock(); } catch (relErr) {}
+    }
   }
 }
 
@@ -475,11 +477,19 @@ function doPost(e) {
 // Read Handlers
 // ----------------------------------------------------
 function handleGetReport(mainSheet, filters) {
+  filters = (filters && typeof filters === 'object') ? filters : {};
   var rows = [];
   var totalIncome = 0;
   var totalExpense = 0;
+  var skippedRows = 0;
   if (!mainSheet || mainSheet.getLastRow() <= 1) {
-    return { rows: [], summary: { totalIncome: 0, totalExpense: 0, netProfit: 0 } };
+    return {
+      success: true,
+      rows: [],
+      total: 0,
+      skippedRows: 0,
+      summary: { totalIncome: 0, totalExpense: 0, netProfit: 0 }
+    };
   }
 
   var lastRow = mainSheet.getLastRow();
@@ -487,75 +497,100 @@ function handleGetReport(mainSheet, filters) {
   var hMap = buildHeaderMap(mainSheet);
   var values = mainSheet.getRange(2, 1, lastRow - 1, lastCol).getValues();
 
+  var startDate = filters.startDate ? String(filters.startDate).trim() : '';
+  var endDate = filters.endDate ? String(filters.endDate).trim() : '';
+  var isFullLedgerRange = (!startDate || startDate <= '2000-01-01') && (!endDate || endDate >= '2099-12-31');
+
   for (var i = 0; i < values.length; i++) {
-    var r = values[i];
-    var rId = getColValue(r, hMap, TX_ID_ALIASES, '');
-    var rawDate = getColValue(r, hMap, TX_DATE_ALIASES, '');
-    var rDate = normalizeDateForMatch(rawDate);
-    var rTypeRaw = String(getColValue(r, hMap, TX_TYPE_ALIASES, '')).trim();
-    var rCat = String(getColValue(r, hMap, TX_CAT_ALIASES, '')).trim();
-    var rEmp = String(getColValue(r, hMap, TX_EMP_ALIASES, '')).trim();
-    var rAmt = parseAmountForMatch(getColValue(r, hMap, TX_AMT_ALIASES, 0));
-    if (isNaN(rAmt)) rAmt = 0;
-    var rDesc = String(getColValue(r, hMap, TX_DESC_ALIASES, '')).trim();
-    var rBranch = String(getColValue(r, hMap, TX_BRANCH_ALIASES, '')).trim();
-    var rRelatedId = String(getColValue(r, hMap, TX_REF_ALIASES, '')).trim();
-    var rTargetMonth = String(getColValue(r, hMap, TX_TARGET_MONTH_ALIASES, '')).trim();
-    var rVendorName = String(getColValue(r, hMap, TX_VENDOR_ALIASES, '')).trim();
-    var rLinkedAccrualId = String(getColValue(r, hMap, TX_LINKED_ACCRUAL_ALIASES, '')).trim();
-    var rIsSettlement = Boolean(getColValue(r, hMap, TX_IS_SETTLEMENT_ALIASES, false));
+    try {
+      var r = values[i];
+      if (!r || !r.length) continue;
 
-    var rTypeNorm = rTypeRaw.toLowerCase();
-    var rCanonicalType = rTypeRaw;
-    if (rTypeNorm === 'transfer-in' || rTypeNorm === 'transfer_in' || rTypeNorm === 'تحويل وارد') {
-      rCanonicalType = 'Transfer-In';
-    } else if (rTypeNorm === 'transfer-out' || rTypeNorm === 'transfer_out' || rTypeNorm === 'تحويل صادر') {
-      rCanonicalType = 'Transfer-Out';
-    } else if (isEmployeeIncomeType(rTypeRaw)) {
-      rCanonicalType = 'Income';
-    } else if (isEmployeeExpenseType(rTypeRaw)) {
-      rCanonicalType = 'Expense';
+      var rIdRaw = getColValue(r, hMap, TX_ID_ALIASES, '');
+      var rId = (rIdRaw instanceof Date) ? normalizeDateForMatch(rIdRaw) : rIdRaw;
+      var rawDate = getColValue(r, hMap, TX_DATE_ALIASES, '');
+      var rDate = normalizeDateForMatch(rawDate);
+      var rTypeRaw = String(getColValue(r, hMap, TX_TYPE_ALIASES, '')).trim();
+      var rCat = String(getColValue(r, hMap, TX_CAT_ALIASES, '')).trim();
+      var rEmp = String(getColValue(r, hMap, TX_EMP_ALIASES, '')).trim();
+      var rAmt = parseAmountForMatch(getColValue(r, hMap, TX_AMT_ALIASES, 0));
+      if (isNaN(rAmt)) rAmt = 0;
+      var rDesc = String(getColValue(r, hMap, TX_DESC_ALIASES, '')).trim();
+      var rBranch = String(getColValue(r, hMap, TX_BRANCH_ALIASES, '')).trim();
+      var rRelatedId = String(getColValue(r, hMap, TX_REF_ALIASES, '')).trim();
+      var rTargetMonth = String(getColValue(r, hMap, TX_TARGET_MONTH_ALIASES, '')).trim();
+      var rVendorName = String(getColValue(r, hMap, TX_VENDOR_ALIASES, '')).trim();
+      var rLinkedAccrualId = String(getColValue(r, hMap, TX_LINKED_ACCRUAL_ALIASES, '')).trim();
+      var rIsSettlement = Boolean(getColValue(r, hMap, TX_IS_SETTLEMENT_ALIASES, false));
+      var rCreatedRaw = getColValue(r, hMap, TX_CREATED_AT_ALIASES, '');
+      var rTimestamp = (rCreatedRaw instanceof Date && !isNaN(rCreatedRaw.getTime()))
+        ? rCreatedRaw.toISOString()
+        : String(rCreatedRaw || '').trim();
+
+      // Skip completely blank spacer rows
+      if (!rDate && !rEmp && !rTypeRaw && !rCat && !rDesc && rAmt === 0) continue;
+
+      var rTypeNorm = rTypeRaw.toLowerCase();
+      var rCanonicalType = rTypeRaw;
+      if (rTypeNorm === 'transfer-in' || rTypeNorm === 'transfer_in' || rTypeNorm === 'تحويل وارد') {
+        rCanonicalType = 'Transfer-In';
+      } else if (rTypeNorm === 'transfer-out' || rTypeNorm === 'transfer_out' || rTypeNorm === 'تحويل صادر') {
+        rCanonicalType = 'Transfer-Out';
+      } else if (isEmployeeIncomeType(rTypeRaw)) {
+        rCanonicalType = 'Income';
+      } else if (isEmployeeExpenseType(rTypeRaw)) {
+        rCanonicalType = 'Expense';
+      }
+
+      // Only apply date range filter when NOT requesting the full ledger (preserves legacy empty/non-ISO dates)
+      if (!isFullLedgerRange) {
+        if (startDate && (!rDate || rDate < startDate)) continue;
+        if (endDate && (!rDate || rDate > endDate)) continue;
+      }
+      if (filters.employee && rEmp !== filters.employee) continue;
+      if (filters.branch && rBranch !== filters.branch) continue;
+      if (filters.type && rCanonicalType !== filters.type && rTypeRaw !== filters.type) continue;
+      if (filters.category && rCat !== filters.category) continue;
+      if (filters.search) {
+        var searchLower = String(filters.search).toLowerCase();
+        var rowText = (rDesc + ' ' + rCat + ' ' + rEmp + ' ' + rBranch + ' ' + rVendorName + ' ' + rRelatedId).toLowerCase();
+        if (rowText.indexOf(searchLower) === -1) continue;
+      }
+
+      if (rCanonicalType === 'Income') {
+        totalIncome += rAmt;
+      } else if (rCanonicalType === 'Expense') {
+        totalExpense += rAmt;
+      }
+
+      rows.push({
+        id: rId,
+        date: rDate,
+        type: rCanonicalType,
+        category: rCat,
+        employee: rEmp,
+        amount: rAmt,
+        description: rDesc,
+        branch: rBranch,
+        related_id: rRelatedId,
+        relatedId: rRelatedId,
+        targetMonth: rTargetMonth,
+        vendorName: rVendorName,
+        linkedAccrualId: rLinkedAccrualId,
+        isSettlement: rIsSettlement,
+        timestamp: rTimestamp,
+        rowIndex: i + 2
+      });
+    } catch (rowErr) {
+      skippedRows++;
     }
-
-    if (filters.startDate && rDate < filters.startDate) continue;
-    if (filters.endDate && rDate > filters.endDate) continue;
-    if (filters.employee && rEmp !== filters.employee) continue;
-    if (filters.branch && rBranch !== filters.branch) continue;
-    if (filters.type && rCanonicalType !== filters.type && rTypeRaw !== filters.type) continue;
-    if (filters.category && rCat !== filters.category) continue;
-    if (filters.search) {
-      var searchLower = String(filters.search).toLowerCase();
-      var rowText = (rDesc + ' ' + rCat + ' ' + rEmp + ' ' + rBranch + ' ' + rVendorName + ' ' + rRelatedId).toLowerCase();
-      if (rowText.indexOf(searchLower) === -1) continue;
-    }
-
-    if (rCanonicalType === 'Income') {
-      totalIncome += rAmt;
-    } else if (rCanonicalType === 'Expense') {
-      totalExpense += rAmt;
-    }
-
-    rows.push({
-      id: rId,
-      date: rDate,
-      type: rCanonicalType,
-      category: rCat,
-      employee: rEmp,
-      amount: rAmt,
-      description: rDesc,
-      branch: rBranch,
-      related_id: rRelatedId,
-      relatedId: rRelatedId,
-      targetMonth: rTargetMonth,
-      vendorName: rVendorName,
-      linkedAccrualId: rLinkedAccrualId,
-      isSettlement: rIsSettlement,
-      rowIndex: i + 2
-    });
   }
 
   return {
+    success: true,
     rows: rows,
+    total: rows.length,
+    skippedRows: skippedRows,
     summary: {
       totalIncome: totalIncome,
       totalExpense: totalExpense,
